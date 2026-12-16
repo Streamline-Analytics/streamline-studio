@@ -3,8 +3,9 @@ pub use streamline_core::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use streamline_core::models::{
-    ActiveSessionItem, ColumnItem, ConnectionProfile, EngineKind, ImportColumnSpec, ImportPreview,
-    ObjectItem, QueryResultPayload, ResultSetGrid,
+    ActiveSessionItem, ColumnItem, ConnectionProfile, DiffReport, DiffRequest, EngineKind, ErGraph,
+    FederationRequest, ImportColumnSpec, ImportPreview, ObjectItem, QueryResultPayload,
+    ResultSetGrid, SavedSnippet, TableProfileReport,
 };
 use tauri::State;
 use tokio::task::AbortHandle;
@@ -382,6 +383,53 @@ async fn ai_generate_sql(req: ai::AiSqlRequest) -> Result<ai::AiSqlResponse, Str
 }
 
 #[tauri::command]
+fn profile_grid(title: String, grid: ResultSetGrid) -> TableProfileReport {
+    power_tools::profile_result_grid(&title, &grid)
+}
+
+#[tauri::command]
+async fn profile_table(
+    profile: ConnectionProfile,
+    database: String,
+    schema: String,
+    table: String,
+    sample_limit: Option<usize>,
+) -> Result<TableProfileReport, String> {
+    power_tools::profile_table(&profile, &database, &schema, &table, sample_limit.unwrap_or(5000))
+        .await
+}
+
+#[tauri::command]
+async fn compare_tables(req: DiffRequest) -> Result<DiffReport, String> {
+    power_tools::compare_tables(&req).await
+}
+
+#[tauri::command]
+async fn build_er_lineage(
+    profile: ConnectionProfile,
+    database: String,
+    max_objects: Option<usize>,
+) -> Result<ErGraph, String> {
+    power_tools::build_er_lineage(&profile, &database, max_objects.unwrap_or(35)).await
+}
+
+#[tauri::command]
+async fn run_federated_query(req: FederationRequest) -> Result<QueryResultPayload, String> {
+    power_tools::run_federated_query(&req).await
+}
+
+#[tauri::command]
+fn get_snippets() -> Vec<SavedSnippet> {
+    store::load_snippets()
+}
+
+#[tauri::command]
+fn save_snippets(snippets: Vec<SavedSnippet>) -> Result<Vec<SavedSnippet>, String> {
+    store::save_snippets(&snippets)?;
+    Ok(store::load_snippets())
+}
+
+#[tauri::command]
 async fn export_results(
     grid: ResultSetGrid,
     path: String,
@@ -461,6 +509,13 @@ pub fn run() {
             save_ai_config,
             test_ai_connection,
             ai_generate_sql,
+            profile_grid,
+            profile_table,
+            compare_tables,
+            build_er_lineage,
+            run_federated_query,
+            get_snippets,
+            save_snippets,
             export_results,
             preview_import,
             run_import,

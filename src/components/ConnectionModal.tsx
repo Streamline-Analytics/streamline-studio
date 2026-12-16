@@ -100,6 +100,13 @@ function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
     google_client_id: "",
     google_client_secret: "",
     ssl_mode: "prefer",
+    ssh_enabled: false,
+    ssh_host: "",
+    ssh_port: 22,
+    ssh_user: "",
+    ssh_password: "",
+    ssh_key_path: "",
+    ssh_passphrase: "",
   };
 }
 
@@ -940,6 +947,96 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                 </>
               )}
             </>
+          )}
+
+          {(isMssql ||
+            form.engine === "postgres" ||
+            form.engine === "mysql" ||
+            form.engine === "clickhouse" ||
+            form.engine === "trino") && (
+            <div className="form-field full" style={{ marginTop: 6, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", color: "var(--text-primary)" }}>
+                <input
+                  type="checkbox"
+                  checked={!!form.ssh_enabled}
+                  onChange={(e) => setForm({ ...form, ssh_enabled: e.target.checked })}
+                />
+                <strong>SSH Bastion Tunnel (Pure-Rust Jump Host)</strong>
+              </label>
+              {form.ssh_enabled && (
+                <div className="form-grid" style={{ marginTop: 8 }}>
+                  <div className="form-field">
+                    <label>Bastion Host</label>
+                    <input
+                      className="text-input"
+                      placeholder="bastion.company.com"
+                      value={form.ssh_host || ""}
+                      onChange={(e) => setForm({ ...form, ssh_host: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>SSH Port</label>
+                    <input
+                      className="text-input"
+                      type="number"
+                      value={form.ssh_port || 22}
+                      onChange={(e) => setForm({ ...form, ssh_port: Number(e.target.value) || 22 })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>SSH Username</label>
+                    <input
+                      className="text-input"
+                      placeholder="ec2-user / ubuntu"
+                      value={form.ssh_user || ""}
+                      onChange={(e) => setForm({ ...form, ssh_user: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>SSH Password (optional, Keychain)</label>
+                    <input
+                      className="text-input"
+                      type="password"
+                      value={form.ssh_password || ""}
+                      onChange={(e) => setForm({ ...form, ssh_password: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field full">
+                    <label>SSH Private Key Path (optional, e.g. ~/.ssh/id_ed25519)</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        className="text-input"
+                        style={{ flex: 1 }}
+                        placeholder="/Users/you/.ssh/id_ed25519"
+                        value={form.ssh_key_path || ""}
+                        onChange={(e) => setForm({ ...form, ssh_key_path: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          const picked = await open({ multiple: false });
+                          if (picked && typeof picked === "string") {
+                            setForm((f) => ({ ...f, ssh_key_path: picked }));
+                          }
+                        }}
+                      >
+                        Browse...
+                      </button>
+                    </div>
+                  </div>
+                  <div className="form-field full">
+                    <label>Private Key Passphrase (optional, Keychain)</label>
+                    <input
+                      className="text-input"
+                      type="password"
+                      value={form.ssh_passphrase || ""}
+                      onChange={(e) => setForm({ ...form, ssh_passphrase: e.target.value })}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
 

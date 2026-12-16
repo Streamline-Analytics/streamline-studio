@@ -64,6 +64,13 @@ export interface ConnectionProfile {
   google_client_id?: string;
   google_client_secret?: string;
   ssl_mode?: string;
+  ssh_enabled?: boolean;
+  ssh_host?: string;
+  ssh_port?: number;
+  ssh_user?: string;
+  ssh_password?: string;
+  ssh_key_path?: string;
+  ssh_passphrase?: string;
 }
 
 export interface ColumnDef {
@@ -233,4 +240,92 @@ export interface AiSqlResponse {
   sql: string | null;
   is_read_only: boolean;
   model_used: string;
+}
+
+export interface TopValueItem {
+  value: string;
+  count: number;
+  pct: number;
+}
+
+export interface ColumnProfileStats {
+  name: string;
+  data_type: string;
+  total_rows: number;
+  null_count: number;
+  null_pct: number;
+  distinct_count: number;
+  min_val: string | null;
+  max_val: string | null;
+  avg_val: number | null;
+  min_len: number;
+  max_len: number;
+  top_values: TopValueItem[];
+}
+
+export interface TableProfileReport {
+  title: string;
+  row_count: number;
+  column_count: number;
+  truncated: boolean;
+  columns: ColumnProfileStats[];
+}
+
+export interface SchemaDiffCol {
+  column: string;
+  status: "same" | "added" | "removed" | "modified";
+  source_type: string | null;
+  target_type: string | null;
+  source_nullable: boolean | null;
+  target_nullable: boolean | null;
+}
+
+export interface DataDiffCell {
+  key: string;
+  column: string;
+  source_val: string | null;
+  target_val: string | null;
+}
+
+export interface DiffReport {
+  schema_diffs: SchemaDiffCol[];
+  migration_sql: string;
+  source_row_count: number;
+  target_row_count: number;
+  key_columns_used: string[];
+  only_in_source_keys: string[];
+  only_in_target_keys: string[];
+  changed_cells: DataDiffCell[];
+  matched_rows: number;
+}
+
+export interface ErNode {
+  id: string;
+  schema: string;
+  name: string;
+  kind: "TABLE" | "VIEW";
+  columns: ColumnItem[];
+}
+
+export interface ErEdge {
+  from_id: string;
+  to_id: string;
+  kind: "fk" | "lineage";
+  label: string;
+}
+
+export interface ErGraph {
+  database: string;
+  nodes: ErNode[];
+  edges: ErEdge[];
+  mermaid_er: string;
+  mermaid_lineage: string;
+}
+
+export interface SavedSnippet {
+  id: string;
+  name: string;
+  description: string;
+  engine: string;
+  sql: string;
 }

@@ -1375,6 +1375,13 @@ mod tests {
             google_client_id: String::new(),
             google_client_secret: String::new(),
             ssl_mode: String::new(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
         };
 
         let res = execute_query(&profile, Some("PROD"), "SELECT ID, NAME FROM ORDERS", 100, false, false)

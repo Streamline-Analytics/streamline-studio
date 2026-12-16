@@ -6,11 +6,11 @@ use crate::models::{
 };
 use crate::{
     athena, bigquery, clickhouse, databricks, duckdb_engine, mssql, mysql, postgres, snowflake,
-    sqlite, trino,
+    sqlite, ssh_tunnel, trino,
 };
 
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     match p.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::test_connection(&p).await,
         EngineKind::Athena => tokio::task::spawn_blocking(move || athena::test_connection(&p))
@@ -33,7 +33,7 @@ pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, Stri
 }
 
 pub async fn list_databases(profile: &ConnectionProfile) -> Result<Vec<String>, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     match p.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::list_databases(&p).await,
         EngineKind::Athena => tokio::task::spawn_blocking(move || athena::list_databases(&p))
@@ -59,7 +59,7 @@ pub async fn list_objects(
     profile: &ConnectionProfile,
     database: &str,
 ) -> Result<Vec<ObjectItem>, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let db = database.to_string();
     match p.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::list_objects(&p, &db).await,
@@ -90,7 +90,7 @@ pub async fn list_columns(
     schema: &str,
     table: &str,
 ) -> Result<Vec<ColumnItem>, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let db = database.to_string();
     let sch = schema.to_string();
     let tbl = table.to_string();
@@ -128,7 +128,7 @@ pub async fn script_object(
     name: &str,
     kind: &str,
 ) -> Result<String, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let db = database.to_string();
     let sch = schema.to_string();
     let nm = name.to_string();
@@ -168,7 +168,7 @@ pub async fn execute_query(
     estimated_plan: bool,
     actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let db_owned = database.map(String::from);
     let sql_owned = sql.to_string();
 
@@ -219,7 +219,7 @@ pub async fn list_activity(
     profile: &ConnectionProfile,
     database: Option<&str>,
 ) -> Result<Vec<ActiveSessionItem>, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     match p.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::list_activity(&p, database).await,
         EngineKind::Athena => tokio::task::spawn_blocking(move || athena::list_activity(&p))
@@ -246,7 +246,7 @@ pub async fn kill_session(
     database: Option<&str>,
     session_id: &str,
 ) -> Result<String, String> {
-    let p = profile.clone();
+    let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let sid = session_id.to_string();
     match p.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::kill_session(&p, &sid).await,

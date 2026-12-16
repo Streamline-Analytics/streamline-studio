@@ -8,7 +8,7 @@ use once_cell::sync::Lazy;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -76,7 +76,7 @@ pub fn build_service_account_jwt(sa_json: &str) -> Result<(String, String), Stri
     let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
     let signing_input = format!("{}.{}", header, payload);
 
-    let private_key = RsaPrivateKey::from_pkcs8_pem(&sa.private_key)
+    let private_key = PrivateKey::from_pkcs8_pem(&sa.private_key)
         .map_err(|e| format!("Failed parsing Service Account private key PEM: {}", e))?;
     let signing_key = SigningKey::<Sha256>::new(private_key);
     let sig = signing_key.sign(signing_input.as_bytes());
@@ -193,7 +193,7 @@ pub fn interactive_google_sso_login(
         }
     }
 
-    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>Signed in to Google BigQuery</h2><p>You can close this tab and return to Streamline Studio.</p></body></html>";
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>Signed in to Google BigQuery</h2><p>You can close this tab and return to Streamline Studio.</p></body></html>";
     let _ = stream.write_all(html.as_bytes());
     let _ = stream.flush();
 

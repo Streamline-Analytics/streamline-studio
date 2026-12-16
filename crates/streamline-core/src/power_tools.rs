@@ -1,0 +1,1088 @@
+//! Power-User Tools shared across all 12 SQL engines:
+//! 1. Instant Column Data Profiler (null %, distincts, min/max/avg, top-5 value distributions)
+//! 2. Cross-Engine Schema & Data Diff (column diff + ALTER TABLE SQL + key-based row/cell diff)
+//! 3. Interactive ER Diagram & View Lineage (PK/FK inference + View DDL FROM/JOIN parser + Mermaid)
+//! 4. Cross-Engine Federation via Embedded DuckDB (pull from any of the 12 engines → JOIN in DuckDB)
+
+use crate::dispatcher;
+use crate::models::{
+    ColumnDef, ColumnItem, ColumnProfileStats, ConnectionProfile, DataDiffCell, DiffRequest,
+    DiffReport, EngineKind, ErEdge, ErGraph, ErNode, FederationRequest, QueryMessage,
+    QueryResultPayload, ResultSetGrid, SchemaDiffCol, TableProfileReport, TopValueItem,
+};
+use duckdb::Connection as DuckConn;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+/// Quote a schema/table pair appropriately for any of the 12 supported engines.
+pub fn quote_table_for_engine(
+    profile: &ConnectionProfile,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> String {
+    match profile.engine {
+        EngineKind::Fabric | EngineKind::SqlServer => {
+            format!("[{}].[{}]", schema.replace(']', "]]"), table.replace(']', "]]"))
+        }
+        EngineKind::Athena => {
+            let db = if database.is_empty() { schema } else { database };
+            format!("\"{}\".\"{}\"", db.replace('"', "\"\""), table.replace('"', "\"\""))
+        }
+        EngineKind::Snowflake => format!(
+            "\"{}\".\"{}\".\"{}\"",
+            database.replace('"', "\"\""),
+            schema.replace('"', "\"\""),
+            table.replace('"', "\"\"")
+        ),
+        EngineKind::Databricks => {
+            if !profile.catalog.trim().is_empty() {
+                format!("`{}`.`{}`.`{}`", profile.catalog.trim(), database, table)
+            } else {
+                format!("`{}`.`{}`", database, table)
+            }
+        }
+        EngineKind::Bigquery => {
+            if !profile.project_id.trim().is_empty() {
+                format!("`{}.{}.{}`", profile.project_id.trim(), database, table)
+            } else {
+                format!("`{}.{}`", database, table)
+            }
+        }
+        EngineKind::Postgres | EngineKind::Duckdb | EngineKind::Trino => {
+            if schema.is_empty() {
+                format!("\"{}\"", table.replace('"', "\"\""))
+            } else {
+                format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), table.replace('"', "\"\""))
+            }
+        }
+        EngineKind::Mysql | EngineKind::Clickhouse => {
+            let db = if database.is_empty() { schema } else { database };
+            if db.is_empty() {
+                format!("`{}`", table.replace('`', "``"))
+            } else {
+                format!("`{}`.`{}`", db.replace('`', "``"), table.replace('`', "``"))
+            }
+        }
+        EngineKind::Sqlite => format!("\"{}\"", table.replace('"', "\"\"")),
+    }
+}
+
+fn select_sample_sql(
+    profile: &ConnectionProfile,
+    database: &str,
+    schema: &str,
+    table: &str,
+    limit: usize,
+) -> String {
+    let target = quote_table_for_engine(profile, database, schema, table);
+    if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
+        format!("SELECT TOP {} * FROM {}", limit, target)
+    } else {
+        format!("SELECT * FROM {} LIMIT {}", target, limit)
+    }
+}
+
+// ============================================================================
+// 1. Instant Column Data Profiler
+// ============================================================================
+
+pub fn profile_result_grid(title: &str, grid: &ResultSetGrid) -> TableProfileReport {
+    let row_count = grid.rows.len();
+    let mut columns = Vec::with_capacity(grid.columns.len());
+
+    for (col_idx, col) in grid.columns.iter().enumerate() {
+        let mut null_count: usize = 0;
+        let mut freq: HashMap<&str, usize> = HashMap::new();
+        let mut num_sum: f64 = 0.0;
+        let mut num_count: usize = 0;
+        let mut num_min: Option<f64> = None;
+        let mut num_max: Option<f64> = None;
+        let mut str_min: Option<&str> = None;
+        let mut str_max: Option<&str> = None;
+        let mut min_len: usize = usize::MAX;
+        let mut max_len: usize = 0;
+
+        for row in &grid.rows {
+            match row.get(col_idx).and_then(|c| c.as_deref()) {
+                None => null_count += 1,
+                Some(v) => {
+                    *freq.entry(v).or_insert(0) += 1;
+                    let len = v.chars().count();
+                    if len < min_len {
+                        min_len = len;
+                    }
+                    if len > max_len {
+                        max_len = len;
+                    }
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        if n.is_finite() {
+                            num_sum += n;
+                            num_count += 1;
+                            num_min = Some(num_min.map_or(n, |cur| cur.min(n)));
+                            num_max = Some(num_max.map_or(n, |cur| cur.max(n)));
+                        }
+                    }
+                    str_min = Some(str_min.map_or(v, |cur| if v < cur { v } else { cur }));
+                    str_max = Some(str_max.map_or(v, |cur| if v > cur { v } else { cur }));
+                }
+            }
+        }
+
+        let non_null = row_count.saturating_sub(null_count);
+        let all_numeric = non_null > 0 && num_count == non_null;
+        let distinct_count = freq.len();
+
+        let mut top: Vec<(&str, usize)> = freq.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let top_values: Vec<TopValueItem> = top
+            .into_iter()
+            .take(5)
+            .map(|(val, cnt)| TopValueItem {
+                value: if val.len() > 80 {
+                    format!("{}…", &val[..79])
+                } else {
+                    val.to_string()
+                },
+                count: cnt,
+                pct: if row_count > 0 {
+                    (cnt as f64 / row_count as f64) * 100.0
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+
+        let (min_val, max_val, avg_val) = if all_numeric {
+            (
+                num_min.map(|n| format_clean_float(n)),
+                num_max.map(|n| format_clean_float(n)),
+                Some(num_sum / num_count as f64),
+            )
+        } else {
+            (
+                str_min.map(|s| s.chars().take(60).collect()),
+                str_max.map(|s| s.chars().take(60).collect()),
+                None,
+            )
+        };
+
+        columns.push(ColumnProfileStats {
+            name: col.name.clone(),
+            data_type: col.data_type.clone(),
+            total_rows: row_count,
+            null_count,
+            null_pct: if row_count > 0 {
+                (null_count as f64 / row_count as f64) * 100.0
+            } else {
+                0.0
+            },
+            distinct_count,
+            min_val,
+            max_val,
+            avg_val,
+            min_len: if min_len == usize::MAX { 0 } else { min_len },
+            max_len,
+            top_values,
+        });
+    }
+
+    TableProfileReport {
+        title: title.to_string(),
+        row_count,
+        column_count: columns.len(),
+        truncated: grid.truncated,
+        columns,
+    }
+}
+
+fn format_clean_float(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{:.4}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+pub async fn profile_table(
+    profile: &ConnectionProfile,
+    database: &str,
+    schema: &str,
+    table: &str,
+    sample_limit: usize,
+) -> Result<TableProfileReport, String> {
+    let lim = sample_limit.clamp(100, 25_000);
+    let sql = select_sample_sql(profile, database, schema, table, lim);
+    let payload = dispatcher::execute_query(profile, Some(database), &sql, lim, false, false).await?;
+    let grid = payload
+        .result_sets
+        .first()
+        .ok_or_else(|| "Table returned no columns to profile.".to_string())?;
+    Ok(profile_result_grid(&format!("{}.{}", schema, table), grid))
+}
+
+// ============================================================================
+// 2. Cross-Engine Schema & Data Diff
+// ============================================================================
+
+pub async fn compare_tables(req: &DiffRequest) -> Result<DiffReport, String> {
+    let (src_cols, tgt_cols) = tokio::try_join!(
+        dispatcher::list_columns(
+            &req.source.profile,
+            &req.source.database,
+            &req.source.schema,
+            &req.source.table
+        ),
+        dispatcher::list_columns(
+            &req.target.profile,
+            &req.target.database,
+            &req.target.schema,
+            &req.target.table
+        ),
+    )?;
+
+    let _src_map: HashMap<String, &ColumnItem> = src_cols
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+    let tgt_map: HashMap<String, &ColumnItem> = tgt_cols
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut schema_diffs: Vec<SchemaDiffCol> = Vec::new();
+    let mut migration_lines: Vec<String> = Vec::new();
+    let tgt_fq = quote_table_for_engine(
+        &req.target.profile,
+        &req.target.database,
+        &req.target.schema,
+        &req.target.table,
+    );
+
+    for sc in &src_cols {
+        let key = sc.name.to_ascii_lowercase();
+        seen.insert(key.clone());
+        match tgt_map.get(&key) {
+            None => {
+                schema_diffs.push(SchemaDiffCol {
+                    column: sc.name.clone(),
+                    status: "added".to_string(),
+                    source_type: Some(sc.data_type.clone()),
+                    target_type: None,
+                    source_nullable: Some(sc.nullable),
+                    target_nullable: None,
+                });
+                migration_lines.push(format!(
+                    "ALTER TABLE {} ADD {} {};",
+                    tgt_fq, sc.name, sc.data_type
+                ));
+            }
+            Some(tc) => {
+                let same_type = sc.data_type.eq_ignore_ascii_case(&tc.data_type);
+                let same_null = sc.nullable == tc.nullable;
+                let status = if same_type && same_null {
+                    "same"
+                } else {
+                    "modified"
+                };
+                if status == "modified" {
+                    migration_lines.push(format!(
+                        "-- Column {} differs: source={} (null={}) vs target={} (null={})",
+                        sc.name, sc.data_type, sc.nullable, tc.data_type, tc.nullable
+                    ));
+                }
+                schema_diffs.push(SchemaDiffCol {
+                    column: sc.name.clone(),
+                    status: status.to_string(),
+                    source_type: Some(sc.data_type.clone()),
+                    target_type: Some(tc.data_type.clone()),
+                    source_nullable: Some(sc.nullable),
+                    target_nullable: Some(tc.nullable),
+                });
+            }
+        }
+    }
+
+    for tc in &tgt_cols {
+        let key = tc.name.to_ascii_lowercase();
+        if !seen.contains(&key) {
+            schema_diffs.push(SchemaDiffCol {
+                column: tc.name.clone(),
+                status: "removed".to_string(),
+                source_type: None,
+                target_type: Some(tc.data_type.clone()),
+                source_nullable: None,
+                target_nullable: Some(tc.nullable),
+            });
+            migration_lines.push(format!(
+                "-- Target-only column (review before dropping):\n-- ALTER TABLE {} DROP COLUMN {};",
+                tgt_fq, tc.name
+            ));
+        }
+    }
+
+    // Fetch sample rows from both tables concurrently
+    let lim = req.sample_limit.clamp(50, 10_000);
+    let src_sql = select_sample_sql(
+        &req.source.profile,
+        &req.source.database,
+        &req.source.schema,
+        &req.source.table,
+        lim,
+    );
+    let tgt_sql = select_sample_sql(
+        &req.target.profile,
+        &req.target.database,
+        &req.target.schema,
+        &req.target.table,
+        lim,
+    );
+
+    let (src_res, tgt_res) = tokio::try_join!(
+        dispatcher::execute_query(&req.source.profile, Some(&req.source.database), &src_sql, lim, false, false),
+        dispatcher::execute_query(&req.target.profile, Some(&req.target.database), &tgt_sql, lim, false, false),
+    )?;
+
+    let src_grid = src_res.result_sets.first();
+    let tgt_grid = tgt_res.result_sets.first();
+
+    let source_row_count = src_grid.map(|g| g.rows.len()).unwrap_or(0);
+    let target_row_count = tgt_grid.map(|g| g.rows.len()).unwrap_or(0);
+
+    // Resolve key columns (user-provided -> PKs -> first shared column)
+    let mut key_cols: Vec<String> = req
+        .key_columns
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if key_cols.is_empty() {
+        for c in &src_cols {
+            if c.is_primary_key && tgt_map.contains_key(&c.name.to_ascii_lowercase()) {
+                key_cols.push(c.name.clone());
+            }
+        }
+    }
+    if key_cols.is_empty() {
+        if let Some(first_shared) = src_cols
+            .iter()
+            .find(|c| tgt_map.contains_key(&c.name.to_ascii_lowercase()))
+        {
+            key_cols.push(first_shared.name.clone());
+        }
+    }
+
+    let mut only_in_source_keys = Vec::new();
+    let mut only_in_target_keys = Vec::new();
+    let mut changed_cells = Vec::new();
+    let mut matched_rows = 0usize;
+
+    if let (Some(sg), Some(tg)) = (src_grid, tgt_grid) {
+        let s_idx: HashMap<String, usize> = sg
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.to_ascii_lowercase(), i))
+            .collect();
+        let t_idx: HashMap<String, usize> = tg
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.to_ascii_lowercase(), i))
+            .collect();
+
+        let key_pairs: Vec<(usize, usize)> = key_cols
+            .iter()
+            .filter_map(|k| {
+                let low = k.to_ascii_lowercase();
+                Some((*s_idx.get(&low)?, *t_idx.get(&low)?))
+            })
+            .collect();
+
+        let shared_cols: Vec<(String, usize, usize)> = sg
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(si, c)| {
+                let ti = *t_idx.get(&c.name.to_ascii_lowercase())?;
+                Some((c.name.clone(), si, ti))
+            })
+            .collect();
+
+        if !key_pairs.is_empty() {
+            let mut s_rows: HashMap<String, &Vec<Option<String>>> = HashMap::new();
+            for r in &sg.rows {
+                let k = key_pairs
+                    .iter()
+                    .map(|(si, _)| r.get(*si).and_then(|v| v.as_deref()).unwrap_or("NULL"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                s_rows.entry(k).or_insert(r);
+            }
+
+            let mut t_rows: HashMap<String, &Vec<Option<String>>> = HashMap::new();
+            for r in &tg.rows {
+                let k = key_pairs
+                    .iter()
+                    .map(|(_, ti)| r.get(*ti).and_then(|v| v.as_deref()).unwrap_or("NULL"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                t_rows.entry(k).or_insert(r);
+            }
+
+            for (k, sr) in &s_rows {
+                match t_rows.get(k) {
+                    None => {
+                        if only_in_source_keys.len() < 100 {
+                            only_in_source_keys.push(k.clone());
+                        }
+                    }
+                    Some(tr) => {
+                        let mut row_same = true;
+                        for (cname, si, ti) in &shared_cols {
+                            let sv = sr.get(*si).cloned().flatten();
+                            let tv = tr.get(*ti).cloned().flatten();
+                            if sv != tv {
+                                row_same = false;
+                                if changed_cells.len() < 200 {
+                                    changed_cells.push(DataDiffCell {
+                                        key: k.clone(),
+                                        column: cname.clone(),
+                                        source_val: sv,
+                                        target_val: tv,
+                                    });
+                                }
+                            }
+                        }
+                        if row_same {
+                            matched_rows += 1;
+                        }
+                    }
+                }
+            }
+
+            for k in t_rows.keys() {
+                if !s_rows.contains_key(k) && only_in_target_keys.len() < 100 {
+                    only_in_target_keys.push(k.clone());
+                }
+            }
+        }
+    }
+
+    let migration_sql = if migration_lines.is_empty() {
+        "-- Schemas are identical (0 column differences).".to_string()
+    } else {
+        migration_lines.join("\n")
+    };
+
+    Ok(DiffReport {
+        schema_diffs,
+        migration_sql,
+        source_row_count,
+        target_row_count,
+        key_columns_used: key_cols,
+        only_in_source_keys,
+        only_in_target_keys,
+        changed_cells,
+        matched_rows,
+    })
+}
+
+// ============================================================================
+// 3. Interactive ER Diagram & View Lineage
+// ============================================================================
+
+fn sanitize_mermaid_id(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if out.chars().next().map_or(true, |c| c.is_ascii_digit()) {
+        out.insert(0, 'T');
+    }
+    out
+}
+
+pub fn extract_referenced_tables_from_sql(sql: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let tokens: Vec<&str> = sql
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for i in 0..tokens.len() {
+        let up = tokens[i].to_ascii_uppercase();
+        if matches!(up.as_str(), "FROM" | "JOIN") {
+            if let Some(raw_next) = tokens.get(i + 1) {
+                let cleaned = raw_next
+                    .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`' | ';'))
+                    .to_string();
+                let low = cleaned.to_ascii_lowercase();
+                if !low.is_empty()
+                    && !matches!(low.as_str(), "select" | "lateral" | "unnest" | "values")
+                {
+                    // Take final table segment after any schema/db prefix
+                    let leaf = cleaned
+                        .split('.')
+                        .last()
+                        .unwrap_or(&cleaned)
+                        .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
+                        .to_ascii_lowercase();
+                    if !leaf.is_empty() && !refs.contains(&leaf) {
+                        refs.push(leaf);
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub async fn build_er_lineage(
+    profile: &ConnectionProfile,
+    database: &str,
+    max_objects: usize,
+) -> Result<ErGraph, String> {
+    let cap = max_objects.clamp(5, 60);
+    let objects = dispatcher::list_objects(profile, database).await?;
+    let selected: Vec<_> = objects
+        .into_iter()
+        .filter(|o| o.kind == "TABLE" || o.kind == "VIEW")
+        .take(cap)
+        .collect();
+
+    let mut nodes: Vec<ErNode> = Vec::with_capacity(selected.len());
+    let mut view_ddls: Vec<(String, String)> = Vec::new();
+
+    for obj in &selected {
+        let cols = dispatcher::list_columns(profile, database, &obj.schema, &obj.name)
+            .await
+            .unwrap_or_default();
+        let node_id = format!("{}.{}", obj.schema, obj.name);
+        if obj.kind == "VIEW" {
+            if let Ok(ddl) =
+                dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW").await
+            {
+                view_ddls.push((node_id.clone(), ddl));
+            }
+        }
+        nodes.push(ErNode {
+            id: node_id,
+            schema: obj.schema.clone(),
+            name: obj.name.clone(),
+            kind: obj.kind.clone(),
+            columns: cols,
+        });
+    }
+
+    let mut edges: Vec<ErEdge> = Vec::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+
+    // Map lowercase table/view names (both bare & schema-qualified) to node IDs
+    let mut name_to_id: HashMap<String, String> = HashMap::new();
+    for n in &nodes {
+        name_to_id.insert(n.name.to_ascii_lowercase(), n.id.clone());
+        name_to_id.insert(n.id.to_ascii_lowercase(), n.id.clone());
+    }
+
+    // 1. Infer FK relationships: `<entity>_id` or `<entity>id` matching another table
+    for n in &nodes {
+        for col in &n.columns {
+            let clow = col.name.to_ascii_lowercase();
+            let candidate_base = if let Some(b) = clow.strip_suffix("_id") {
+                Some(b.to_string())
+            } else if clow.ends_with("id") && clow.len() > 3 {
+                Some(clow[..clow.len() - 2].to_string())
+            } else {
+                None
+            };
+
+            if let Some(base) = candidate_base {
+                let guesses = [
+                    base.clone(),
+                    format!("{}s", base),
+                    format!("dim_{}", base),
+                    format!("tbl_{}", base),
+                ];
+                for g in guesses {
+                    if let Some(target_id) = name_to_id.get(&g) {
+                        if target_id != &n.id {
+                            let ek = format!("fk:{}->{}", n.id, target_id);
+                            if seen_edges.insert(ek) {
+                                edges.push(ErEdge {
+                                    from_id: n.id.clone(),
+                                    to_id: target_id.clone(),
+                                    kind: "fk".to_string(),
+                                    label: col.name.clone(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. View lineage edges from view DDL FROM/JOIN clauses
+    for (view_id, ddl) in &view_ddls {
+        for ref_name in extract_referenced_tables_from_sql(ddl) {
+            if let Some(src_id) = name_to_id.get(&ref_name) {
+                if src_id != view_id {
+                    let ek = format!("lin:{}->{}", src_id, view_id);
+                    if seen_edges.insert(ek) {
+                        edges.push(ErEdge {
+                            from_id: src_id.clone(),
+                            to_id: view_id.clone(),
+                            kind: "lineage".to_string(),
+                            label: "reads".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Build Mermaid erDiagram
+    let mut er = String::from("erDiagram\n");
+    for n in &nodes {
+        let mid = sanitize_mermaid_id(&n.id);
+        er.push_str(&format!("  {} {{\n", mid));
+        for c in n.columns.iter().take(12) {
+            let clean_type = sanitize_mermaid_id(&c.data_type);
+            let clean_col = sanitize_mermaid_id(&c.name);
+            let pk = if c.is_primary_key { " PK" } else { "" };
+            er.push_str(&format!("    {} {}{}\n", clean_type, clean_col, pk));
+        }
+        er.push_str("  }\n");
+    }
+    for e in edges.iter().filter(|e| e.kind == "fk") {
+        er.push_str(&format!(
+            "  {} }}o--|| {} : \"{}\"\n",
+            sanitize_mermaid_id(&e.from_id),
+            sanitize_mermaid_id(&e.to_id),
+            e.label
+        ));
+    }
+
+    // Build Mermaid lineage flowchart
+    let mut lin = String::from("flowchart LR\n");
+    for n in &nodes {
+        let mid = sanitize_mermaid_id(&n.id);
+        let shape = if n.kind == "VIEW" {
+            format!("  {}([\"{} (VIEW)\"])\n", mid, n.id)
+        } else {
+            format!("  {}[\"{}\"]\n", mid, n.id)
+        };
+        lin.push_str(&shape);
+    }
+    for e in &edges {
+        let arrow = if e.kind == "lineage" { "-->" } else { "-.->" };
+        lin.push_str(&format!(
+            "  {} {}|{}| {}\n",
+            sanitize_mermaid_id(&e.from_id),
+            arrow,
+            e.label,
+            sanitize_mermaid_id(&e.to_id)
+        ));
+    }
+
+    Ok(ErGraph {
+        database: database.to_string(),
+        nodes,
+        edges,
+        mermaid_er: er,
+        mermaid_lineage: lin,
+    })
+}
+
+// ============================================================================
+// 4. Cross-Engine Federation via Embedded DuckDB
+// ============================================================================
+
+fn validate_alias(alias: &str) -> Result<String, String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!(
+            "Invalid federation table alias '{}': use letters, digits, and underscores only.",
+            alias
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn infer_duck_col_type(grid: &ResultSetGrid, col_idx: usize) -> &'static str {
+    let mut seen_any = false;
+    let mut all_int = true;
+    let mut all_float = true;
+    let mut all_bool = true;
+
+    for row in grid.rows.iter().take(500) {
+        if let Some(val) = row.get(col_idx).and_then(|c| c.as_deref()) {
+            let t = val.trim();
+            if t.is_empty() {
+                continue;
+            }
+            seen_any = true;
+            if t.parse::<i64>().is_err() {
+                all_int = false;
+            }
+            if t.parse::<f64>().ok().filter(|f| f.is_finite()).is_none() {
+                all_float = false;
+            }
+            if !matches!(t.to_ascii_lowercase().as_str(), "true" | "false") {
+                all_bool = false;
+            }
+        }
+    }
+
+    if !seen_any {
+        "VARCHAR"
+    } else if all_bool {
+        "BOOLEAN"
+    } else if all_int {
+        "BIGINT"
+    } else if all_float {
+        "DOUBLE"
+    } else {
+        "VARCHAR"
+    }
+}
+
+pub async fn run_federated_query(req: &FederationRequest) -> Result<QueryResultPayload, String> {
+    let start = Instant::now();
+    if req.sources.is_empty() {
+        return Err("Add at least one federation source table/query.".to_string());
+    }
+    if req.federated_sql.trim().is_empty() {
+        return Err("Enter a DuckDB federated SQL query to run across your sources.".to_string());
+    }
+
+    // 1. Fetch each source from its native engine
+    let mut materialized: Vec<(String, ResultSetGrid)> = Vec::with_capacity(req.sources.len());
+    for src in &req.sources {
+        let alias = validate_alias(&src.alias)?;
+        let db_opt = if src.database.trim().is_empty() {
+            None
+        } else {
+            Some(src.database.as_str())
+        };
+        let lim = src.max_rows.clamp(1, 50_000);
+        let payload = dispatcher::execute_query(&src.profile, db_opt, &src.sql, lim, false, false)
+            .await
+            .map_err(|e| format!("Source '{}' ({}) failed: {}", alias, src.profile.name, e))?;
+        let grid = payload
+            .result_sets
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Source '{}' returned no result rows.", alias))?;
+        materialized.push((alias, grid));
+    }
+
+    // 2. Load into in-memory DuckDB and execute federated SQL on a blocking thread
+    let fed_sql = req.federated_sql.clone();
+    let max_rows = req.max_rows.clamp(1, 50_000);
+    tokio::task::spawn_blocking(move || {
+        let conn = DuckConn::open_in_memory()
+            .map_err(|e| format!("DuckDB federation init failed: {}", e))?;
+
+        let mut load_summary = Vec::new();
+        for (alias, grid) in &materialized {
+            if grid.columns.is_empty() {
+                continue;
+            }
+            let col_types: Vec<&str> = (0..grid.columns.len())
+                .map(|i| infer_duck_col_type(grid, i))
+                .collect();
+            let col_defs: Vec<String> = grid
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("\"{}\" {}", c.name.replace('"', "\"\""), col_types[i]))
+                .collect();
+            let create_sql = format!("CREATE TABLE \"{}\" ({})", alias, col_defs.join(", "));
+            conn.execute(&create_sql, [])
+                .map_err(|e| format!("Federation CREATE TABLE '{}' failed: {}", alias, e))?;
+
+            let placeholders = vec!["?"; grid.columns.len()].join(", ");
+            let insert_sql = format!("INSERT INTO \"{}\" VALUES ({})", alias, placeholders);
+            let mut insert_stmt = conn
+                .prepare(&insert_sql)
+                .map_err(|e| format!("Federation prepare '{}' failed: {}", alias, e))?;
+
+            for row in &grid.rows {
+                let vals: Vec<duckdb::types::Value> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cell)| match cell.as_deref() {
+                        None => duckdb::types::Value::Null,
+                        Some(s) => match col_types.get(i).copied().unwrap_or("VARCHAR") {
+                            "BIGINT" => s
+                                .trim()
+                                .parse::<i64>()
+                                .map(duckdb::types::Value::BigInt)
+                                .unwrap_or(duckdb::types::Value::Null),
+                            "DOUBLE" => s
+                                .trim()
+                                .parse::<f64>()
+                                .map(duckdb::types::Value::Double)
+                                .unwrap_or(duckdb::types::Value::Null),
+                            "BOOLEAN" => duckdb::types::Value::Boolean(s.trim().eq_ignore_ascii_case("true")),
+                            _ => duckdb::types::Value::Text(s.to_string()),
+                        },
+                    })
+                    .collect();
+                insert_stmt
+                    .execute(duckdb::params_from_iter(vals))
+                    .map_err(|e| format!("Federation insert row failed: {}", e))?;
+            }
+            load_summary.push(format!("{} ({} rows)", alias, grid.rows.len()));
+        }
+
+        let mut stmt = conn
+            .prepare(fed_sql.trim())
+            .map_err(|e| format!("Federated SQL error: {}", e))?;
+        let mut rows_iter = stmt
+            .query([])
+            .map_err(|e| format!("Federated query failed: {}", e))?;
+
+        let mut cols: Vec<ColumnDef> = Vec::new();
+        let mut out_rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut total = 0usize;
+
+        while let Some(row) = rows_iter.next().map_err(|e| e.to_string())? {
+            if cols.is_empty() {
+                let s = row.as_ref();
+                for i in 0..s.column_count() {
+                    cols.push(ColumnDef {
+                        name: s.column_name(i).map(|x| x.to_string()).unwrap_or_else(|_| format!("col_{}", i)),
+                        data_type: s.column_type(i).to_string(),
+                    });
+                }
+            }
+            total += 1;
+            if out_rows.len() < max_rows {
+                let mut line = Vec::with_capacity(cols.len());
+                for i in 0..cols.len() {
+                    let v = row.get_ref(i).ok().and_then(|vr| match vr {
+                        duckdb::types::ValueRef::Null => None,
+                        duckdb::types::ValueRef::Boolean(b) => Some(b.to_string()),
+                        duckdb::types::ValueRef::TinyInt(n) => Some(n.to_string()),
+                        duckdb::types::ValueRef::SmallInt(n) => Some(n.to_string()),
+                        duckdb::types::ValueRef::Int(n) => Some(n.to_string()),
+                        duckdb::types::ValueRef::BigInt(n) => Some(n.to_string()),
+                        duckdb::types::ValueRef::HugeInt(n) => Some(n.to_string()),
+                        duckdb::types::ValueRef::Float(f) => Some(f.to_string()),
+                        duckdb::types::ValueRef::Double(f) => Some(f.to_string()),
+                        duckdb::types::ValueRef::Decimal(d) => Some(d.to_string()),
+                        duckdb::types::ValueRef::Text(b) => Some(String::from_utf8_lossy(b).to_string()),
+                        other => Some(format!("{:?}", other)),
+                    });
+                    line.push(v);
+                }
+                out_rows.push(line);
+            }
+        }
+
+        let elapsed = start.elapsed().as_millis() as u64;
+        Ok(QueryResultPayload {
+            result_sets: vec![ResultSetGrid {
+                columns: cols,
+                truncated: total > out_rows.len(),
+                total_rows_read: total,
+                rows: out_rows,
+            }],
+            messages: vec![QueryMessage {
+                level: "info".to_string(),
+                text: format!(
+                    "Cross-Engine DuckDB Federation completed ({} rows) in {} ms. Sources loaded: {}",
+                    total,
+                    elapsed,
+                    load_summary.join(", ")
+                ),
+                line: None,
+            }],
+            execution_ms: elapsed,
+            engine_ms: Some(elapsed as i64),
+            data_scanned_bytes: None,
+            plan_xml: None,
+            plan_tree: None,
+            plan_mode: None,
+            missing_indexes: vec![],
+        })
+    })
+    .await
+    .map_err(|e| format!("Federation task failed: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AuthMode, DiffTarget, FederationSource};
+
+    fn make_local_profile(engine: EngineKind, path: &std::path::Path) -> ConnectionProfile {
+        ConnectionProfile {
+            id: format!("test-{}", uuid::Uuid::new_v4()),
+            name: format!("{:?} Test", engine),
+            engine,
+            auth_mode: AuthMode::LocalFile,
+            host: String::new(),
+            port: 0,
+            database: "main".to_string(),
+            username: String::new(),
+            password: String::new(),
+            access_token: String::new(),
+            trust_server_certificate: false,
+            aws_profile: String::new(),
+            aws_region: String::new(),
+            catalog: String::new(),
+            workgroup: String::new(),
+            s3_output_location: String::new(),
+            result_fetcher: String::new(),
+            account: String::new(),
+            warehouse: String::new(),
+            role: String::new(),
+            schema_name: String::new(),
+            http_path: String::new(),
+            tenant_id: String::new(),
+            aws_sso_start_url: String::new(),
+            aws_sso_region: String::new(),
+            aws_sso_account_id: String::new(),
+            aws_sso_role_name: String::new(),
+            file_path: path.to_string_lossy().to_string(),
+            project_id: String::new(),
+            location: String::new(),
+            service_account_json: String::new(),
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            ssl_mode: String::new(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
+        }
+    }
+
+    #[test]
+    fn column_profiler_computes_nulls_distincts_numeric_stats_and_top_values() {
+        let grid = ResultSetGrid {
+            columns: vec![
+                ColumnDef { name: "amount".into(), data_type: "DOUBLE".into() },
+                ColumnDef { name: "region".into(), data_type: "VARCHAR".into() },
+            ],
+            rows: vec![
+                vec![Some("10".into()), Some("AU".into())],
+                vec![Some("20".into()), Some("AU".into())],
+                vec![Some("30".into()), Some("NZ".into())],
+                vec![None, None],
+            ],
+            truncated: false,
+            total_rows_read: 4,
+        };
+        let rep = profile_result_grid("sales", &grid);
+        assert_eq!(rep.row_count, 4);
+        assert_eq!(rep.columns[0].null_count, 1);
+        assert_eq!(rep.columns[0].min_val.as_deref(), Some("10"));
+        assert_eq!(rep.columns[0].max_val.as_deref(), Some("30"));
+        assert!((rep.columns[0].avg_val.unwrap() - 20.0).abs() < 1e-6);
+        assert_eq!(rep.columns[1].top_values[0].value, "AU");
+        assert_eq!(rep.columns[1].top_values[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn cross_engine_diff_er_lineage_and_duckdb_federation() {
+        let duck_path = std::env::temp_dir().join(format!("p_duck_{}.duckdb", uuid::Uuid::new_v4()));
+        let sq_path = std::env::temp_dir().join(format!("p_sq_{}.sqlite", uuid::Uuid::new_v4()));
+        let duck = make_local_profile(EngineKind::Duckdb, &duck_path);
+        let sq = make_local_profile(EngineKind::Sqlite, &sq_path);
+
+        dispatcher::execute_query(
+            &duck,
+            None,
+            "CREATE TABLE customers (id INTEGER, name VARCHAR); \
+             CREATE TABLE orders (id INTEGER, customer_id INTEGER, amount DOUBLE); \
+             INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob'); \
+             INSERT INTO orders VALUES (10, 1, 100.0), (11, 2, 250.0); \
+             CREATE VIEW vw_order_totals AS SELECT c.name, SUM(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.name;",
+            100,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        dispatcher::execute_query(
+            &sq,
+            None,
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT); \
+             INSERT INTO customers VALUES (1, 'Alice', 'Gold'), (2, 'Robert', 'Silver'), (3, 'Cara', 'Bronze');",
+            100,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // 1. Cross-engine Schema & Data Diff (DuckDB vs SQLite!)
+        let diff = compare_tables(&DiffRequest {
+            source: DiffTarget { profile: duck.clone(), database: String::new(), schema: "main".into(), table: "customers".into() },
+            target: DiffTarget { profile: sq.clone(), database: "main".into(), schema: "main".into(), table: "customers".into() },
+            key_columns: vec!["id".into()],
+            sample_limit: 500,
+        })
+        .await
+        .unwrap();
+        assert_eq!(diff.source_row_count, 2);
+        assert_eq!(diff.target_row_count, 3);
+        assert!(diff.only_in_target_keys.contains(&"3".to_string()));
+        assert!(diff.changed_cells.iter().any(|c| c.key == "2" && c.column == "name"));
+
+        // 2. ER Diagram & View Lineage on DuckDB
+        let er = build_er_lineage(&duck, "", 20).await.unwrap();
+        assert!(er.nodes.len() >= 3);
+        assert!(er.edges.iter().any(|e| e.kind == "fk"));
+        assert!(er.edges.iter().any(|e| e.kind == "lineage"));
+        assert!(er.mermaid_er.contains("erDiagram"));
+
+        // 3. Cross-Engine Federation (JOIN DuckDB orders + SQLite customers tier in one SQL query!)
+        let fed = run_federated_query(&FederationRequest {
+            sources: vec![
+                FederationSource {
+                    alias: "duck_orders".into(),
+                    profile: duck.clone(),
+                    database: String::new(),
+                    sql: "SELECT id, customer_id, amount FROM orders".into(),
+                    max_rows: 1000,
+                },
+                FederationSource {
+                    alias: "sqlite_tiers".into(),
+                    profile: sq.clone(),
+                    database: "main".into(),
+                    sql: "SELECT id, tier FROM customers".into(),
+                    max_rows: 1000,
+                },
+            ],
+            federated_sql: "SELECT t.tier, SUM(o.amount) AS rev FROM duck_orders o JOIN sqlite_tiers t ON o.customer_id = t.id GROUP BY t.tier ORDER BY rev DESC".into(),
+            max_rows: 100,
+        })
+        .await
+        .unwrap();
+        assert_eq!(fed.result_sets[0].rows.len(), 2);
+        assert_eq!(fed.result_sets[0].rows[0][0].as_deref(), Some("Silver"));
+        assert_eq!(fed.result_sets[0].rows[0][1].as_deref(), Some("250"));
+
+        let _ = std::fs::remove_file(&duck_path);
+        let _ = std::fs::remove_file(&sq_path);
+    }
+}

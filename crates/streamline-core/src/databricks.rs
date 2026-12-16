@@ -950,6 +950,13 @@ Output [2]: [id#1, total#2]";
             google_client_id: String::new(),
             google_client_secret: String::new(),
             ssl_mode: String::new(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
         };
 
         assert_eq!(extract_warehouse_id(&profile).unwrap(), "wh12345");
@@ -1034,6 +1041,13 @@ Output [2]: [id#1, total#2]";
             google_client_id: String::new(),
             google_client_secret: String::new(),
             ssl_mode: String::new(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
         };
 
         let items = list_activity(&profile).await.expect("list_activity should succeed");

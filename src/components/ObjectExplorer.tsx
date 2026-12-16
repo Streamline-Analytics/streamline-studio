@@ -19,6 +19,7 @@ import {
   FileCode2,
   Hash,
   Copy,
+  BarChart3,
 } from "lucide-react";
 import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
 
@@ -32,6 +33,7 @@ interface Props {
   onDeleteConnection: (id: string) => void;
   onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
+  onProfileObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onScriptObject: (conn: ConnectionProfile, db: string, obj: ObjectItem, asAlter?: boolean) => void;
   onNewQueryInDb: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
@@ -59,6 +61,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   onDeleteConnection,
   onSelectTop1000,
   onCountRows,
+  onProfileObject,
   onScriptObject,
   onNewQueryInDb,
   onCopyText,
@@ -555,6 +558,17 @@ export const ObjectExplorer: React.FC<Props> = ({
                   >
                     <Hash size={13} /> Count Rows
                   </button>
+                  {onProfileObject && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        onProfileObject(ctxMenu.conn, ctxMenu.db, ctxMenu.obj);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <BarChart3 size={13} /> Profile Table (Top 5k)
+                    </button>
+                  )}
                 </>
               )}
               <div className="ctx-sep" />

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use streamline_core::models::{ConnectionProfile, QueryResultPayload, ResultSetGrid};
-use streamline_core::{ai, dispatcher, io_transfer, store};
+use streamline_core::{ai, dispatcher, io_transfer, power_tools, store};
 
 #[derive(Parser)]
 #[command(
@@ -401,6 +401,34 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
                 "required": ["connection"]
             }
         }),
+        json!({
+            "name": "profile_table",
+            "description": "Profile a table or view (null %, distinct counts, min/max/avg, top-5 value distributions) across any of the 12 SQL engines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "schema": { "type": "string", "default": "dbo" },
+                    "table": { "type": "string" },
+                    "sample_limit": { "type": "integer", "default": 5000 }
+                },
+                "required": ["connection", "database", "table"]
+            }
+        }),
+        json!({
+            "name": "er_lineage",
+            "description": "Generate an Entity-Relationship graph & View-to-Table SQL lineage (including Mermaid erDiagram & flowchart) for a database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "max_objects": { "type": "integer", "default": 30 }
+                },
+                "required": ["connection", "database"]
+            }
+        }),
     ];
 
     if allow_view_deploy || allow_write {
@@ -506,6 +534,22 @@ async fn handle_mcp_tool(
             let db = args.get("database").and_then(|v| v.as_str());
             let items = dispatcher::list_activity(&p, db).await?;
             serde_json::to_string_pretty(&items).map_err(|e| e.to_string())
+        }
+        "profile_table" => {
+            let p = find_connection(&get_str("connection"))?;
+            let schema = {
+                let s = get_str("schema");
+                if s.is_empty() { "dbo".to_string() } else { s }
+            };
+            let lim = args.get("sample_limit").and_then(|v| v.as_u64()).unwrap_or(5000) as usize;
+            let rep = power_tools::profile_table(&p, &get_str("database"), &schema, &get_str("table"), lim).await?;
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())
+        }
+        "er_lineage" => {
+            let p = find_connection(&get_str("connection"))?;
+            let max_objs = args.get("max_objects").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+            let g = power_tools::build_er_lineage(&p, &get_str("database"), max_objs).await?;
+            serde_json::to_string_pretty(&g).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool '{}'", other)),
     }

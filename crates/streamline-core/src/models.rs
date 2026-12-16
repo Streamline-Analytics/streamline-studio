@@ -133,10 +133,29 @@ pub struct ConnectionProfile {
     // Postgres / MySQL / ClickHouse / Trino TLS flag ("disable" | "prefer" | "require")
     #[serde(default)]
     pub ssl_mode: String,
+    // Pure-Rust SSH Bastion Tunnel (russh) — works on VPC Postgres, MySQL, SQL Server, ClickHouse, Trino
+    #[serde(default)]
+    pub ssh_enabled: bool,
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_password: String,
+    #[serde(default)]
+    pub ssh_key_path: String,
+    #[serde(default)]
+    pub ssh_passphrase: String,
 }
 
 fn default_port() -> u16 {
     1433
+}
+
+fn default_ssh_port() -> u16 {
+    22
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,4 +267,150 @@ pub struct ImportPreview {
     pub columns: Vec<ImportColumnSpec>,
     pub sample_rows: Vec<Vec<Option<String>>>,
     pub total_rows: usize,
+}
+
+// ---------- Power-User Feature Models (v0.5.0) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopValueItem {
+    pub value: String,
+    pub count: usize,
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnProfileStats {
+    pub name: String,
+    pub data_type: String,
+    pub total_rows: usize,
+    pub null_count: usize,
+    pub null_pct: f64,
+    pub distinct_count: usize,
+    pub min_val: Option<String>,
+    pub max_val: Option<String>,
+    pub avg_val: Option<f64>,
+    pub min_len: usize,
+    pub max_len: usize,
+    pub top_values: Vec<TopValueItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableProfileReport {
+    pub title: String,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub truncated: bool,
+    pub columns: Vec<ColumnProfileStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaDiffCol {
+    pub column: String,
+    pub status: String, // "same" | "added" | "removed" | "modified"
+    pub source_type: Option<String>,
+    pub target_type: Option<String>,
+    pub source_nullable: Option<bool>,
+    pub target_nullable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataDiffCell {
+    pub key: String,
+    pub column: String,
+    pub source_val: Option<String>,
+    pub target_val: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffTarget {
+    pub profile: ConnectionProfile,
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffRequest {
+    pub source: DiffTarget,
+    pub target: DiffTarget,
+    #[serde(default)]
+    pub key_columns: Vec<String>,
+    #[serde(default = "default_diff_limit")]
+    pub sample_limit: usize,
+}
+
+fn default_diff_limit() -> usize {
+    2000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub schema_diffs: Vec<SchemaDiffCol>,
+    pub migration_sql: String,
+    pub source_row_count: usize,
+    pub target_row_count: usize,
+    pub key_columns_used: Vec<String>,
+    pub only_in_source_keys: Vec<String>,
+    pub only_in_target_keys: Vec<String>,
+    pub changed_cells: Vec<DataDiffCell>,
+    pub matched_rows: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErNode {
+    pub id: String,
+    pub schema: String,
+    pub name: String,
+    pub kind: String, // "TABLE" | "VIEW"
+    pub columns: Vec<ColumnItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: String, // "fk" | "lineage"
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErGraph {
+    pub database: String,
+    pub nodes: Vec<ErNode>,
+    pub edges: Vec<ErEdge>,
+    pub mermaid_er: String,
+    pub mermaid_lineage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationSource {
+    pub alias: String,
+    pub profile: ConnectionProfile,
+    #[serde(default)]
+    pub database: String,
+    pub sql: String,
+    #[serde(default = "default_fed_rows")]
+    pub max_rows: usize,
+}
+
+fn default_fed_rows() -> usize {
+    25_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationRequest {
+    pub sources: Vec<FederationSource>,
+    pub federated_sql: String,
+    #[serde(default = "default_fed_rows")]
+    pub max_rows: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSnippet {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub engine: String, // "" = all engines
+    pub sql: String,
 }

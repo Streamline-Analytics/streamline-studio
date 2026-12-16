@@ -45,6 +45,14 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai).
 - **Offline Monaco SQL Editor:** Bundled locally (zero CDN calls), alias-aware IntelliSense (toggleable in Settings), SQL Formatter (`⇧⌥F`), Open/Save `.sql` (`⌘O`/`⌘S`), searchable Query History (`⌘H`), multi-tab workspace (`⌘T`), `⌘↵`/`F5` run selection, multi-batch `GO` splitting, and cancellation.
 - **Estimated & Actual Execution Plan Viewer:** Unified visual operator tree across all 12 engines with Actual Rows & Elapsed Time, Missing Index recommendations, click-and-drag pan, zoom, and Raw XML/JSON/Text toggle.
 - **Bring-Your-Own-AI SQL Copilot (`⌘K`):** Connect your own **OpenAI**, **Google Gemini**, **Azure OpenAI / Microsoft Foundry** (API Key or Entra ID Browser SSO), or **Local / OpenAI-Compatible** (Ollama, LM Studio, vLLM) model directly from Rust. Metadata-only (0 rows sent), automatic zero-scan `Est. Plan` dry-run validation & self-healing, **Explain Plan**, and strict read-only safety gate.
+- **Power-User Analytics Suite (All 12 Engines):**
+  - **Instant Column Data Profiler:** 1-click Null %, Distincts, Min/Max/Avg, and Top-5 distribution bars on any result grid or table.
+  - **Cross-Engine Schema & Data Diff:** Compare any two tables across environments or clouds with generated `ALTER TABLE` migration SQL and key-based row/cell diffs.
+  - **Cross-Engine Federation (Embedded DuckDB):** Pull tables/queries from multiple engines and `JOIN` them locally inside embedded DuckDB in milliseconds.
+  - **Interactive ER Diagram & View Lineage:** Auto-inferred PK/FK relationships and View-to-Table SQL dependency graphs with Mermaid `erDiagram` and `flowchart LR` export.
+  - **Parameterized SQL Snippets:** Reusable `{{param:default}}` SQL templates with interactive parameter prompts.
+  - **Inline Result Grid Editor:** Stage cell edits in-place and preview exact `UPDATE` SQL before committing.
+  - **Pure-Rust SSH Bastion Tunneling (`russh`):** Connect to private VPC Postgres, MySQL, SQL Server, ClickHouse, and Trino servers through jump hosts with zero external OpenSSH CLI dependency.
 - **Live Activity Monitor & Native Export/Import:** Inspect running sessions and kill runaway queries; export any grid to **Excel (`.xlsx`)**, **CSV**, or **Apache Parquet**; bulk-import CSV/Excel into SQL Server / Fabric.
 
 ## Security Architecture

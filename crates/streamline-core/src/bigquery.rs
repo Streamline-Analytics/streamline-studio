@@ -717,11 +717,12 @@ mod tests {
                         r#"{"jobComplete":true,"totalRows":"1","totalBytesProcessed":"10485760","schema":{"fields":[{"name":"ok","type":"INTEGER"}]},"rows":[{"f":[{"v":"42"}]}]}"#
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 }
             }
         });
@@ -761,6 +762,13 @@ mod tests {
             google_client_id: String::new(),
             google_client_secret: String::new(),
             ssl_mode: String::new(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
         };
 
         let res = execute_query(&profile, Some("analytics"), "SELECT 42 AS ok", 100, false, false)

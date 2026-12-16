@@ -25,6 +25,12 @@ import {
   FolderOpen,
   Save,
   AlignLeft,
+  BarChart3,
+  GitCompare,
+  Layers,
+  Network,
+  BookMarked,
+  Pencil,
 } from "lucide-react";
 import {
   AiConfig,
@@ -36,6 +42,7 @@ import {
   QueryHistoryEntry,
   QueryResultPayload,
   QueryTab,
+  TableProfileReport,
 } from "./types";
 import { ObjectExplorer } from "./components/ObjectExplorer";
 import { ConnectionModal } from "./components/ConnectionModal";
@@ -45,6 +52,11 @@ import { SettingsModal } from "./components/SettingsModal";
 import { HistoryModal } from "./components/HistoryModal";
 import { ActivityModal } from "./components/ActivityModal";
 import { AiPanel, AiSeedRequest } from "./components/AiPanel";
+import { ProfilerModal } from "./components/ProfilerModal";
+import { DiffModal } from "./components/DiffModal";
+import { FederationModal } from "./components/FederationModal";
+import { DiagramModal } from "./components/DiagramModal";
+import { SnippetsModal } from "./components/SnippetsModal";
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
@@ -81,6 +93,17 @@ export const App: React.FC = () => {
   const [settingsInitialTab, setSettingsInitialTab] = useState<"general" | "ai">("general");
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showActivityModal, setShowActivityModal] = useState(false);
+  const [showDiffModal, setShowDiffModal] = useState(false);
+  const [showFederationModal, setShowFederationModal] = useState(false);
+  const [showDiagramModal, setShowDiagramModal] = useState(false);
+  const [showSnippetsModal, setShowSnippetsModal] = useState(false);
+  const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
+  const [gridEditMode, setGridEditMode] = useState(false);
+  const [gridEdits, setGridEdits] = useState<Record<string, string | null>>({});
+  const [editingCell, setEditingCell] = useState<{ r: number; c: number; val: string } | null>(null);
+  const [editTargetTable, setEditTargetTable] = useState("");
+  const [editKeyCol, setEditKeyCol] = useState("");
+  const [editPreviewSql, setEditPreviewSql] = useState<string | null>(null);
   const [showAiPanel, setShowAiPanel] = useState(false);
   const [aiSeedRequest, setAiSeedRequest] = useState<AiSeedRequest | null>(null);
   const [schemaVersion, setSchemaVersion] = useState(0);
@@ -701,6 +724,77 @@ export const App: React.FC = () => {
     return errMsg?.text || null;
   }, [activeTab?.error, activeTab?.result]);
 
+  const handleProfileGrid = async () => {
+    if (!activeGrid) return;
+    try {
+      const rep = await invoke<TableProfileReport>("profile_grid", {
+        title: activeTab?.title || "Result Grid",
+        grid: activeGrid,
+      });
+      setProfileReport(rep);
+    } catch (e) {
+      showToast(`Profile failed: ${e}`);
+    }
+  };
+
+  const handleProfileObject = async (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
+    try {
+      showToast(`Profiling ${obj.schema}.${obj.name} (top 5,000 rows)...`);
+      const rep = await invoke<TableProfileReport>("profile_table", {
+        profile: conn,
+        database: db,
+        schema: obj.schema,
+        table: obj.name,
+        sampleLimit: 5000,
+      });
+      setProfileReport(rep);
+    } catch (e) {
+      showToast(`Profile failed: ${e}`);
+    }
+  };
+
+  const inferFromTableFromSql = (sql: string): string => {
+    const m = sql.match(/\bFROM\s+([^\s;,(]+)/i);
+    return m ? m[1] : "";
+  };
+
+  const buildStagedUpdateSql = (): string => {
+    if (!activeGrid) return "";
+    const tbl = editTargetTable.trim() || inferFromTableFromSql(activeTab?.sql || "") || "target_table";
+    const keyName = editKeyCol.trim() || activeGrid.columns[0]?.name || "id";
+    const keyIdx = activeGrid.columns.findIndex((c) => c.name.toLowerCase() === keyName.toLowerCase());
+    const effectiveKeyIdx = keyIdx >= 0 ? keyIdx : 0;
+    const effectiveKeyCol = activeGrid.columns[effectiveKeyIdx]?.name || keyName;
+
+    const byRow = new Map<number, { col: string; val: string | null }[]>();
+    for (const [k, val] of Object.entries(gridEdits)) {
+      const [rStr, cStr] = k.split(":");
+      const r = Number(rStr);
+      const c = Number(cStr);
+      const col = activeGrid.columns[c]?.name;
+      if (!col) continue;
+      if (!byRow.has(r)) byRow.set(r, []);
+      byRow.get(r)!.push({ col, val });
+    }
+
+    const sqlLit = (v: string | null) =>
+      v === null ? "NULL" : `'${v.replace(/'/g, "''")}'`;
+
+    const stmts: string[] = [];
+    for (const [r, changes] of byRow.entries()) {
+      const row = filteredRows[r];
+      if (!row) continue;
+      const keyVal = row[effectiveKeyIdx];
+      const sets = changes.map((ch) => `${ch.col} = ${sqlLit(ch.val)}`).join(", ");
+      const whereClause =
+        keyVal === null
+          ? `${effectiveKeyCol} IS NULL`
+          : `${effectiveKeyCol} = ${sqlLit(keyVal)}`;
+      stmts.push(`UPDATE ${tbl} SET ${sets} WHERE ${whereClause};`);
+    }
+    return stmts.join("\n");
+  };
+
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -963,15 +1057,49 @@ export const App: React.FC = () => {
             </>
           )}
           {activeConn && (
-            <button
-              className="btn btn-ghost"
-              style={{ padding: "0 7px" }}
-              title="Activity Monitor (live sessions, locks & kill SPID)"
-              onClick={() => setShowActivityModal(true)}
-            >
-              <Activity size={14} />
-            </button>
+            <>
+              <button
+                className="btn btn-ghost"
+                style={{ padding: "0 7px" }}
+                title="ER Diagram & View Lineage"
+                onClick={() => setShowDiagramModal(true)}
+              >
+                <Network size={14} />
+              </button>
+              <button
+                className="btn btn-ghost"
+                style={{ padding: "0 7px" }}
+                title="Activity Monitor (live sessions, locks & kill SPID)"
+                onClick={() => setShowActivityModal(true)}
+              >
+                <Activity size={14} />
+              </button>
+            </>
           )}
+          <button
+            className="btn btn-ghost"
+            style={{ padding: "0 7px" }}
+            title="Cross-Engine Schema & Data Diff"
+            onClick={() => setShowDiffModal(true)}
+          >
+            <GitCompare size={14} />
+          </button>
+          <button
+            className="btn btn-ghost"
+            style={{ padding: "0 7px" }}
+            title="Cross-Engine Federation (Embedded DuckDB Join)"
+            onClick={() => setShowFederationModal(true)}
+          >
+            <Layers size={14} />
+          </button>
+          <button
+            className="btn btn-ghost"
+            style={{ padding: "0 7px" }}
+            title="Parameterized SQL Snippets"
+            onClick={() => setShowSnippetsModal(true)}
+          >
+            <BookMarked size={14} />
+          </button>
           <button
             className="btn btn-ghost"
             style={{ padding: "0 7px" }}
@@ -1033,6 +1161,7 @@ export const App: React.FC = () => {
           onDeleteConnection={handleDeleteConnection}
           onSelectTop1000={handleSelectTop1000}
           onCountRows={handleCountRows}
+          onProfileObject={handleProfileObject}
           onScriptObject={handleScriptObject}
           onNewQueryInDb={handleNewQueryInDb}
           onCopyText={(text, label) => {
@@ -1210,6 +1339,32 @@ export const App: React.FC = () => {
                     value={gridFilter}
                     onChange={(e) => setGridFilter(e.target.value)}
                   />
+                  <button
+                    className="btn"
+                    style={{ height: 24, padding: "0 8px" }}
+                    onClick={() => void handleProfileGrid()}
+                    title="Profile every column (null %, distincts, min/max/avg, top-5 distributions)"
+                  >
+                    <BarChart3 size={11} /> Profile
+                  </button>
+                  <button
+                    className={`btn ${gridEditMode ? "btn-primary" : ""}`}
+                    style={{ height: 24, padding: "0 8px" }}
+                    onClick={() => {
+                      const next = !gridEditMode;
+                      setGridEditMode(next);
+                      setEditingCell(null);
+                      if (next) {
+                        setEditTargetTable(inferFromTableFromSql(activeTab?.sql || ""));
+                        setEditKeyCol(activeGrid.columns[0]?.name || "");
+                      } else {
+                        setGridEdits({});
+                      }
+                    }}
+                    title="Inline Grid Editor (stage cell edits and preview safe UPDATE SQL)"
+                  >
+                    <Pencil size={11} /> {gridEditMode ? "Editing" : "Edit"}
+                  </button>
                   <button className="btn" style={{ height: 24, padding: "0 8px" }} onClick={copyGridWithHeaders} title="Copy grid with headers (TSV)">
                     <Copy size={11} /> Copy
                   </button>
@@ -1243,6 +1398,46 @@ export const App: React.FC = () => {
 
             {activeTab?.activeOutputTab === "results" && (
               <div className="grid-wrap">
+                {gridEditMode && activeGrid && (
+                  <div className="grid-edit-bar">
+                    <span style={{ fontSize: 11, fontWeight: 600 }}>Inline Edit Mode:</span>
+                    <input
+                      className="text-input"
+                      style={{ height: 24, width: 170, fontFamily: "var(--font-mono)", fontSize: 11 }}
+                      value={editTargetTable}
+                      onChange={(e) => setEditTargetTable(e.target.value)}
+                      placeholder="Target table (e.g. dbo.orders)"
+                    />
+                    <input
+                      className="text-input"
+                      style={{ height: 24, width: 110, fontFamily: "var(--font-mono)", fontSize: 11 }}
+                      value={editKeyCol}
+                      onChange={(e) => setEditKeyCol(e.target.value)}
+                      placeholder="Key col (PK)"
+                    />
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      Double-click a cell to edit · {Object.keys(gridEdits).length} staged
+                    </span>
+                    <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+                      <button
+                        className="btn"
+                        style={{ height: 24, fontSize: 11 }}
+                        disabled={Object.keys(gridEdits).length === 0}
+                        onClick={() => setGridEdits({})}
+                      >
+                        Discard
+                      </button>
+                      <button
+                        className="btn btn-primary"
+                        style={{ height: 24, fontSize: 11 }}
+                        disabled={Object.keys(gridEdits).length === 0}
+                        onClick={() => setEditPreviewSql(buildStagedUpdateSql())}
+                      >
+                        Preview UPDATE SQL ({Object.keys(gridEdits).length})
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {activeGrid ? (
                   <table className="data-grid">
                     <thead>
@@ -1260,18 +1455,62 @@ export const App: React.FC = () => {
                       {filteredRows.slice(0, 2000).map((row, rIdx) => (
                         <tr key={rIdx}>
                           <td className="row-num">{rIdx + 1}</td>
-                          {row.map((cell, cIdx) => (
-                            <td
-                              key={cIdx}
-                              title={cell ?? "NULL"}
-                              onClick={() => {
-                                navigator.clipboard.writeText(cell ?? "NULL");
-                                showToast("Copied cell value");
-                              }}
-                            >
-                              {cell === null ? <span className="null-pill">NULL</span> : cell}
-                            </td>
-                          ))}
+                          {row.map((cell, cIdx) => {
+                            const editKey = `${rIdx}:${cIdx}`;
+                            const isDirty = Object.prototype.hasOwnProperty.call(gridEdits, editKey);
+                            const displayVal = isDirty ? gridEdits[editKey] : cell;
+                            const isEditingThis = editingCell?.r === rIdx && editingCell?.c === cIdx;
+                            return (
+                              <td
+                                key={cIdx}
+                                className={isDirty ? "cell-dirty" : undefined}
+                                title={displayVal ?? "NULL"}
+                                onClick={() => {
+                                  if (!gridEditMode) {
+                                    navigator.clipboard.writeText(displayVal ?? "NULL");
+                                    showToast("Copied cell value");
+                                  }
+                                }}
+                                onDoubleClick={() => {
+                                  if (gridEditMode) {
+                                    setEditingCell({ r: rIdx, c: cIdx, val: displayVal ?? "" });
+                                  }
+                                }}
+                              >
+                                {isEditingThis ? (
+                                  <input
+                                    autoFocus
+                                    className="text-input"
+                                    style={{ height: 22, width: "100%", padding: "0 4px", fontSize: 12 }}
+                                    value={editingCell.val}
+                                    onChange={(e) => setEditingCell({ ...editingCell, val: e.target.value })}
+                                    onBlur={() => {
+                                      setGridEdits((prev) => ({
+                                        ...prev,
+                                        [editKey]: editingCell.val === "NULL" ? null : editingCell.val,
+                                      }));
+                                      setEditingCell(null);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        setGridEdits((prev) => ({
+                                          ...prev,
+                                          [editKey]: editingCell.val === "NULL" ? null : editingCell.val,
+                                        }));
+                                        setEditingCell(null);
+                                      } else if (e.key === "Escape") {
+                                        setEditingCell(null);
+                                      }
+                                    }}
+                                  />
+                                ) : displayVal === null ? (
+                                  <span className="null-pill">NULL</span>
+                                ) : (
+                                  displayVal
+                                )}
+                              </td>
+                            );
+                          })}
                         </tr>
                       ))}
                     </tbody>
@@ -1467,6 +1706,108 @@ export const App: React.FC = () => {
           onClose={() => setShowActivityModal(false)}
           onToast={showToast}
         />
+      )}
+
+      {profileReport && (
+        <ProfilerModal report={profileReport} onClose={() => setProfileReport(null)} />
+      )}
+
+      {showDiffModal && (
+        <DiffModal
+          connections={connections}
+          defaultConnId={activeConn?.id}
+          defaultDb={activeTab?.database || activeConn?.database || ""}
+          onOpenSql={(title, sql) => {
+            const nt = createTab(activeConn, title, sql, activeTab?.database);
+            setTabs((prev) => [...prev, nt]);
+            setActiveTabId(nt.id);
+          }}
+          onClose={() => setShowDiffModal(false)}
+        />
+      )}
+
+      {showFederationModal && (
+        <FederationModal
+          connections={connections}
+          onResult={(title, sql, payload) => {
+            const nt = createTab(activeConn, title, sql, activeTab?.database);
+            nt.result = payload;
+            nt.activeOutputTab = "results";
+            setTabs((prev) => [...prev, nt]);
+            setActiveTabId(nt.id);
+            showToast("Cross-engine DuckDB federation query complete");
+          }}
+          onClose={() => setShowFederationModal(false)}
+        />
+      )}
+
+      {showDiagramModal && activeConn && (
+        <DiagramModal
+          profile={activeConn}
+          database={activeTab?.database || activeConn.database || ""}
+          onToast={showToast}
+          onClose={() => setShowDiagramModal(false)}
+        />
+      )}
+
+      {showSnippetsModal && (
+        <SnippetsModal
+          onInsertSql={(sql) => {
+            if (activeTab) updateTab(activeTab.id, { sql, dirty: true });
+          }}
+          onRunSql={(sql) => {
+            if (activeTab) {
+              updateTab(activeTab.id, { sql, dirty: true });
+              void runQuery("none", sql, activeTab, activeConn || undefined);
+            }
+          }}
+          onToast={showToast}
+          onClose={() => setShowSnippetsModal(false)}
+        />
+      )}
+
+      {editPreviewSql !== null && (
+        <div className="modal-backdrop" onClick={() => setEditPreviewSql(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>Preview Staged UPDATE SQL</h3>
+            <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0 }}>
+              Review the exact statements generated from your inline grid edits before executing:
+            </p>
+            <pre className="history-sql" style={{ maxHeight: 260 }}>{editPreviewSql}</pre>
+            <div className="modal-footer">
+              <button className="btn btn-ghost" onClick={() => setEditPreviewSql(null)}>
+                Cancel
+              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const nt = createTab(activeConn, "Staged_Updates.sql", editPreviewSql, activeTab?.database);
+                    setTabs((prev) => [...prev, nt]);
+                    setActiveTabId(nt.id);
+                    setEditPreviewSql(null);
+                  }}
+                >
+                  Open in Editor
+                </button>
+                <button
+                  className="btn btn-danger"
+                  onClick={() => {
+                    const sqlToCommit = editPreviewSql;
+                    setEditPreviewSql(null);
+                    setGridEdits({});
+                    setGridEditMode(false);
+                    if (activeTab) {
+                      void runQuery("none", sqlToCommit, activeTab, activeConn || undefined);
+                    }
+                  }}
+                >
+                  Commit Changes
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

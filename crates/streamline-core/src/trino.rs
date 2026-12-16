@@ -437,11 +437,12 @@ mod tests {
                         r#"{"id":"q1","columns":[{"name":"x","type":"integer"}],"data":[[99]],"stats":{"state":"FINISHED","processedBytes":512}}"#.to_string()
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 }
             }
         });
@@ -481,6 +482,13 @@ mod tests {
             google_client_id: String::new(),
             google_client_secret: String::new(),
             ssl_mode: "disable".to_string(),
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_password: String::new(),
+            ssh_key_path: String::new(),
+            ssh_passphrase: String::new(),
         };
 
         let res = execute_query(&profile, Some("default"), "SELECT 99 AS x", 100, false, false)

@@ -1,6 +1,6 @@
 # Streamline Studio — Technical & Agent Reference
 
-- **Project:** Streamline Studio (`v0.4.0`)
+- **Project:** Streamline Studio (`v0.5.0`)
 - **Maintainer:** Streamline Analytics (SL Analytics Pty Ltd, Melbourne, Australia)
 - **Website:** https://www.streamlineanalytics.ai/streamline-studio
 - **Repository:** https://github.com/Streamline-Analytics/streamline-studio
@@ -104,6 +104,20 @@ Optional CLI flags:
 | `execute_query` | `connection`, `sql` | `database`, `max_rows` (default `200`, cap `5000`) | Read-only SQL only (`SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`EXPLAIN`) unless `--allow-write` is set. |
 | `deploy_view` | `connection`, `sql` | `database` | Only exposed with `--allow-view-deploy` or `--allow-write`; enforces view-only guardrail. |
 | `list_activity` | `connection` | `database` | Lists active running queries / sessions. |
+| `profile_table` | `connection`, `database`, `table` | `schema` (default `dbo`), `sample_rows` (default `5000`, cap `20000`) | Samples up to 20k rows and computes per-column Null %, Distinct count, Min/Max/Avg, and Top-5 value distribution. |
+| `er_lineage` | `connection`, `database` | *(none)* | Discovers tables, views, PK/FK constraints, and view SQL dependencies; returns Mermaid `erDiagram` and `flowchart LR` source. |
+
+---
+
+## 4b. Power-User Suite (All 12 Engines — v0.5.0)
+
+1. **Instant Column Data Profiler:** Profile any query result grid or right-click any table/view (`Profile Table (Top 5k)`) for Null %, Distinct counts, Min/Max/Avg, and Top-5 distribution bars.
+2. **Cross-Engine Schema & Data Diff:** Compare any two tables/views across the same or different engines (e.g. Bronze vs Silver, Fabric vs Athena, Postgres vs DuckDB) with generated `ALTER TABLE` SQL and key-based row/cell diffs.
+3. **Cross-Engine DuckDB Federation:** Execute queries across any subset of the 12 engines, materialize them as in-memory DuckDB tables, and run local SQL `JOIN`s across clouds with XLSX/CSV/Parquet export.
+4. **Interactive ER Diagram & View Lineage:** Auto-discovers PK/FK relationships and parses View-to-Table SQL references into interactive SVG + 1-click Mermaid `erDiagram` / `flowchart LR` exports.
+5. **Parameterized SQL Snippets:** Reusable `{{param:default}}` SQL templates stored locally in `snippets.json` with interactive fill-in modal.
+6. **Inline Result Grid Editor:** Stage inline cell edits on query results with exact `UPDATE` SQL preview and safety confirmation before commit.
+7. **Pure-Rust SSH Bastion Tunneling:** Transparent local TCP port-forwarding through SSH jump hosts (`russh`, password or private key + passphrase stored in OS Keychain) for private VPC databases (PostgreSQL, MySQL, SQL Server, ClickHouse, Trino) with zero OpenSSH CLI required.
 
 ---
 

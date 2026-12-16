@@ -187,6 +187,13 @@ async fn verify_sqlserver(port: u16, password: String) {
         google_client_id: String::new(),
         google_client_secret: String::new(),
         ssl_mode: String::new(),
+        ssh_enabled: false,
+        ssh_host: String::new(),
+        ssh_port: 22,
+        ssh_user: String::new(),
+        ssh_password: String::new(),
+        ssh_key_path: String::new(),
+        ssh_passphrase: String::new(),
     };
 
     let info = mssql::test_connection(&profile).await.expect("SQL Server test_connection failed");
