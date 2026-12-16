@@ -111,6 +111,7 @@ export const App: React.FC = () => {
   const columnCacheRef = useRef<Record<string, ColumnItem[]>>({});
   const activeConnRef = useRef<ConnectionProfile | null>(null);
   const activeDbRef = useRef<string>("");
+  const intellisenseRef = useRef<boolean>(true);
 
   useEffect(() => {
     if (!draggingAxis) return;
@@ -151,6 +152,7 @@ export const App: React.FC = () => {
   }, [resolvedTheme]);
 
   useEffect(() => {
+    intellisenseRef.current = settings.intellisense;
     try {
       localStorage.setItem("streamline_studio_settings", JSON.stringify(settings));
     } catch {
@@ -505,6 +507,9 @@ export const App: React.FC = () => {
     monaco.languages.registerCompletionItemProvider("sql", {
       triggerCharacters: ["."],
       provideCompletionItems: async (model, position) => {
+        if (!intellisenseRef.current) {
+          return { suggestions: [] };
+        }
         const word = model.getWordUntilPosition(position);
         const range = {
           startLineNumber: position.lineNumber,
@@ -1029,6 +1034,8 @@ export const App: React.FC = () => {
                   scrollBeyondLastLine: false,
                   automaticLayout: true,
                   wordWrap: settings.wordWrap ? "on" : "off",
+                  quickSuggestions: settings.intellisense,
+                  suggestOnTriggerCharacters: settings.intellisense,
                   padding: { top: 10 },
                   renderLineHighlight: "all",
                 }}

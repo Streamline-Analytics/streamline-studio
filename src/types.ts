@@ -173,6 +173,7 @@ export interface AppSettings {
   wordWrap: boolean;
   lineNumbers: boolean;
   minimap: boolean;
+  intellisense: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -182,4 +183,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wordWrap: false,
   lineNumbers: true,
   minimap: false,
+  intellisense: true,
 };

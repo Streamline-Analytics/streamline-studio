@@ -104,6 +104,18 @@ export const SettingsModal: React.FC<Props> = ({ settings, onChange, onClose }) 
 
           <label className="settings-row settings-toggle-row">
             <div>
+              <div className="settings-row-label">SQL IntelliSense &amp; Autocomplete</div>
+              <div className="settings-row-desc">Suggest tables, alias columns, and SQL keywords while typing</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.intellisense}
+              onChange={(e) => update("intellisense", e.target.checked)}
+            />
+          </label>
+
+          <label className="settings-row settings-toggle-row">
+            <div>
               <div className="settings-row-label">Word Wrap</div>
               <div className="settings-row-desc">Wrap long SQL lines inside the editor</div>
             </div>
