@@ -958,7 +958,7 @@ export const App: React.FC = () => {
                   {t.title}
                   {t.dirty ? " •" : ""}
                 </span>
-                {t.running && <Sparkles size={11} color="#22d3ee" />}
+                {t.running && <Sparkles size={11} color="var(--accent-fabric)" />}
                 {tabs.length > 1 && (
                   <span
                     className="tab-close"

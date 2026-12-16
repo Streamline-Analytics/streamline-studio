@@ -239,7 +239,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                           height: 24,
                           fontSize: 11,
                           borderColor: "rgba(249, 115, 22, 0.55)",
-                          color: "#fdba74",
+                          color: "var(--accent-athena)",
                         }}
                         onClick={async (e) => {
                           e.stopPropagation();
@@ -277,14 +277,14 @@ export const ObjectExplorer: React.FC<Props> = ({
                   const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
 
                   const folders: FolderGroup[] = [
-                    { id: "tables", label: "Tables", color: "#60a5fa", items: tableItems },
-                    { id: "views", label: "Views", color: "#22d3ee", items: viewItems },
+                    { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
+                    { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
                   ];
                   if (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks")) {
                     folders.push({
                       id: "procs",
                       label: "Stored Procedures",
-                      color: "#f97316",
+                      color: "var(--accent-athena)",
                       items: procItems,
                     });
                   }
@@ -292,7 +292,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                     folders.push({
                       id: "funcs",
                       label: "Functions",
-                      color: "#a78bfa",
+                      color: "#7c3aed",
                       items: funcItems,
                     });
                   }
@@ -309,7 +309,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                         }}
                       >
                         {dbOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <Database size={13} color="#38bdf8" />
+                        <Database size={13} color="var(--accent-snowflake)" />
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{db}</span>
                         {objects[dbKey] && <span className="tree-meta">{allObjs.length}</span>}
                       </div>
@@ -343,7 +343,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                                 ) : (
                                   <Folder size={13} color={folder.color} />
                                 )}
-                                <span style={{ color: "#cbd5e1", fontWeight: 500 }}>
+                                <span style={{ color: "var(--text-primary)", fontWeight: 600 }}>
                                   {folder.label}
                                 </span>
                                 <span className="tree-meta">{folder.items.length}</span>
@@ -398,10 +398,10 @@ export const ObjectExplorer: React.FC<Props> = ({
                                         ) : (
                                           <span style={{ width: 12 }} />
                                         )}
-                                        {obj.kind === "TABLE" && <Table2 size={13} color="#60a5fa" />}
-                                        {obj.kind === "VIEW" && <Eye size={13} color="#22d3ee" />}
+                                        {obj.kind === "TABLE" && <Table2 size={13} color="var(--accent-sql)" />}
+                                        {obj.kind === "VIEW" && <Eye size={13} color="var(--accent-fabric)" />}
                                         {(obj.kind === "PROCEDURE" || obj.kind === "FUNCTION") && (
-                                          <Code2 size={13} color="#f97316" />
+                                          <Code2 size={13} color="var(--accent-athena)" />
                                         )}
                                         <span
                                           style={{ overflow: "hidden", textOverflow: "ellipsis" }}
@@ -444,9 +444,9 @@ export const ObjectExplorer: React.FC<Props> = ({
                                             }}
                                           >
                                             {col.is_primary_key ? (
-                                              <KeyRound size={11} color="#fbbf24" />
+                                              <KeyRound size={11} color="var(--accent-warn)" />
                                             ) : (
-                                              <Columns3 size={11} color="#64748b" />
+                                              <Columns3 size={11} color="var(--text-muted)" />
                                             )}
                                             <span>{col.name}</span>
                                             <span className="tree-meta">{col.data_type}</span>
