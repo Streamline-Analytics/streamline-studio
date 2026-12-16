@@ -35,12 +35,13 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 ## Three Ways to Use Streamline Studio
 
 1. **Desktop App (macOS, Windows, Linux + Windows Portable ZIP):**
+   - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` (or Universal `.dmg` for Apple Silicon + Intel).
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
-   - **Standard Installers:** Universal macOS `.dmg` (Apple Silicon + Intel), Windows `.msi` / `.exe`, Linux `.deb` / `.AppImage`.
+   - **Standard Installers:** Windows `.msi` / `.exe`, Linux `.deb` / `.AppImage`.
 2. **VS Code / Antigravity / Cursor Extension (`.vsix`):**
    - Unified Activity Bar Object Explorer across all 12 engines, `.sql` CodeLens (`Execute` / `Est. Plan` / `Act. Plan`), results grid with XLSX/CSV/Parquet export, and built-in **Language Model Tools (`streamline_*`)** so your editor's existing AI login works immediately.
 3. **`streamline` CLI & MCP Server (`streamline mcp`):**
-   - Replace `pyodbc`, ODBC Driver 18, and ad-hoc Python query scripts with one single native binary sharing your Streamline Studio connections & OS Keychain SSO auth:
+   - Install via Homebrew (`brew install streamline-analytics/tap/streamline`) or GitHub Releases. Replace `pyodbc`, ODBC Driver 18, and ad-hoc Python query scripts with one single native binary sharing your Streamline Studio connections & OS Keychain SSO auth:
    ```bash
    streamline list-connections
    streamline query --conn "Prod Fabric" --db Analytics --sql "SELECT TOP 10 * FROM dbo.orders" --format markdown

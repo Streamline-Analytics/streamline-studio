@@ -353,3 +353,105 @@ jobs:
           if [ -n "$OVSX_PAT" ]; then
             npx -y ovsx publish streamline-studio-linux-arm64.vsix -p "$OVSX_PAT" || true
           fi
+
+  update-homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-linux, build-linux-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Streamline-Analytics/homebrew-tap Cask & Formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
+            exit 0
+          fi
+          VER="${TAG#v}"
+          BASE="https://github.com/Streamline-Analytics/streamline-studio/releases/download/${TAG}"
+
+          get_sha() {
+            curl -fsSL "${BASE}/$1" | sha256sum | awk '{print $1}'
+          }
+
+          DMG_SHA=$(get_sha "Streamline.Studio_${VER}_universal.dmg")
+          MAC_ARM_SHA=$(get_sha "streamline-cli-macos-arm64.tar.gz")
+          MAC_X64_SHA=$(get_sha "streamline-cli-macos-x64.tar.gz")
+          LIN_ARM_SHA=$(get_sha "streamline-cli-linux-arm64.tar.gz")
+          LIN_X64_SHA=$(get_sha "streamline-cli-linux-x64.tar.gz")
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Streamline-Analytics/homebrew-tap.git" tap
+          cd tap
+          mkdir -p Casks Formula
+
+          cat > Casks/streamline-studio.rb <<EOF
+          cask "streamline-studio" do
+            version "${VER}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/Streamline.Studio_#{version}_universal.dmg"
+            name "Streamline Studio"
+            desc "Native 12-engine SQL Management Studio (Fabric, SQL Server, Athena, Snowflake, Databricks, Postgres, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite)"
+            homepage "https://www.streamlineanalytics.ai/streamline-studio"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            app "Streamline Studio.app"
+
+            zap trash: [
+              "~/Library/Application Support/com.streamline-analytics.studio",
+              "~/Library/Caches/com.streamline-analytics.studio",
+              "~/Library/Preferences/com.streamline-analytics.studio.plist",
+              "~/Library/Saved Application State/com.streamline-analytics.studio.savedState",
+            ]
+          end
+          EOF
+
+          cat > Formula/streamline.rb <<EOF
+          class Streamline < Formula
+            desc "Pure-Rust 12-engine SQL CLI & MCP Server for Streamline Studio"
+            homepage "https://www.streamlineanalytics.ai/streamline-studio"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/streamline-cli-macos-arm64.tar.gz"
+                sha256 "${MAC_ARM_SHA}"
+              else
+                url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/streamline-cli-macos-x64.tar.gz"
+                sha256 "${MAC_X64_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/streamline-cli-linux-arm64.tar.gz"
+                sha256 "${LIN_ARM_SHA}"
+              else
+                url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/streamline-cli-linux-x64.tar.gz"
+                sha256 "${LIN_X64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "streamline"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/streamline --version")
+            end
+          end
+          EOF
+
+          git config user.name "streamline-analytics-bot"
+          git config user.email "bot@streamlineanalytics.ai"
+          git add Casks/streamline-studio.rb Formula/streamline.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "Release Streamline Studio v${VER}"
+            git push origin HEAD:main
+          fi
