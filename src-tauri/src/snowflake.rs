@@ -794,9 +794,11 @@ pub async fn execute_query(
     sql: &str,
     max_rows: usize,
     estimated_plan: bool,
+    actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
-    let effective_sql = if estimated_plan {
+    let want_plan = estimated_plan || actual_plan;
+    let effective_sql = if want_plan {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
             trimmed.to_string()
@@ -807,12 +809,12 @@ pub async fn execute_query(
         sql.to_string()
     };
 
-    let fetch_cap = if estimated_plan { 100_000 } else { max_rows };
+    let fetch_cap = if want_plan { 100_000 } else { max_rows };
     let (columns, rows, truncated, total_read, qid) =
         run_statement(profile, database, &effective_sql, fetch_cap).await?;
     let elapsed = t0.elapsed().as_millis() as u64;
 
-    if estimated_plan {
+    if want_plan {
         let joined: String = rows
             .iter()
             .filter_map(|r| r.first().and_then(|c| c.as_deref()))
@@ -843,6 +845,8 @@ pub async fn execute_query(
             data_scanned_bytes: Some(0),
             plan_xml: if raw_plan.trim().is_empty() { None } else { Some(raw_plan) },
             plan_tree,
+            plan_mode: Some("estimated".to_string()),
+            missing_indexes: Vec::new(),
         });
     }
 
@@ -881,7 +885,33 @@ pub async fn execute_query(
         data_scanned_bytes: None,
         plan_xml: None,
         plan_tree: None,
+        plan_mode: None,
+        missing_indexes: Vec::new(),
     })
+}
+
+pub async fn list_activity(profile: &ConnectionProfile) -> Result<Vec<ActiveSessionItem>, String> {
+    let sql = "SELECT QUERY_ID, EXECUTION_STATUS, USER_NAME, DATABASE_NAME, QUERY_TYPE, '', '', TOTAL_ELAPSED_TIME, TOTAL_ELAPSED_TIME, SUBSTR(QUERY_TEXT, 1, 500) FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY(RESULT_LIMIT => 50)) ORDER BY START_TIME DESC";
+    let (_, rows, _, _, _) = run_statement(profile, None, sql, 50).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let s = |i: usize| r.get(i).and_then(|c| c.clone()).unwrap_or_default();
+            let n = |i: usize| s(i).parse::<i64>().unwrap_or(0);
+            ActiveSessionItem {
+                session_id: s(0),
+                status: s(1),
+                login_name: s(2),
+                database_name: s(3),
+                command: s(4),
+                wait_type: s(5),
+                blocking_session_id: s(6),
+                cpu_ms: n(7),
+                elapsed_ms: n(8),
+                sql_text: s(9),
+            }
+        })
+        .collect())
 }
 
 /// Parse Snowflake `EXPLAIN USING JSON` into our unified `PlanOperator` tree.
@@ -993,6 +1023,9 @@ pub fn parse_snowflake_explain_json(raw: &str) -> Option<PlanOperator> {
             estimated_cost_pct: pct,
             subtree_cost: bytes,
             estimated_rows: rows,
+            actual_rows: None,
+            actual_elapsed_ms: None,
+            actual_cpu_ms: None,
             object_name,
             children,
         })
@@ -1117,7 +1150,7 @@ mod tests {
             aws_sso_role_name: String::new(),
         };
 
-        let res = execute_query(&profile, Some("PROD"), "SELECT ID, NAME FROM ORDERS", 100, false)
+        let res = execute_query(&profile, Some("PROD"), "SELECT ID, NAME FROM ORDERS", 100, false, false)
             .await
             .expect("mock snowflake query should succeed");
         assert_eq!(res.result_sets[0].rows.len(), 2);

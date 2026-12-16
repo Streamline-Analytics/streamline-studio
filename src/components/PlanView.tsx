@@ -1,13 +1,22 @@
 import React, { useRef, useState } from "react";
-import { PlanOperator } from "../types";
+import { MissingIndexHint, PlanOperator } from "../types";
 
 interface Props {
   tree: PlanOperator | null;
   xml: string | null;
+  mode?: "estimated" | "actual" | null;
+  missingIndexes?: MissingIndexHint[];
+  onOpenSql?: (title: string, sql: string) => void;
 }
 
 const PlanNodeCard: React.FC<{ node: PlanOperator }> = ({ node }) => {
   const isHot = node.estimated_cost_pct >= 20;
+  const hasActual = node.actual_rows != null;
+  const rowSkew =
+    hasActual && node.estimated_rows > 0
+      ? Math.max(node.actual_rows! / node.estimated_rows, node.estimated_rows / Math.max(node.actual_rows!, 1))
+      : 1;
+
   return (
     <div className="plan-node-wrap">
       <div className={`plan-card ${isHot ? "hot" : ""}`}>
@@ -25,8 +34,18 @@ const PlanNodeCard: React.FC<{ node: PlanOperator }> = ({ node }) => {
           >
             Cost: {node.estimated_cost_pct.toFixed(1)}%
           </span>
-          <span>Rows: {Math.round(node.estimated_rows).toLocaleString()}</span>
+          <span>Est: {Math.round(node.estimated_rows).toLocaleString()}</span>
         </div>
+        {hasActual && (
+          <div className="plan-op-stats" style={{ marginTop: 3, borderTop: "1px solid var(--border)", paddingTop: 3 }}>
+            <span style={{ color: rowSkew >= 5 ? "var(--accent-warn)" : "var(--accent-fabric)", fontWeight: 600 }}>
+              Act: {Math.round(node.actual_rows!).toLocaleString()}
+            </span>
+            {node.actual_elapsed_ms != null && (
+              <span>{Math.round(node.actual_elapsed_ms)}ms</span>
+            )}
+          </div>
+        )}
       </div>
       {node.children.length > 0 && (
         <div className="plan-children">
@@ -39,7 +58,7 @@ const PlanNodeCard: React.FC<{ node: PlanOperator }> = ({ node }) => {
   );
 };
 
-export const PlanView: React.FC<Props> = ({ tree, xml }) => {
+export const PlanView: React.FC<Props> = ({ tree, xml, mode, missingIndexes, onOpenSql }) => {
   const [showXml, setShowXml] = useState(false);
   const [zoom, setZoom] = useState(1);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -54,13 +73,15 @@ export const PlanView: React.FC<Props> = ({ tree, xml }) => {
   if (!tree && !xml) {
     return (
       <div style={{ padding: 20, color: "var(--text-muted)" }}>
-        Click <strong>Est. Plan</strong> in the toolbar (Fabric, SQL Server, Athena, Snowflake, or Databricks) to render the query execution plan.
+        Click <strong>Est. Plan</strong> or <strong>Act. Plan</strong> in the toolbar (Fabric, SQL Server, Athena, Snowflake, or Databricks) to render the query execution plan.
       </div>
     );
   }
 
+  const effectiveRaw = showXml || !tree;
+
   const onMouseDown = (e: React.MouseEvent) => {
-    if (showXml || !scrollRef.current) return;
+    if (effectiveRaw || !scrollRef.current) return;
     dragState.current = {
       active: true,
       startX: e.clientX,
@@ -93,11 +114,14 @@ export const PlanView: React.FC<Props> = ({ tree, xml }) => {
           flexShrink: 0,
         }}
       >
-        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          Estimated Execution Plan (drag to pan, scrollbars always visible)
+        <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 600 }}>
+          {mode === "actual" ? "Actual Execution Plan" : "Estimated Execution Plan"}
+        </span>
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          (drag to pan, scrollbars always visible)
         </span>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
-          {!showXml && (
+          {!effectiveRaw && (
             <>
               <button
                 className="btn"
@@ -122,7 +146,7 @@ export const PlanView: React.FC<Props> = ({ tree, xml }) => {
               </button>
             </>
           )}
-          {xml && (
+          {xml && tree && (
             <button className="btn" style={{ height: 24 }} onClick={() => setShowXml(!showXml)}>
               {showXml
                 ? "Visual Tree"
@@ -136,6 +160,33 @@ export const PlanView: React.FC<Props> = ({ tree, xml }) => {
         </div>
       </div>
 
+      {missingIndexes && missingIndexes.length > 0 && (
+        <div className="missing-index-banner">
+          {missingIndexes.map((mi, idx) => (
+            <div key={idx} className="missing-index-row">
+              <div>
+                <strong style={{ color: "var(--accent-green)" }}>
+                  Missing Index (Impact {mi.impact_pct.toFixed(1)}%):
+                </strong>{" "}
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                  {mi.schema}.{mi.table} ({[...mi.equality_cols, ...mi.inequality_cols].join(", ")})
+                  {mi.include_cols.length > 0 ? ` INCLUDE (${mi.include_cols.join(", ")})` : ""}
+                </span>
+              </div>
+              {onOpenSql && (
+                <button
+                  className="btn"
+                  style={{ height: 24, padding: "0 8px", flexShrink: 0 }}
+                  onClick={() => onOpenSql(`MissingIndex_${idx + 1}.sql`, mi.create_sql)}
+                >
+                  Open CREATE INDEX
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div
         ref={scrollRef}
         className="plan-canvas"
@@ -143,9 +194,9 @@ export const PlanView: React.FC<Props> = ({ tree, xml }) => {
         onMouseMove={onMouseMove}
         onMouseUp={stopDrag}
         onMouseLeave={stopDrag}
-        style={{ cursor: showXml ? "auto" : "grab" }}
+        style={{ cursor: effectiveRaw ? "auto" : "grab" }}
       >
-        {showXml ? (
+        {effectiveRaw ? (
           <pre
             style={{
               margin: 0,

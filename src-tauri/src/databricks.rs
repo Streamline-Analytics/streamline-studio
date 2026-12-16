@@ -555,12 +555,16 @@ pub async fn execute_query(
     sql: &str,
     max_rows: usize,
     estimated_plan: bool,
+    actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
-    let effective_sql = if estimated_plan {
+    let want_plan = estimated_plan || actual_plan;
+    let effective_sql = if want_plan {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
             trimmed.to_string()
+        } else if actual_plan {
+            format!("EXPLAIN COST {}", trimmed)
         } else {
             format!("EXPLAIN FORMATTED {}", trimmed)
         }
@@ -568,12 +572,12 @@ pub async fn execute_query(
         sql.to_string()
     };
 
-    let fetch_cap = if estimated_plan { 100_000 } else { max_rows };
+    let fetch_cap = if want_plan { 100_000 } else { max_rows };
     let (columns, rows, truncated, total_read, stmt_id) =
         run_statement(profile, database, &effective_sql, fetch_cap).await?;
     let elapsed = t0.elapsed().as_millis() as u64;
 
-    if estimated_plan {
+    if want_plan {
         let raw_plan: String = rows
             .iter()
             .filter_map(|r| r.first().and_then(|c| c.as_deref()))
@@ -583,7 +587,11 @@ pub async fn execute_query(
         let messages = vec![
             QueryMessage {
                 level: "info".to_string(),
-                text: format!("Databricks EXPLAIN FORMATTED [{}]", stmt_id),
+                text: format!(
+                    "Databricks {} [{}]",
+                    if actual_plan { "EXPLAIN COST" } else { "EXPLAIN FORMATTED" },
+                    stmt_id
+                ),
                 line: None,
             },
             QueryMessage {
@@ -604,6 +612,8 @@ pub async fn execute_query(
                 Some(raw_plan)
             },
             plan_tree,
+            plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
+            missing_indexes: Vec::new(),
         });
     }
 
@@ -642,6 +652,8 @@ pub async fn execute_query(
         data_scanned_bytes: None,
         plan_xml: None,
         plan_tree: None,
+        plan_mode: None,
+        missing_indexes: Vec::new(),
     })
 }
 
@@ -720,6 +732,9 @@ pub fn parse_spark_explain_formatted(raw: &str) -> Option<PlanOperator> {
             estimated_cost_pct: 0.0,
             subtree_cost: 0.0,
             estimated_rows: 0.0,
+            actual_rows: None,
+            actual_elapsed_ms: None,
+            actual_cpu_ms: None,
             object_name,
             children,
         })
@@ -835,7 +850,7 @@ Output [2]: [id#1, total#2]";
         };
 
         assert_eq!(extract_warehouse_id(&profile).unwrap(), "wh12345");
-        let res = execute_query(&profile, Some("silver"), "SELECT id, name FROM orders", 100, false)
+        let res = execute_query(&profile, Some("silver"), "SELECT id, name FROM orders", 100, false, false)
             .await
             .expect("mock databricks query should succeed");
         assert_eq!(res.result_sets.len(), 1);

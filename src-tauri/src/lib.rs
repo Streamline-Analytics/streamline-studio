@@ -140,25 +140,27 @@ async fn execute_query(
     sql: String,
     max_rows: Option<usize>,
     estimated_plan: Option<bool>,
+    actual_plan: Option<bool>,
 ) -> Result<QueryResultPayload, String> {
     let max_r = max_rows.unwrap_or(50_000);
     let est_plan = estimated_plan.unwrap_or(false);
+    let act_plan = actual_plan.unwrap_or(false);
 
     let handle = tokio::spawn(async move {
         match profile.engine {
             EngineKind::Fabric | EngineKind::SqlServer => {
-                mssql::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan).await
+                mssql::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
             }
             EngineKind::Athena => tokio::task::spawn_blocking(move || {
-                athena::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan)
+                athena::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan)
             })
             .await
             .map_err(|e| format!("Athena task panicked: {}", e))?,
             EngineKind::Snowflake => {
-                snowflake::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan).await
+                snowflake::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
             }
             EngineKind::Databricks => {
-                databricks::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan).await
+                databricks::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
             }
         }
     });
@@ -375,6 +377,47 @@ async fn databricks_cli_login(host: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn list_activity(
+    profile: ConnectionProfile,
+    database: Option<String>,
+) -> Result<Vec<ActiveSessionItem>, String> {
+    match profile.engine {
+        EngineKind::Fabric | EngineKind::SqlServer => {
+            mssql::list_activity(&profile, database.as_deref()).await
+        }
+        EngineKind::Snowflake => snowflake::list_activity(&profile).await,
+        EngineKind::Athena => Err(
+            "Activity Monitor supports SQL Server, Microsoft Fabric, and Snowflake. Use AWS Console for Athena query history.".into(),
+        ),
+        EngineKind::Databricks => Err(
+            "Activity Monitor supports SQL Server, Microsoft Fabric, and Snowflake. Use Databricks SQL Query History for warehouse runs.".into(),
+        ),
+    }
+}
+
+#[tauri::command]
+async fn kill_session(profile: ConnectionProfile, session_id: String) -> Result<String, String> {
+    match profile.engine {
+        EngineKind::Fabric | EngineKind::SqlServer => mssql::kill_session(&profile, &session_id).await,
+        _ => Err("Session termination (KILL SPID) is supported on SQL Server and Microsoft Fabric.".into()),
+    }
+}
+
+#[tauri::command]
+fn read_sql_file(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot read file: {}", e))?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("SQL file exceeds 20 MB limit.".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("Failed reading file: {}", e))
+}
+
+#[tauri::command]
+fn write_sql_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content).map_err(|e| format!("Failed saving file: {}", e))
+}
+
+#[tauri::command]
 async fn export_results(grid: ResultSetGrid, path: String, format: String) -> Result<usize, String> {
     tokio::task::spawn_blocking(move || io_transfer::export_result_set(&grid, &path, &format))
         .await
@@ -432,6 +475,10 @@ pub fn run() {
             aws_native_sso_login,
             aws_sso_login,
             databricks_cli_login,
+            list_activity,
+            kill_session,
+            read_sql_file,
+            write_sql_file,
             export_results,
             preview_import,
             run_import,

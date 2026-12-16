@@ -66,8 +66,22 @@ export interface PlanOperator {
   estimated_cost_pct: number;
   subtree_cost: number;
   estimated_rows: number;
+  actual_rows?: number | null;
+  actual_elapsed_ms?: number | null;
+  actual_cpu_ms?: number | null;
   object_name: string | null;
   children: PlanOperator[];
+}
+
+export interface MissingIndexHint {
+  impact_pct: number;
+  database: string;
+  schema: string;
+  table: string;
+  equality_cols: string[];
+  inequality_cols: string[];
+  include_cols: string[];
+  create_sql: string;
 }
 
 export interface QueryResultPayload {
@@ -78,6 +92,34 @@ export interface QueryResultPayload {
   data_scanned_bytes: number | null;
   plan_xml: string | null;
   plan_tree: PlanOperator | null;
+  plan_mode?: "estimated" | "actual" | null;
+  missing_indexes?: MissingIndexHint[];
+}
+
+export interface ActiveSessionItem {
+  session_id: string;
+  status: string;
+  login_name: string;
+  database_name: string;
+  command: string;
+  wait_type: string;
+  blocking_session_id: string;
+  cpu_ms: number;
+  elapsed_ms: number;
+  sql_text: string;
+}
+
+export interface QueryHistoryEntry {
+  id: string;
+  timestamp: number;
+  connectionId: string;
+  connectionName: string;
+  engine: EngineKind;
+  database: string;
+  sql: string;
+  durationMs: number;
+  rowCount: number;
+  status: "ok" | "error";
 }
 
 export interface ObjectItem {
@@ -110,6 +152,8 @@ export interface ImportPreview {
 export interface QueryTab {
   id: string;
   title: string;
+  filePath?: string | null;
+  dirty?: boolean;
   connectionId: string | null;
   database: string;
   sql: string;
@@ -132,7 +176,7 @@ export interface AppSettings {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  theme: "dark",
+  theme: "light",
   editorFontSize: 13,
   maxRows: 50000,
   wordWrap: false,

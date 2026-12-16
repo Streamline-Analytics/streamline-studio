@@ -408,21 +408,31 @@ pub async fn script_object(
     Ok(format!("CREATE TABLE {} (\n{}\n);\n", full, lines.join(",\n")))
 }
 
-/// Execute a T-SQL script (with `GO` batch splitting, multi-resultset capture, and optional `SHOWPLAN_XML`).
+/// Execute a T-SQL script (with `GO` batch splitting, multi-resultset capture, and optional Estimated/Actual `SHOWPLAN_XML`).
 pub async fn execute_query(
     profile: &ConnectionProfile,
     database: Option<&str>,
     sql: &str,
     max_rows: usize,
     estimated_plan: bool,
+    actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
     let mut client = connect_tds(profile, database).await?;
     let mut result_sets: Vec<ResultSetGrid> = Vec::new();
     let mut messages: Vec<QueryMessage> = Vec::new();
     let mut plan_xml: Option<String> = None;
+    let want_plan = estimated_plan || actual_plan;
 
-    if estimated_plan {
+    if actual_plan {
+        client
+            .simple_query("SET STATISTICS XML ON")
+            .await
+            .map_err(|e| format!("SET STATISTICS XML ON failed: {}", e))?
+            .into_results()
+            .await
+            .map_err(|e| format!("SET STATISTICS XML ON failed: {}", e))?;
+    } else if estimated_plan {
         client
             .simple_query("SET SHOWPLAN_XML ON")
             .await
@@ -456,12 +466,15 @@ pub async fn execute_query(
                     data_scanned_bytes: None,
                     plan_xml,
                     plan_tree: None,
+                    plan_mode: None,
+                    missing_indexes: Vec::new(),
                 });
             }
         };
 
         let mut current_cols: Option<Vec<ColumnDef>> = None;
         let mut current_rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut current_is_plan_rs = false;
         let mut total_read: usize = 0;
         let mut truncated = false;
 
@@ -470,14 +483,19 @@ pub async fn execute_query(
             match item_res {
                 Ok(QueryItem::Metadata(meta)) => {
                     if let Some(cols) = current_cols.take() {
-                        result_sets.push(ResultSetGrid {
-                            columns: cols,
-                            rows: std::mem::take(&mut current_rows),
-                            truncated,
-                            total_rows_read: total_read,
-                        });
+                        if !current_is_plan_rs {
+                            result_sets.push(ResultSetGrid {
+                                columns: cols,
+                                rows: std::mem::take(&mut current_rows),
+                                truncated,
+                                total_rows_read: total_read,
+                            });
+                        } else {
+                            current_rows.clear();
+                        }
                         total_read = 0;
                         truncated = false;
+                        current_is_plan_rs = false;
                     }
                     let cols = meta
                         .columns()
@@ -490,17 +508,19 @@ pub async fn execute_query(
                     current_cols = Some(cols);
                 }
                 Ok(QueryItem::Row(row)) => {
-                    total_read += 1;
-                    if estimated_plan && plan_xml.is_none() {
-                        let vals = format_row(&row);
+                    let vals = format_row(&row);
+                    if want_plan {
                         if let Some(Some(xml)) = vals.first() {
                             if xml.contains("<ShowPlanXML") {
                                 plan_xml = Some(xml.clone());
+                                current_is_plan_rs = true;
+                                continue;
                             }
                         }
                     }
+                    total_read += 1;
                     if current_rows.len() < max_keep {
-                        current_rows.push(format_row(&row));
+                        current_rows.push(vals);
                     } else {
                         truncated = true;
                     }
@@ -518,27 +538,29 @@ pub async fn execute_query(
         }
 
         if let Some(cols) = current_cols.take() {
-            messages.push(QueryMessage {
-                level: "info".to_string(),
-                text: format!(
-                    "Batch {}: ({} row{} returned{})",
-                    batch_idx + 1,
-                    total_read,
-                    if total_read == 1 { "" } else { "s" },
-                    if truncated {
-                        format!(", displaying first {}", max_keep)
-                    } else {
-                        String::new()
-                    }
-                ),
-                line: None,
-            });
-            result_sets.push(ResultSetGrid {
-                columns: cols,
-                rows: current_rows,
-                truncated,
-                total_rows_read: total_read,
-            });
+            if !current_is_plan_rs {
+                messages.push(QueryMessage {
+                    level: "info".to_string(),
+                    text: format!(
+                        "Batch {}: ({} row{} returned{})",
+                        batch_idx + 1,
+                        total_read,
+                        if total_read == 1 { "" } else { "s" },
+                        if truncated {
+                            format!(", displaying first {}", max_keep)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    line: None,
+                });
+                result_sets.push(ResultSetGrid {
+                    columns: cols,
+                    rows: current_rows,
+                    truncated,
+                    total_rows_read: total_read,
+                });
+            }
         } else if !messages.iter().any(|m| m.level == "error") {
             messages.push(QueryMessage {
                 level: "info".to_string(),
@@ -556,6 +578,15 @@ pub async fn execute_query(
     });
 
     let plan_tree = plan_xml.as_deref().and_then(parse_showplan_xml);
+    let missing_indexes = plan_xml
+        .as_deref()
+        .map(parse_missing_indexes)
+        .unwrap_or_default();
+    let plan_mode = if plan_xml.is_some() {
+        Some(if actual_plan { "actual" } else { "estimated" }.to_string())
+    } else {
+        None
+    };
 
     Ok(QueryResultPayload {
         result_sets,
@@ -565,7 +596,107 @@ pub async fn execute_query(
         data_scanned_bytes: None,
         plan_xml,
         plan_tree,
+        plan_mode,
+        missing_indexes,
     })
+}
+
+/// Live Activity Monitor for SQL Server & Microsoft Fabric (`sys.dm_exec_sessions` + `sys.dm_exec_requests`).
+pub async fn list_activity(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+) -> Result<Vec<ActiveSessionItem>, String> {
+    let mut client = connect_tds(profile, database).await?;
+    let primary_sql = "\
+SELECT TOP 100
+    CAST(s.session_id AS VARCHAR(20)) AS session_id,
+    ISNULL(r.status, s.status) AS status,
+    ISNULL(s.login_name, '') AS login_name,
+    ISNULL(DB_NAME(ISNULL(r.database_id, s.database_id)), '') AS database_name,
+    ISNULL(r.command, '') AS command,
+    ISNULL(r.wait_type, '') AS wait_type,
+    CAST(ISNULL(r.blocking_session_id, 0) AS VARCHAR(20)) AS blocking_session_id,
+    CAST(ISNULL(r.cpu_time, s.cpu_time) AS BIGINT) AS cpu_ms,
+    CAST(ISNULL(r.total_elapsed_time, 0) AS BIGINT) AS elapsed_ms,
+    ISNULL(SUBSTRING(t.text, 1, 500), '') AS sql_text
+FROM sys.dm_exec_sessions s
+LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE s.is_user_process = 1
+ORDER BY CASE WHEN r.session_id IS NOT NULL THEN 0 ELSE 1 END, elapsed_ms DESC";
+
+    let fallback_sql = "\
+SELECT TOP 100
+    CAST(s.session_id AS VARCHAR(20)) AS session_id,
+    ISNULL(r.status, s.status) AS status,
+    ISNULL(s.login_name, '') AS login_name,
+    '' AS database_name,
+    ISNULL(r.command, '') AS command,
+    ISNULL(r.wait_type, '') AS wait_type,
+    CAST(ISNULL(r.blocking_session_id, 0) AS VARCHAR(20)) AS blocking_session_id,
+    CAST(ISNULL(r.cpu_time, 0) AS BIGINT) AS cpu_ms,
+    CAST(ISNULL(r.total_elapsed_time, 0) AS BIGINT) AS elapsed_ms,
+    '' AS sql_text
+FROM sys.dm_exec_sessions s
+LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
+WHERE s.is_user_process = 1
+ORDER BY elapsed_ms DESC";
+
+    let primary_rows = match client.simple_query(primary_sql).await {
+        Ok(stream) => stream.into_first_result().await.ok(),
+        Err(_) => None,
+    };
+
+    let rows = match primary_rows {
+        Some(r) => r,
+        None => client
+            .simple_query(fallback_sql)
+            .await
+            .map_err(|e| format!("Activity Monitor query failed: {}", e))?
+            .into_first_result()
+            .await
+            .map_err(|e| format!("Activity Monitor read failed: {}", e))?,
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cells = format_row(&row);
+        let s = |i: usize| cells.get(i).and_then(|c| c.clone()).unwrap_or_default();
+        let n = |i: usize| s(i).parse::<i64>().unwrap_or(0);
+        let blk = s(6);
+        out.push(ActiveSessionItem {
+            session_id: s(0),
+            status: s(1),
+            login_name: s(2),
+            database_name: s(3),
+            command: s(4),
+            wait_type: s(5),
+            blocking_session_id: if blk == "0" { String::new() } else { blk },
+            cpu_ms: n(7),
+            elapsed_ms: n(8),
+            sql_text: s(9).trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn kill_session(profile: &ConnectionProfile, session_id: &str) -> Result<String, String> {
+    let spid: u32 = session_id
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid numeric SPID '{}'", session_id))?;
+    if spid < 50 {
+        return Err("Refusing to KILL system session (SPID < 50).".into());
+    }
+    let mut client = connect_tds(profile, None).await?;
+    client
+        .simple_query(&format!("KILL {}", spid))
+        .await
+        .map_err(|e| format!("KILL {} failed: {}", spid, e))?
+        .into_results()
+        .await
+        .map_err(|e| format!("KILL {} failed: {}", spid, e))?;
+    Ok(format!("Terminated session SPID {}", spid))
 }
 
 fn validate_sql_type(raw: &str) -> Result<String, String> {
@@ -973,6 +1104,31 @@ fn parse_next_relop(xml: &str, pos: &mut usize) -> Option<PlanOperator> {
         })
     });
 
+    // Parse actual execution counters (<RunTimeCountersPerThread ActualRows="..." ActualElapsedms="..." ActualCPUms="..."/>)
+    let mut has_runtime = false;
+    let mut actual_rows_sum = 0.0f64;
+    let mut actual_elapsed_max = 0.0f64;
+    let mut actual_cpu_sum = 0.0f64;
+    let mut rt_pos = 0usize;
+    while let Some(rel) = own_xml[rt_pos..].find("<RunTimeCountersPerThread ") {
+        let tag_start = rt_pos + rel;
+        let Some(tag_len) = own_xml[tag_start..].find('>') else {
+            break;
+        };
+        let rt_tag = &own_xml[tag_start..=tag_start + tag_len];
+        has_runtime = true;
+        if let Some(r) = extract_xml_attr(rt_tag, "ActualRows").and_then(|s| s.parse::<f64>().ok()) {
+            actual_rows_sum += r;
+        }
+        if let Some(e) = extract_xml_attr(rt_tag, "ActualElapsedms").and_then(|s| s.parse::<f64>().ok()) {
+            actual_elapsed_max = actual_elapsed_max.max(e);
+        }
+        if let Some(c) = extract_xml_attr(rt_tag, "ActualCPUms").and_then(|s| s.parse::<f64>().ok()) {
+            actual_cpu_sum += c;
+        }
+        rt_pos = tag_start + tag_len + 1;
+    }
+
     let mut children = Vec::new();
     let mut child_pos = tag_end + 1;
     while child_pos < end_pos {
@@ -992,9 +1148,97 @@ fn parse_next_relop(xml: &str, pos: &mut usize) -> Option<PlanOperator> {
         estimated_cost_pct: est_cpu + est_io, // temporarily holds raw self CPU+IO until normalized
         subtree_cost,
         estimated_rows,
+        actual_rows: has_runtime.then_some(actual_rows_sum),
+        actual_elapsed_ms: has_runtime.then_some(actual_elapsed_max),
+        actual_cpu_ms: has_runtime.then_some(actual_cpu_sum),
         object_name,
         children,
     })
+}
+
+/// Extract `<MissingIndexGroup Impact="...">` recommendations from SQL Server `SHOWPLAN_XML`.
+pub fn parse_missing_indexes(xml: &str) -> Vec<MissingIndexHint> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find("<MissingIndexGroup ") {
+        let start = pos + rel;
+        let Some(end_rel) = xml[start..].find("</MissingIndexGroup>") else {
+            break;
+        };
+        let block = &xml[start..start + end_rel];
+        let impact_pct = extract_xml_attr(block, "Impact")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        if let Some(mi_rel) = block.find("<MissingIndex ") {
+            let mi_block = &block[mi_rel..];
+            let database = extract_xml_attr(mi_block, "Database").unwrap_or_default();
+            let schema = extract_xml_attr(mi_block, "Schema").unwrap_or_else(|| "[dbo]".into());
+            let table = extract_xml_attr(mi_block, "Table").unwrap_or_default();
+
+            let mut equality_cols = Vec::new();
+            let mut inequality_cols = Vec::new();
+            let mut include_cols = Vec::new();
+
+            let mut cg_pos = 0usize;
+            while let Some(cg_rel) = mi_block[cg_pos..].find("<ColumnGroup ") {
+                let cg_start = cg_pos + cg_rel;
+                let Some(cg_end_rel) = mi_block[cg_start..].find("</ColumnGroup>") else {
+                    break;
+                };
+                let cg = &mi_block[cg_start..cg_start + cg_end_rel];
+                let usage = extract_xml_attr(cg, "Usage").unwrap_or_default();
+                let mut col_pos = 0usize;
+                while let Some(c_rel) = cg[col_pos..].find("<Column ") {
+                    let c_start = col_pos + c_rel;
+                    let Some(c_end) = cg[c_start..].find('>') else {
+                        break;
+                    };
+                    if let Some(name) = extract_xml_attr(&cg[c_start..=c_start + c_end], "Name") {
+                        match usage.as_str() {
+                            "EQUALITY" => equality_cols.push(name),
+                            "INEQUALITY" => inequality_cols.push(name),
+                            "INCLUDE" => include_cols.push(name),
+                            _ => {}
+                        }
+                    }
+                    col_pos = c_start + c_end + 1;
+                }
+                cg_pos = cg_start + cg_end_rel + 14;
+            }
+
+            let mut key_cols = equality_cols.clone();
+            key_cols.extend(inequality_cols.clone());
+            if !table.is_empty() && !key_cols.is_empty() {
+                let clean_tbl = table.trim_matches(|c| c == '[' || c == ']');
+                let idx_name = format!("IX_{}_Missing_{}", clean_tbl, out.len() + 1);
+                let mut ddl = format!(
+                    "CREATE NONCLUSTERED INDEX [{}]\nON {}.{} ({})",
+                    idx_name,
+                    schema,
+                    table,
+                    key_cols.join(", ")
+                );
+                if !include_cols.is_empty() {
+                    ddl.push_str(&format!("\nINCLUDE ({})", include_cols.join(", ")));
+                }
+                ddl.push(';');
+
+                out.push(MissingIndexHint {
+                    impact_pct,
+                    database,
+                    schema,
+                    table,
+                    equality_cols,
+                    inequality_cols,
+                    include_cols,
+                    create_sql: ddl,
+                });
+            }
+        }
+        pos = start + end_rel + 20;
+    }
+    out
 }
 
 fn extract_xml_attr(s: &str, attr: &str) -> Option<String> {
@@ -1064,5 +1308,40 @@ SELECT 3";
         assert_eq!(scan.physical_op, "Clustered Index Scan");
         assert_eq!(scan.object_name.as_deref(), Some("[dbo].[orders]"));
         assert!((scan.estimated_cost_pct - 98.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn parses_actual_runtime_counters_and_missing_indexes() {
+        let xml = r#"
+<ShowPlanXML>
+  <MissingIndexes>
+    <MissingIndexGroup Impact="84.5">
+      <MissingIndex Database="[Sales]" Schema="[dbo]" Table="[Orders]">
+        <ColumnGroup Usage="EQUALITY"><Column Name="[CustomerId]" /></ColumnGroup>
+        <ColumnGroup Usage="INEQUALITY"><Column Name="[OrderDate]" /></ColumnGroup>
+        <ColumnGroup Usage="INCLUDE"><Column Name="[TotalAmount]" /></ColumnGroup>
+      </MissingIndex>
+    </MissingIndexGroup>
+  </MissingIndexes>
+  <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="500" EstimateCPU="0.2" EstimateIO="0.8" EstimatedTotalSubtreeCost="1.0">
+    <RunTimeInformation>
+      <RunTimeCountersPerThread Thread="1" ActualRows="1200" ActualElapsedms="42" ActualCPUms="15" />
+      <RunTimeCountersPerThread Thread="2" ActualRows="800" ActualElapsedms="38" ActualCPUms="12" />
+    </RunTimeInformation>
+    <TableScan><Object Schema="[dbo]" Table="[Orders]" /></TableScan>
+  </RelOp>
+</ShowPlanXML>"#;
+
+        let tree = parse_showplan_xml(xml).expect("actual plan should parse");
+        assert_eq!(tree.actual_rows, Some(2000.0));
+        assert_eq!(tree.actual_elapsed_ms, Some(42.0));
+        assert_eq!(tree.actual_cpu_ms, Some(27.0));
+
+        let hints = parse_missing_indexes(xml);
+        assert_eq!(hints.len(), 1);
+        assert!((hints[0].impact_pct - 84.5).abs() < 0.01);
+        assert!(hints[0].create_sql.contains("CREATE NONCLUSTERED INDEX"));
+        assert!(hints[0].create_sql.contains("[CustomerId], [OrderDate]"));
+        assert!(hints[0].create_sql.contains("INCLUDE ([TotalAmount])"));
     }
 }

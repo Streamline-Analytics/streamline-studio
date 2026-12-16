@@ -66,7 +66,7 @@ fn verify_athena_saved() {
     }
 
     let sql = format!("SELECT * FROM \"{}\".\"{}\" LIMIT 5", db, first.name);
-    let qres = athena::execute_query(&profile, Some(&db), &sql, 100, false)
+    let qres = athena::execute_query(&profile, Some(&db), &sql, 100, false, false)
         .expect("athena SELECT failed");
     println!(
         "6. execute_query(SELECT): PASS ({} rows in {}ms)",
@@ -82,7 +82,7 @@ fn verify_athena_saved() {
     } else {
         sql
     };
-    let pres = athena::execute_query(&profile, Some(&db), &plan_sql, 100, true)
+    let pres = athena::execute_query(&profile, Some(&db), &plan_sql, 100, true, false)
         .expect("athena EXPLAIN failed");
     let tree = pres.plan_tree.expect("expected parsed Athena plan_tree");
     let mut lines = Vec::new();
@@ -115,7 +115,7 @@ async fn verify_fabric_plan() {
         .or_else(|| objs.first())
         .expect("Expected at least one object in Fabric database");
     let sql = format!("SELECT TOP 1000 * FROM [{}].[{}]", target.schema, target.name);
-    let pres = mssql::execute_query(&profile, Some(&profile.database), &sql, 100, true)
+    let pres = mssql::execute_query(&profile, Some(&profile.database), &sql, 100, true, false)
         .await
         .expect("Fabric SHOWPLAN_XML failed");
     let tree = pres.plan_tree.expect("expected parsed Fabric plan_tree");
@@ -180,7 +180,7 @@ async fn verify_sqlserver(port: u16, password: String) {
 
     // Create test database + table + view + stored procedure + function via GO batches
     let setup_db = "IF DB_ID('StudioTestDb') IS NULL CREATE DATABASE StudioTestDb;";
-    mssql::execute_query(&profile, Some("master"), setup_db, 100, false)
+    mssql::execute_query(&profile, Some("master"), setup_db, 100, false, false)
         .await
         .expect("CREATE DATABASE failed");
 
@@ -205,7 +205,7 @@ GO
 SELECT dbo.fn_double(21) AS answer;
 GO 2
 "#;
-    let res = mssql::execute_query(&profile, Some("StudioTestDb"), setup_objs, 100, false)
+    let res = mssql::execute_query(&profile, Some("StudioTestDb"), setup_objs, 100, false, false)
         .await
         .expect("setup GO batches failed");
     assert!(
@@ -262,7 +262,7 @@ GO 2
     ] {
         let preview = io_transfer::preview_import_file(path.to_str().unwrap()).unwrap();
         let (_, rows) = io_transfer::read_import_file(path.to_str().unwrap()).unwrap();
-        mssql::execute_query(&profile, Some("StudioTestDb"), &format!("DROP TABLE IF EXISTS dbo.{};", tbl), 10, false)
+        mssql::execute_query(&profile, Some("StudioTestDb"), &format!("DROP TABLE IF EXISTS dbo.{};", tbl), 10, false, false)
             .await
             .unwrap();
         let inserted = mssql::bulk_import_table(
@@ -283,6 +283,7 @@ GO 2
             Some("StudioTestDb"),
             &format!("SELECT id, score, is_vip, customer, notes FROM dbo.{} ORDER BY id;", tbl),
             100,
+            false,
             false,
         )
         .await
@@ -306,6 +307,7 @@ GO 2
         "SELECT * FROM dbo.vw_high_orders ORDER BY amount DESC",
         100,
         true,
+        false,
     )
     .await
     .expect("SQL Server SHOWPLAN_XML failed");

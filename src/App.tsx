@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import Editor, { OnMount } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
 import {
   Play,
   Square,
   GitBranch,
+  Gauge,
   Plus,
   X,
   Download,
@@ -19,12 +20,19 @@ import {
   Terminal,
   Sparkles,
   Settings,
+  Clock,
+  Activity,
+  FolderOpen,
+  Save,
+  AlignLeft,
 } from "lucide-react";
 import {
   AppSettings,
+  ColumnItem,
   ConnectionProfile,
   DEFAULT_SETTINGS,
   ObjectItem,
+  QueryHistoryEntry,
   QueryResultPayload,
   QueryTab,
 } from "./types";
@@ -33,6 +41,9 @@ import { ConnectionModal } from "./components/ConnectionModal";
 import { ImportModal } from "./components/ImportModal";
 import { PlanView } from "./components/PlanView";
 import { SettingsModal } from "./components/SettingsModal";
+import { HistoryModal } from "./components/HistoryModal";
+import { ActivityModal } from "./components/ActivityModal";
+import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
 let tabCounter = 1;
@@ -65,6 +76,17 @@ export const App: React.FC = () => {
   const [editingConn, setEditingConn] = useState<ConnectionProfile | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showActivityModal, setShowActivityModal] = useState(false);
+  const [history, setHistory] = useState<QueryHistoryEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem("streamline_studio_history");
+      if (raw) return JSON.parse(raw);
+    } catch {
+      // ignore invalid history
+    }
+    return [];
+  });
   const [settings, setSettings] = useState<AppSettings>(() => {
     try {
       const raw = localStorage.getItem("streamline_studio_settings");
@@ -86,6 +108,9 @@ export const App: React.FC = () => {
   const mainPaneRef = useRef<HTMLElement | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const schemaObjectsRef = useRef<ObjectItem[]>([]);
+  const columnCacheRef = useRef<Record<string, ColumnItem[]>>({});
+  const activeConnRef = useRef<ConnectionProfile | null>(null);
+  const activeDbRef = useRef<string>("");
 
   useEffect(() => {
     if (!draggingAxis) return;
@@ -133,6 +158,14 @@ export const App: React.FC = () => {
     }
   }, [settings]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem("streamline_studio_history", JSON.stringify(history.slice(0, 200)));
+    } catch {
+      // ignore quota
+    }
+  }, [history]);
+
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
@@ -169,6 +202,11 @@ export const App: React.FC = () => {
     [connections, activeTab]
   );
 
+  useEffect(() => {
+    activeConnRef.current = activeConn;
+    activeDbRef.current = activeTab?.database || activeConn?.database || "";
+  }, [activeConn, activeTab?.database]);
+
   const updateTab = (id: string, patch: Partial<QueryTab>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
   };
@@ -189,7 +227,12 @@ export const App: React.FC = () => {
     showToast("Connection deleted");
   };
 
-  const runQuery = async (estimatedPlan = false, overrideSql?: string, overrideTab?: QueryTab, overrideConn?: ConnectionProfile) => {
+  const runQuery = async (
+    planMode: "none" | "estimated" | "actual" = "none",
+    overrideSql?: string,
+    overrideTab?: QueryTab,
+    overrideConn?: ConnectionProfile
+  ) => {
     const tab = overrideTab || activeTab;
     const conn = overrideConn || connections.find((c) => c.id === tab?.connectionId) || null;
     if (!tab) return;
@@ -212,22 +255,41 @@ export const App: React.FC = () => {
     }
     if (!sqlToRun.trim()) return;
 
+    const dbUsed = tab.database || conn.database || "";
     updateTab(tab.id, { running: true, error: null });
     try {
       const res = await invoke<QueryResultPayload>("execute_query", {
         tabId: tab.id,
         profile: conn,
-        database: tab.database || conn.database || null,
+        database: dbUsed || null,
         sql: sqlToRun,
         maxRows: settings.maxRows,
-        estimatedPlan,
+        estimatedPlan: planMode === "estimated",
+        actualPlan: planMode === "actual",
       });
       const hasError = res.messages.some((m) => m.level === "error");
-      const nextOutTab = estimatedPlan && (res.plan_tree || res.plan_xml)
-        ? "plan"
-        : res.result_sets.length > 0 && !hasError
-        ? "results"
-        : "messages";
+      const totalRows = res.result_sets.reduce((acc, rs) => acc + rs.total_rows_read, 0);
+      setHistory((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: Date.now(),
+          connectionId: conn.id,
+          connectionName: conn.name,
+          engine: conn.engine,
+          database: dbUsed,
+          sql: sqlToRun,
+          durationMs: res.execution_ms,
+          rowCount: totalRows,
+          status: hasError ? "error" : "ok",
+        },
+        ...prev.slice(0, 199),
+      ]);
+      const nextOutTab =
+        planMode !== "none" && (res.plan_tree || res.plan_xml)
+          ? "plan"
+          : res.result_sets.length > 0 && !hasError
+          ? "results"
+          : "messages";
       updateTab(tab.id, {
         running: false,
         result: res,
@@ -236,6 +298,21 @@ export const App: React.FC = () => {
         activeResultSetIdx: 0,
       });
     } catch (e) {
+      setHistory((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: Date.now(),
+          connectionId: conn.id,
+          connectionName: conn.name,
+          engine: conn.engine,
+          database: dbUsed,
+          sql: sqlToRun,
+          durationMs: 0,
+          rowCount: 0,
+          status: "error",
+        },
+        ...prev.slice(0, 199),
+      ]);
       updateTab(tab.id, {
         running: false,
         error: String(e),
@@ -275,7 +352,7 @@ export const App: React.FC = () => {
     const newTab = createTab(conn, `${obj.name}.sql`, sql, db);
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-    setTimeout(() => runQuery(false, sql, newTab, conn), 60);
+    setTimeout(() => runQuery("none", sql, newTab, conn), 60);
   };
 
   const handleCountRows = (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
@@ -284,7 +361,7 @@ export const App: React.FC = () => {
     const newTab = createTab(conn, `Count_${obj.name}.sql`, sql, db);
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-    setTimeout(() => runQuery(false, sql, newTab, conn), 60);
+    setTimeout(() => runQuery("none", sql, newTab, conn), 60);
   };
 
   const handleScriptObject = async (
@@ -361,19 +438,73 @@ export const App: React.FC = () => {
     showToast(`Copied ${Math.min(filteredRows.length, 10000).toLocaleString()} rows (TSV with headers)`);
   };
 
+  const handleOpenSqlFile = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "SQL Files", extensions: ["sql", "txt"] }],
+    });
+    if (!selected || typeof selected !== "string") return;
+    try {
+      const content = await invoke<string>("read_sql_file", { path: selected });
+      const basename = selected.split(/[\\/]/).pop() || "Query.sql";
+      const nt = createTab(activeConn, basename, content, activeTab?.database);
+      nt.filePath = selected;
+      nt.dirty = false;
+      setTabs((prev) => [...prev, nt]);
+      setActiveTabId(nt.id);
+      showToast(`Opened ${basename}`);
+    } catch (e) {
+      showToast(`Open failed: ${e}`);
+    }
+  };
+
+  const handleSaveSqlFile = async (saveAs = false) => {
+    if (!activeTab) return;
+    let targetPath = !saveAs ? activeTab.filePath || null : null;
+    if (!targetPath) {
+      const chosen = await save({
+        defaultPath: activeTab.title.endsWith(".sql") ? activeTab.title : `${activeTab.title}.sql`,
+        filters: [{ name: "SQL Files", extensions: ["sql"] }],
+      });
+      if (!chosen) return;
+      targetPath = chosen;
+    }
+    try {
+      await invoke("write_sql_file", { path: targetPath, content: activeTab.sql });
+      const basename = targetPath.split(/[\\/]/).pop() || activeTab.title;
+      updateTab(activeTab.id, { filePath: targetPath, title: basename, dirty: false });
+      showToast(`Saved ${basename}`);
+    } catch (e) {
+      showToast(`Save failed: ${e}`);
+    }
+  };
+
+  const handleFormatSql = () => {
+    if (!activeTab) return;
+    const formatted = formatSql(activeTab.sql);
+    updateTab(activeTab.id, { sql: formatted, dirty: true });
+    showToast("Formatted SQL");
+  };
+
   const handleEditorMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
     // Cmd+Enter and F5 execute query (classic SSMS!)
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-      runQuery(false);
+      runQuery("none");
     });
     editor.addCommand(monaco.KeyCode.F5, () => {
-      runQuery(false);
+      runQuery("none");
+    });
+    // Shift+Alt+F formats SQL
+    editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+      const cur = editor.getValue();
+      editor.setValue(formatSql(cur));
     });
 
-    // Register lightweight schema-aware SQL autocomplete
+    // Register alias-aware column + schema + keyword SQL autocomplete
     monaco.languages.registerCompletionItemProvider("sql", {
-      provideCompletionItems: (model, position) => {
+      triggerCharacters: ["."],
+      provideCompletionItems: async (model, position) => {
         const word = model.getWordUntilPosition(position);
         const range = {
           startLineNumber: position.lineNumber,
@@ -381,37 +512,116 @@ export const App: React.FC = () => {
           startColumn: word.startColumn,
           endColumn: word.endColumn,
         };
-        const suggestions = schemaObjectsRef.current.map((o) => ({
-          label: `${o.schema}.${o.name}`,
-          kind:
-            o.kind === "VIEW"
-              ? monaco.languages.CompletionItemKind.Interface
-              : monaco.languages.CompletionItemKind.Class,
-          insertText: `[${o.schema}].[${o.name}]`,
-          detail: o.kind,
+
+        const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+        const dotMatch = linePrefix.match(/([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z0-9_]*$/);
+
+        if (dotMatch && activeConnRef.current) {
+          const aliasKey = dotMatch[1].toLowerCase();
+          const aliases = extractTableAliases(model.getValue());
+          const targetRef = aliases[aliasKey];
+          if (targetRef) {
+            const matchedObj = schemaObjectsRef.current.find(
+              (o) =>
+                o.name.toLowerCase() === targetRef.table.toLowerCase() &&
+                (!targetRef.schema || o.schema.toLowerCase() === targetRef.schema.toLowerCase())
+            );
+            const conn = activeConnRef.current;
+            const db = activeDbRef.current || conn.database;
+            const sch = matchedObj?.schema || targetRef.schema || "dbo";
+            const tbl = matchedObj?.name || targetRef.table;
+            const cacheKey = `${conn.id}:${db}:${sch}.${tbl}`;
+            let cols = columnCacheRef.current[cacheKey];
+            if (!cols && db) {
+              try {
+                cols = await invoke<ColumnItem[]>("list_columns", {
+                  profile: conn,
+                  database: db,
+                  schema: sch,
+                  table: tbl,
+                });
+                columnCacheRef.current[cacheKey] = cols;
+              } catch {
+                cols = [];
+              }
+            }
+            if (cols && cols.length > 0) {
+              return {
+                suggestions: cols.map((c) => ({
+                  label: c.name,
+                  kind: monaco.languages.CompletionItemKind.Field,
+                  insertText: c.name,
+                  detail: `${c.data_type}${c.is_primary_key ? " PK" : ""}`,
+                  range,
+                })),
+              };
+            }
+          }
+        }
+
+        const conn = activeConnRef.current;
+        const db = activeDbRef.current || conn?.database || "";
+        const objSuggestions = schemaObjectsRef.current.map((o) => {
+          const insertText =
+            conn?.engine === "athena"
+              ? `"${db || o.schema}"."${o.name}"`
+              : conn?.engine === "snowflake"
+              ? `"${o.schema}"."${o.name}"`
+              : conn?.engine === "databricks"
+              ? `\`${o.schema}\`.\`${o.name}\``
+              : `[${o.schema}].[${o.name}]`;
+          return {
+            label: `${o.schema}.${o.name}`,
+            kind:
+              o.kind === "VIEW"
+                ? monaco.languages.CompletionItemKind.Interface
+                : monaco.languages.CompletionItemKind.Class,
+            insertText,
+            detail: o.kind,
+            range,
+          };
+        });
+
+        const kwSuggestions = SQL_KEYWORDS.map((kw) => ({
+          label: kw,
+          kind: monaco.languages.CompletionItemKind.Keyword,
+          insertText: kw,
+          detail: "SQL Keyword",
           range,
         }));
-        return { suggestions };
+
+        return { suggestions: [...objSuggestions, ...kwSuggestions] };
       },
     });
   };
 
-  // Global keyboard shortcuts (Cmd+T new tab, Cmd+, settings)
+  // Global keyboard shortcuts (Cmd+T new tab, Cmd+O open, Cmd+S save, Cmd+H history, Cmd+, settings)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "t") {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const k = e.key.toLowerCase();
+      if (k === "t") {
         e.preventDefault();
         const nt = createTab(activeConn);
         setTabs((prev) => [...prev, nt]);
         setActiveTabId(nt.id);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      } else if (k === ",") {
         e.preventDefault();
         setShowSettingsModal((prev) => !prev);
+      } else if (k === "o") {
+        e.preventDefault();
+        void handleOpenSqlFile();
+      } else if (k === "s") {
+        e.preventDefault();
+        void handleSaveSqlFile(e.shiftKey);
+      } else if (k === "h") {
+        e.preventDefault();
+        setShowHistoryModal((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeConn]);
+  }, [activeConn, activeTab]);
 
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -465,7 +675,7 @@ export const App: React.FC = () => {
         {!activeTab?.running ? (
           <button
             className="btn btn-primary"
-            onClick={() => runQuery(false)}
+            onClick={() => runQuery("none")}
             title="Run Query or Selection (⌘↵ / F5)"
           >
             <Play size={13} fill="currentColor" /> Execute
@@ -477,22 +687,40 @@ export const App: React.FC = () => {
         )}
 
         {activeConn && (
-          <button
-            className="btn"
-            disabled={activeTab?.running}
-            onClick={() => runQuery(true)}
-            title={
-              activeConn.engine === "athena"
-                ? "Estimated Execution Plan (EXPLAIN FORMAT JSON — zero data scanned)"
-                : activeConn.engine === "snowflake"
-                ? "Estimated Execution Plan (EXPLAIN USING JSON — zero compute scan)"
-                : activeConn.engine === "databricks"
-                ? "Estimated Execution Plan (EXPLAIN FORMATTED — Spark/Photon physical plan)"
-                : "Estimated Execution Plan (SHOWPLAN_XML)"
-            }
-          >
-            <GitBranch size={13} /> Est. Plan
-          </button>
+          <>
+            <button
+              className="btn"
+              disabled={activeTab?.running}
+              onClick={() => runQuery("estimated")}
+              title={
+                activeConn.engine === "athena"
+                  ? "Estimated Execution Plan (EXPLAIN FORMAT JSON — zero data scanned)"
+                  : activeConn.engine === "snowflake"
+                  ? "Estimated Execution Plan (EXPLAIN USING JSON — zero compute scan)"
+                  : activeConn.engine === "databricks"
+                  ? "Estimated Execution Plan (EXPLAIN FORMATTED — Spark/Photon physical plan)"
+                  : "Estimated Execution Plan (SHOWPLAN_XML)"
+              }
+            >
+              <GitBranch size={13} /> Est. Plan
+            </button>
+            <button
+              className="btn"
+              disabled={activeTab?.running}
+              onClick={() => runQuery("actual")}
+              title={
+                activeConn.engine === "athena"
+                  ? "Actual Execution Plan (EXPLAIN ANALYZE — runs query with real stage metrics)"
+                  : activeConn.engine === "databricks"
+                  ? "Cost Execution Plan (EXPLAIN COST)"
+                  : activeConn.engine === "snowflake"
+                  ? "Execution Plan (EXPLAIN USING JSON)"
+                  : "Actual Execution Plan (SET STATISTICS XML ON — real row counts & missing index hints)"
+              }
+            >
+              <Gauge size={13} /> Act. Plan
+            </button>
+          </>
         )}
 
         {activeConn && (activeConn.engine === "fabric" || activeConn.engine === "sql_server") && (
@@ -634,6 +862,24 @@ export const App: React.FC = () => {
               </button>
             </>
           )}
+          {activeConn && (
+            <button
+              className="btn btn-ghost"
+              style={{ padding: "0 7px" }}
+              title="Activity Monitor (live sessions, locks & kill SPID)"
+              onClick={() => setShowActivityModal(true)}
+            >
+              <Activity size={14} />
+            </button>
+          )}
+          <button
+            className="btn btn-ghost"
+            style={{ padding: "0 7px" }}
+            title="Query History (⌘H)"
+            onClick={() => setShowHistoryModal(true)}
+          >
+            <Clock size={14} />
+          </button>
           <button
             className="btn"
             title="Add New Connection"
@@ -703,7 +949,10 @@ export const App: React.FC = () => {
                 className={`tab-item ${t.id === activeTab?.id ? "active" : ""}`}
                 onClick={() => setActiveTabId(t.id)}
               >
-                <span>{t.title}</span>
+                <span>
+                  {t.title}
+                  {t.dirty ? " •" : ""}
+                </span>
                 {t.running && <Sparkles size={11} color="#22d3ee" />}
                 {tabs.length > 1 && (
                   <span
@@ -734,6 +983,32 @@ export const App: React.FC = () => {
             >
               <Plus size={13} />
             </button>
+            <div className="tab-bar-actions">
+              <button
+                className="btn btn-ghost"
+                style={{ height: 24, padding: "0 6px" }}
+                title="Open SQL File (⌘O)"
+                onClick={() => void handleOpenSqlFile()}
+              >
+                <FolderOpen size={13} />
+              </button>
+              <button
+                className="btn btn-ghost"
+                style={{ height: 24, padding: "0 6px" }}
+                title="Save SQL File (⌘S, ⇧⌘S Save As)"
+                onClick={() => void handleSaveSqlFile(false)}
+              >
+                <Save size={13} />
+              </button>
+              <button
+                className="btn btn-ghost"
+                style={{ height: 24, padding: "0 7px" }}
+                title="Format SQL (⇧⌥F)"
+                onClick={handleFormatSql}
+              >
+                <AlignLeft size={13} /> Format
+              </button>
+            </div>
           </div>
 
           {/* Monaco SQL Editor */}
@@ -744,7 +1019,7 @@ export const App: React.FC = () => {
                 language="sql"
                 theme={resolvedTheme === "light" ? "vs" : "vs-dark"}
                 value={activeTab.sql}
-                onChange={(val) => updateTab(activeTab.id, { sql: val ?? "" })}
+                onChange={(val) => updateTab(activeTab.id, { sql: val ?? "", dirty: true })}
                 onMount={handleEditorMount}
                 options={{
                   fontSize: settings.editorFontSize,
@@ -923,6 +1198,13 @@ export const App: React.FC = () => {
               <PlanView
                 tree={activeTab.result?.plan_tree ?? null}
                 xml={activeTab.result?.plan_xml ?? null}
+                mode={activeTab.result?.plan_mode ?? null}
+                missingIndexes={activeTab.result?.missing_indexes}
+                onOpenSql={(title, sql) => {
+                  const nt = createTab(activeConn, title, sql, activeTab.database);
+                  setTabs((prev) => [...prev, nt]);
+                  setActiveTabId(nt.id);
+                }}
               />
             )}
           </section>
@@ -989,6 +1271,42 @@ export const App: React.FC = () => {
           settings={settings}
           onChange={setSettings}
           onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {showHistoryModal && (
+        <HistoryModal
+          entries={history}
+          onLoadCurrent={(entry) => {
+            if (activeTab) {
+              updateTab(activeTab.id, {
+                sql: entry.sql,
+                connectionId: entry.connectionId || activeTab.connectionId,
+                database: entry.database || activeTab.database,
+                dirty: true,
+              });
+            }
+          }}
+          onOpenNewTab={(entry) => {
+            const conn = connections.find((c) => c.id === entry.connectionId) || activeConn;
+            const nt = createTab(conn, undefined, entry.sql, entry.database);
+            setTabs((prev) => [...prev, nt]);
+            setActiveTabId(nt.id);
+          }}
+          onClear={() => {
+            setHistory([]);
+            showToast("Cleared query history");
+          }}
+          onClose={() => setShowHistoryModal(false)}
+        />
+      )}
+
+      {showActivityModal && activeConn && (
+        <ActivityModal
+          profile={activeConn}
+          database={activeTab?.database || activeConn.database}
+          onClose={() => setShowActivityModal(false)}
+          onToast={showToast}
         />
       )}
 

@@ -18,8 +18,9 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai).
 
 - **SSMS-style Object Explorer:** Hierarchical Databases/Schemas with separate **Tables**, **Views**, **Stored Procedures**, and **Functions** folders, instant search with auto-expand, and column/PK inspection.
 - **Right-click Context Actions:** `Select Top 1000 Rows`, `View Definition (CREATE)`, `Script as CREATE OR ALTER`, `Count Rows`, and dialect-aware `Copy Full Name`.
-- **Offline Monaco SQL Editor:** Bundled locally (zero CDN calls), schema-aware autocomplete, multi-tab workspace (`⌘T`), `⌘↵` / `F5` run selection or full script, multi-batch `GO [count]` splitting, and query cancellation.
-- **Visual Execution Plan Viewer:** Unified operator tree across all 5 engines with cost highlighting, click-and-drag panning, zoom controls, always-visible scrollbars, and Raw XML/JSON/Text toggle.
+- **Offline Monaco SQL Editor:** Bundled locally (zero CDN calls), **alias-aware column & schema IntelliSense** (`SELECT e.<cols>`), built-in **SQL Formatter** (`⇧⌥F`), **Open/Save `.sql` files** (`⌘O` / `⌘S`), persistent searchable **Query History** (`⌘H`), multi-tab workspace (`⌘T`), `⌘↵` / `F5` run selection or full script, multi-batch `GO [count]` splitting, and query cancellation.
+- **Estimated & Actual Execution Plan Viewer:** Unified operator tree across all 5 engines with **Actual Rows & Elapsed Time** (`SET STATISTICS XML ON` / Athena `EXPLAIN ANALYZE`), automatic **Missing Index `CREATE NONCLUSTERED INDEX` recommendations**, cost highlighting, click-and-drag panning, zoom controls, always-visible scrollbars, and Raw XML/JSON/Text toggle.
+- **Live Activity Monitor:** Inspect active sessions, running SQL, wait types, blocking locks, and terminate runaway sessions (`KILL SPID`) with optional 5-second auto-refresh.
 - **Native Rust Import & Export:** Export any result grid to **Excel (`.xlsx`)**, **CSV**, or **Apache Parquet**; bulk-import CSV/Excel into SQL Server / Fabric via native TDS `bulk_insert` with automatic type inference.
 - **Appearance & Preferences (`⌘,`):** Dark, Light, and System (Auto) themes synced with Monaco Editor, plus configurable font size, row caps, word wrap, line numbers, and minimap.
 

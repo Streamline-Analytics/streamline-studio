@@ -175,7 +175,7 @@ pub fn script_object(
     };
 
     for sql in [primary_sql, fallback_sql] {
-        if let Ok(res) = execute_query(profile, Some(database), &sql, 1000, false) {
+        if let Ok(res) = execute_query(profile, Some(database), &sql, 1000, false, false) {
             if let Some(rs) = res.result_sets.first() {
                 let lines: Vec<String> = rs
                     .rows
@@ -213,22 +213,26 @@ pub fn execute_query(
     sql: &str,
     max_rows: usize,
     estimated_plan: bool,
+    actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
     let cfg = build_config(profile, database)?;
-    let prefer_parquet = !estimated_plan && cfg.result_fetcher == ResultFetcherMode::Parquet;
+    let want_plan = estimated_plan || actual_plan;
+    let prefer_parquet = !want_plan && cfg.result_fetcher == ResultFetcherMode::Parquet;
     let client = Arc::new(AthenaClient::connect(cfg)?);
     let cancel = Arc::new(AtomicBool::new(false));
-    let max_keep = if estimated_plan || max_rows == 0 {
+    let max_keep = if want_plan || max_rows == 0 {
         100_000
     } else {
         max_rows
     };
 
-    let effective_sql = if estimated_plan {
+    let effective_sql = if want_plan {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
             trimmed.to_string()
+        } else if actual_plan {
+            format!("EXPLAIN ANALYZE {}", trimmed)
         } else {
             format!("EXPLAIN (FORMAT JSON) {}", trimmed)
         }
@@ -287,23 +291,34 @@ pub fn execute_query(
     let s3_kb = res.metrics.s3_bytes_downloaded.load(Ordering::Relaxed) as f64 / 1024.0;
     let scanned_mb = res.metrics.data_scanned_bytes as f64 / (1024.0 * 1024.0);
 
-    if estimated_plan {
+    if want_plan {
         let joined: String = rows
             .iter()
             .filter_map(|r| r.first().and_then(|c| c.as_deref()))
             .collect::<Vec<_>>()
             .join("\n");
-        let raw_plan = match (joined.find('{'), joined.rfind('}')) {
-            (Some(s), Some(e)) if e >= s => joined[s..=e].to_string(),
-            _ => joined,
+        let raw_plan = if actual_plan {
+            joined
+        } else {
+            match (joined.find('{'), joined.rfind('}')) {
+                (Some(s), Some(e)) if e >= s => joined[s..=e].to_string(),
+                _ => joined,
+            }
         };
-        let plan_tree = parse_athena_plan_json(&raw_plan);
+        let plan_tree = if actual_plan {
+            None
+        } else {
+            parse_athena_plan_json(&raw_plan)
+        };
         let messages = vec![
             QueryMessage {
                 level: "info".to_string(),
                 text: format!(
-                    "Athena Estimated Plan {} | Engine: {}ms | Data Scanned: {:.2} MB (zero-scan EXPLAIN)",
-                    res.metrics.query_execution_id, res.metrics.engine_ms, scanned_mb
+                    "Athena {} {} | Engine: {}ms | Data Scanned: {:.2} MB",
+                    if actual_plan { "EXPLAIN ANALYZE" } else { "Estimated Plan" },
+                    res.metrics.query_execution_id,
+                    res.metrics.engine_ms,
+                    scanned_mb
                 ),
                 line: None,
             },
@@ -325,6 +340,8 @@ pub fn execute_query(
                 Some(raw_plan)
             },
             plan_tree,
+            plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
+            missing_indexes: Vec::new(),
         });
     }
 
@@ -367,6 +384,8 @@ pub fn execute_query(
         data_scanned_bytes: Some(res.metrics.data_scanned_bytes),
         plan_xml: None,
         plan_tree: None,
+        plan_mode: None,
+        missing_indexes: Vec::new(),
     })
 }
 
@@ -514,6 +533,9 @@ fn build_athena_node(
         estimated_cost_pct: own_cost, // temporarily store raw own cost; normalized below
         subtree_cost: own_cost,
         estimated_rows: est_rows,
+        actual_rows: None,
+        actual_elapsed_ms: None,
+        actual_cpu_ms: None,
         object_name,
         children,
     }

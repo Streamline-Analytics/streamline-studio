@@ -116,8 +116,26 @@ pub struct PlanOperator {
     pub estimated_cost_pct: f64,
     pub subtree_cost: f64,
     pub estimated_rows: f64,
+    #[serde(default)]
+    pub actual_rows: Option<f64>,
+    #[serde(default)]
+    pub actual_elapsed_ms: Option<f64>,
+    #[serde(default)]
+    pub actual_cpu_ms: Option<f64>,
     pub object_name: Option<String>,
     pub children: Vec<PlanOperator>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingIndexHint {
+    pub impact_pct: f64,
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    pub equality_cols: Vec<String>,
+    pub inequality_cols: Vec<String>,
+    pub include_cols: Vec<String>,
+    pub create_sql: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +147,24 @@ pub struct QueryResultPayload {
     pub data_scanned_bytes: Option<i64>,
     pub plan_xml: Option<String>,
     pub plan_tree: Option<PlanOperator>,
+    #[serde(default)]
+    pub plan_mode: Option<String>, // "estimated" | "actual"
+    #[serde(default)]
+    pub missing_indexes: Vec<MissingIndexHint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSessionItem {
+    pub session_id: String,
+    pub status: String,
+    pub login_name: String,
+    pub database_name: String,
+    pub command: String,
+    pub wait_type: String,
+    pub blocking_session_id: String,
+    pub cpu_ms: i64,
+    pub elapsed_ms: i64,
+    pub sql_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
