@@ -2,13 +2,21 @@ import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { PlanOperator, QueryResultPayload, ResultSetGrid, StreamlineRpcClient } from "./rpcClient";
 
-function escapeHtml(s: string): string {
-  return s
+function escapeHtml(val: unknown): string {
+  return String(val ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function safeMsgLevelClass(level: unknown): string {
+  const l = String(level ?? "").toLowerCase();
+  if (l === "error" || l === "warning" || l === "info") {
+    return `msg-${l}`;
+  }
+  return "msg-info";
 }
 
 function safeJsonForScript(val: unknown): string {
@@ -60,11 +68,20 @@ function gridToMarkdown(grid: ResultSetGrid): string {
   return [header, sep, ...rows].join("\n");
 }
 
+function isPlainNumber(v: string): boolean {
+  return /^[+-]?\d+(?:\.\d+)?$/.test(v.trim());
+}
+
 function gridToCsv(grid: ResultSetGrid): string {
   const q = (v: string | null) => {
     if (v === null) return "";
-    if (/[",\r\n]/.test(v)) return `"${v.replace(/"/g, '""')}"`;
-    return v;
+    // Neutralize Excel formula injection while keeping normal negative numbers intact
+    let safe = v;
+    if (/^[=@\t\r]/.test(safe) || (/^[+-]/.test(safe) && !isPlainNumber(safe))) {
+      safe = `'${safe}`;
+    }
+    if (/[",\r\n]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`;
+    return safe;
   };
   const header = grid.columns.map((c) => q(c.name)).join(",");
   const rows = grid.rows.map((r) => r.map(q).join(","));
@@ -93,7 +110,8 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   private bottomView: vscode.WebviewView | null = null;
   private sidePanel: vscode.WebviewPanel | null = null;
   private perEditor = new Map<string, StoredResult>();
-  private currentResult: StoredResult | null = null;
+  private bottomResult: StoredResult | null = null;
+  private sideResult: StoredResult | null = null;
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
 
@@ -108,11 +126,11 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     });
     this.attachMessageHandler(webviewView.webview, true);
 
-    if (this.currentResult) {
-      webviewView.description = this.currentResult.title;
+    if (this.bottomResult) {
+      webviewView.description = this.bottomResult.title;
       webviewView.webview.html = this.buildHtml(
-        this.currentResult.title,
-        this.currentResult.payload,
+        this.bottomResult.title,
+        this.bottomResult.payload,
         true
       );
     } else {
@@ -125,11 +143,11 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     if (!editorUri || !this.bottomView) return;
     const stored = this.perEditor.get(editorUri);
     if (stored) {
-      this.currentResult = stored;
+      this.bottomResult = stored;
       this.bottomView.description = stored.title;
       this.bottomView.webview.html = this.buildHtml(stored.title, stored.payload, true);
     } else if (this.perEditor.size > 0) {
-      // Only show empty state when switching to a SQL tab that hasn't been executed yet
+      this.bottomResult = null;
       this.bottomView.description = undefined;
       this.bottomView.webview.html = this.buildEmptyHtml();
     }
@@ -145,7 +163,6 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     editorUri?: string
   ): Promise<void> {
     const entry: StoredResult = { title, payload };
-    this.currentResult = entry;
     if (editorUri) {
       this.perEditor.set(editorUri, entry);
     }
@@ -159,7 +176,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       return;
     }
 
-    // Focus/reveal the bottom panel view (creates it on first use) without stealing editor focus
+    this.bottomResult = entry;
     if (!this.bottomView) {
       await vscode.commands.executeCommand("streamline.resultsView.focus");
     } else {
@@ -170,12 +187,12 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       this.bottomView.description = title;
       this.bottomView.webview.html = this.buildHtml(title, payload, true);
     } else {
-      // Fallback if host hides panel container
       this.openInSidePanel(title, payload);
     }
   }
 
   private openInSidePanel(title: string, payload: QueryResultPayload): void {
+    this.sideResult = { title, payload };
     if (!this.sidePanel) {
       this.sidePanel = vscode.window.createWebviewPanel(
         "streamline.results",
@@ -185,6 +202,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       );
       this.sidePanel.onDidDispose(() => {
         this.sidePanel = null;
+        this.sideResult = null;
       });
       this.attachMessageHandler(this.sidePanel.webview, false);
     } else {
@@ -195,20 +213,22 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   }
 
   private attachMessageHandler(webview: vscode.Webview, isBottomPanel: boolean): void {
+    const getResult = () => (isBottomPanel ? this.bottomResult : this.sideResult);
+
     webview.onDidReceiveMessage(async (msg) => {
-      if (msg.type === "popOut" && this.currentResult) {
-        this.openInSidePanel(this.currentResult.title, this.currentResult.payload);
+      if (!msg || typeof msg !== "object") return;
+
+      const active = getResult();
+      if (msg.type === "popOut" && active) {
+        this.openInSidePanel(active.title, active.payload);
         return;
       }
-      if (msg.type === "dockBottom" && this.currentResult) {
+      if (msg.type === "dockBottom" && active) {
+        this.bottomResult = active;
         await vscode.commands.executeCommand("streamline.resultsView.focus");
         if (this.bottomView) {
-          this.bottomView.description = this.currentResult.title;
-          this.bottomView.webview.html = this.buildHtml(
-            this.currentResult.title,
-            this.currentResult.payload,
-            true
-          );
+          this.bottomView.description = active.title;
+          this.bottomView.webview.html = this.buildHtml(active.title, active.payload, true);
         }
         return;
       }
@@ -217,8 +237,9 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
         return;
       }
 
-      const rsIdx = Math.max(0, Number(msg.resultSetIndex ?? 0));
-      const grid = this.currentResult?.payload?.result_sets?.[rsIdx];
+      const rawIdx = Number(msg.resultSetIndex ?? 0);
+      const rsIdx = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+      const grid = active?.payload?.result_sets?.[rsIdx];
 
       if (msg.type === "copyCell") {
         await vscode.env.clipboard.writeText(String(msg.text ?? ""));
@@ -226,7 +247,10 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
         return;
       }
       if (msg.type === "copyGrid" && grid) {
-        const fmt = String(msg.format || "markdown");
+        const fmt = String(msg.format || "").toLowerCase();
+        if (fmt !== "markdown" && fmt !== "csv" && fmt !== "json") {
+          return;
+        }
         const out =
           fmt === "csv"
             ? gridToCsv(grid)
@@ -265,7 +289,6 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
           );
         }
       }
-      void isBottomPanel;
     });
   }
 
@@ -316,7 +339,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       : `<div class="empty">Run Est. Plan or Act. Plan to view the execution plan.</div>`;
 
     const msgsHtml = (payload.messages || [])
-      .map((m) => `<div class="msg msg-${escapeHtml(m.level)}">${escapeHtml(m.text)}</div>`)
+      .map((m) => `<div class="msg ${safeMsgLevelClass(m.level)}">${escapeHtml(m.text)}</div>`)
       .join("");
 
     const clientGrids = grids.map((g) => ({
@@ -346,7 +369,6 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   .btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
   .search { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 3px 8px; font-size: 11px; width: 180px; }
   .meta { margin-left: auto; opacity: 0.82; font-family: var(--vscode-editor-font-family); font-size: 11px; }
-  .ctx-pill { opacity: 0.75; font-size: 11px; margin-right: 6px; font-weight: 600; }
   .pane { display: none; flex: 1 1 auto; min-width: 0; min-height: 0; width: 100%; overflow: auto; }
   .pane.active { display: block; }
   .pane::-webkit-scrollbar { width: 11px; height: 11px; }
@@ -365,6 +387,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   .null { font-style: italic; opacity: 0.5; }
   .msgs { padding: 10px 12px; font-family: var(--vscode-editor-font-family); line-height: 1.5; }
   .msg-error { color: var(--vscode-errorForeground); }
+  .msg-warning { color: var(--vscode-editorWarning-foreground, #f59e0b); }
   .plan-wrap { width: max-content; min-width: 100%; padding: 14px; cursor: grab; }
   .plan-wrap.grabbing { cursor: grabbing; user-select: none; }
   .plan-node { display: flex; align-items: flex-start; gap: 16px; width: max-content; }
@@ -430,11 +453,20 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     let sortCol = -1;
     let sortAsc = true;
     let filterText = "";
+    let filterTimer = null;
 
     const headEl = document.getElementById("gridHead");
     const bodyEl = document.getElementById("gridBody");
     const metaEl = document.getElementById("metaLabel");
     const filterEl = document.getElementById("filterBox");
+
+    // Single delegated click listener for cell copy (zero per-cell listener churn)
+    bodyEl.addEventListener("click", (e) => {
+      const td = e.target && e.target.closest ? e.target.closest("td[data-copy-val]") : null;
+      if (td) {
+        vscode.postMessage({ type: "copyCell", text: td.getAttribute("data-copy-val") || "" });
+      }
+    });
 
     function renderGrid() {
       const g = GRIDS[activeRs];
@@ -504,11 +536,11 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
             sp.textContent = "NULL";
             td.appendChild(sp);
             td.title = "NULL (click to copy)";
-            td.addEventListener("click", () => vscode.postMessage({ type: "copyCell", text: "NULL" }));
+            td.setAttribute("data-copy-val", "NULL");
           } else {
             td.textContent = val;
             td.title = val + " (click to copy)";
-            td.addEventListener("click", () => vscode.postMessage({ type: "copyCell", text: val }));
+            td.setAttribute("data-copy-val", val);
           }
           tr.appendChild(td);
         }
@@ -541,7 +573,8 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
 
     filterEl.addEventListener("input", () => {
       filterText = filterEl.value;
-      renderGrid();
+      if (filterTimer) clearTimeout(filterTimer);
+      filterTimer = setTimeout(renderGrid, 120);
     });
 
     document.querySelectorAll("button[data-copy]").forEach((btn) => {
@@ -573,7 +606,6 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
 
     if (GRIDS.length > 0) renderGrid();
 
-    // Drag-to-pan horizontally/vertically on wide execution plans
     const planPane = document.getElementById("pane-plan");
     const planWrap = planPane ? planPane.querySelector(".plan-wrap") : null;
     if (planPane && planWrap) {

@@ -6,6 +6,14 @@ export interface ActiveContextGetter {
   (): { conn: ConnectionProfile | null; db: string };
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function escapeMarkdownCode(s: string): string {
+  return String(s ?? "").replace(/[`|\\]/g, "\\$&");
+}
+
 export function registerSqlIntelliSense(
   explorer: StreamlineExplorerProvider,
   getActive: ActiveContextGetter
@@ -25,21 +33,29 @@ export function registerSqlIntelliSense(
         const linePrefix = document
           .lineAt(position)
           .text.slice(0, position.character);
+        const tail = linePrefix.slice(-256);
 
         const items: vscode.CompletionItem[] = [];
 
-        // If user typed `alias.` or `table.`, check matching table/view for column completions
-        const dotMatch = linePrefix.match(/([A-Za-z0-9_\[\]"`]+)\.$/);
+        // Bounded, anchored match prevents O(n^2) ReDoS on long lines
+        const dotMatch = tail.match(/(?:^|[^A-Za-z0-9_\[\]"`])([A-Za-z0-9_\[\]"`]{1,128})\.$/);
         if (dotMatch) {
-          const ident = dotMatch[1].replace(/[\[\]"`]/g, "").toLowerCase();
-          // Match exact schema.table or table name or alias in document
-          const fullText = document.getText();
+          const ident = dotMatch[1].replace(/[\[\]"`]/g, "").trim().toLowerCase();
+          if (!ident) return [];
+
+          // Bound alias search to +/- 32 KB around the cursor
+          const offset = document.offsetAt(position);
+          const startPos = document.positionAt(Math.max(0, offset - 32_768));
+          const endPos = document.positionAt(offset + 32_768);
+          const windowText = document.getText(new vscode.Range(startPos, endPos));
+
           let resolvedName = ident;
+          const safeIdent = escapeRegExp(ident);
           const aliasRegex = new RegExp(
-            `(?:FROM|JOIN)\\s+([A-Za-z0-9_\\[\\]"\`\\.]+)\\s+(?:AS\\s+)?${ident}\\b`,
+            `(?:FROM|JOIN)\\s+([A-Za-z0-9_\\[\\]"\`\\.]{1,180})\\s+(?:AS\\s+)?${safeIdent}\\b`,
             "i"
           );
-          const aliasHit = fullText.match(aliasRegex);
+          const aliasHit = windowText.match(aliasRegex);
           if (aliasHit) {
             resolvedName = aliasHit[1].replace(/[\[\]"`]/g, "").toLowerCase();
           }
@@ -71,7 +87,7 @@ export function registerSqlIntelliSense(
             }
           }
 
-          // Also match schema prefix (e.g. `dim.` -> all objects in schema `dim`)
+          // Match schema prefix (e.g. `dim.` -> all objects in schema `dim`)
           const schemaObjs = objs.filter((o) => o.schema.toLowerCase() === ident);
           if (schemaObjs.length > 0) {
             for (const o of schemaObjs) {
@@ -122,9 +138,10 @@ export function registerSqlIntelliSense(
         const objs = explorer.getCachedObjects(conn.id, targetDb);
         if (!objs || objs.length === 0) return null;
 
-        const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.\[\]"`]+/);
+        const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.\[\]"`]{1,180}/);
         if (!wordRange) return null;
         const raw = document.getText(wordRange).replace(/[\[\]"`]/g, "").toLowerCase();
+        if (!raw) return null;
 
         const obj = objs.find(
           (o) =>
@@ -137,15 +154,19 @@ export function registerSqlIntelliSense(
           const cols = await explorer.loadColumnsCached(conn, targetDb, obj.schema, obj.name);
           const md = new vscode.MarkdownString();
           md.appendMarkdown(
-            `**${obj.kind}** \`${obj.schema}.${obj.name}\` *(${conn.name} · ${targetDb})*\n\n`
+            `**${escapeMarkdownCode(obj.kind)}** \`${escapeMarkdownCode(
+              obj.schema
+            )}.${escapeMarkdownCode(obj.name)}\` *(${escapeMarkdownCode(
+              conn.name
+            )} · ${escapeMarkdownCode(targetDb)})*\n\n`
           );
           const preview = cols.slice(0, 30);
           md.appendMarkdown("| Column | Type | Null |\n|---|---|---|\n");
           for (const c of preview) {
             md.appendMarkdown(
-              `| \`${c.name}\`${c.is_primary_key ? " **PK**" : ""} | \`${c.data_type}\` | ${
-                c.nullable ? "NULL" : "NOT NULL"
-              } |\n`
+              `| \`${escapeMarkdownCode(c.name)}\`${c.is_primary_key ? " **PK**" : ""} | \`${escapeMarkdownCode(
+                c.data_type
+              )}\` | ${c.nullable ? "NULL" : "NOT NULL"} |\n`
             );
           }
           if (cols.length > 30) {

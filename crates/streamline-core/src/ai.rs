@@ -156,8 +156,18 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         return false;
     }
 
-    // Reject multi-statement batches separated by semicolons
+    // Reject multi-statement batches separated by semicolons or standalone T-SQL GO batch separators
     if trimmed.contains(';') {
+        return false;
+    }
+    if stripped.lines().any(|line| {
+        let t = line.trim();
+        t.eq_ignore_ascii_case("GO")
+            || (t.len() > 2
+                && t[..2].eq_ignore_ascii_case("GO")
+                && t.as_bytes()[2].is_ascii_whitespace()
+                && t[2..].trim().chars().all(|c| c.is_ascii_digit()))
+    }) {
         return false;
     }
 
@@ -182,6 +192,8 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         "EXEC", "EXECUTE", "KILL", "GRANT", "REVOKE", "COPY", "UNLOAD", "PUT", "CALL",
         "INTO", "ATTACH", "DETACH", "EXPORT", "IMPORT", "LOAD", "INSTALL", "REPLACE",
         "VACUUM", "REINDEX", "DO", "PRAGMA",
+        "SET", "USE", "DBCC", "SHUTDOWN", "RECONFIGURE", "BACKUP", "RESTORE",
+        "OPENROWSET", "BULK", "WAITFOR",
     ];
     // Block `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE ...)` since ANALYZE executes the query
     if first == "EXPLAIN" && tokens.iter().any(|t| t == "ANALYZE") {

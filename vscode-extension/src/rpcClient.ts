@@ -145,7 +145,7 @@ export interface ActivitySession {
   session_id: string;
   status: string;
   login_name: string;
-  database: string;
+  database_name: string;
   elapsed_ms: number;
   cpu_ms: number;
   wait_type: string;
@@ -162,9 +162,20 @@ export interface SavedSnippet {
 }
 
 export interface AiSqlResponse {
-  sql: string;
+  sql: string | null;
   explanation: string;
+  is_read_only: boolean;
+  model_used: string;
+}
+
+export interface AiConfigSummary {
+  provider: "openai" | "gemini" | "azure_openai" | "openai_compatible";
+  endpoint: string;
   model: string;
+  tenant_id: string;
+  use_entra_sso: boolean;
+  auto_dry_run: boolean;
+  has_api_key: boolean;
 }
 
 export function resolveStreamlineBinary(extensionPath: string): string {
@@ -172,8 +183,14 @@ export function resolveStreamlineBinary(extensionPath: string): string {
     .getConfiguration("streamline")
     .get<string>("binaryPath", "")
     .trim();
-  if (custom && fs.existsSync(custom)) {
-    return custom;
+  if (custom) {
+    try {
+      if (fs.statSync(custom).isFile()) {
+        return custom;
+      }
+    } catch {
+      // ignore missing/unreadable custom path
+    }
   }
 
   const exeName = process.platform === "win32" ? "streamline.exe" : "streamline";
@@ -193,8 +210,15 @@ export function resolveStreamlineBinary(extensionPath: string): string {
   return exeName;
 }
 
+function redactStderrSecrets(text: string): string {
+  return text
+    .replace(/(password|pwd|secret|token|authorization|bearer|api[_-]?key)\s*[:=]\s*[^\s;,'"]+/gi, "$1=[REDACTED]")
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED_JWT]");
+}
+
 export class StreamlineRpcClient {
   private proc: cp.ChildProcessWithoutNullStreams | null = null;
+  private rl: readline.Interface | null = null;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private nextId = 1;
   private stderrTail = "";
@@ -212,12 +236,17 @@ export class StreamlineRpcClient {
     });
     this.stderrTail = "";
 
+    child.stdin.on("error", () => {
+      // Prevent uncaught EPIPE when child exits mid-write
+    });
+
     // Drain stderr cleanly so child processes never deadlock on full pipe buffers
     child.stderr.on("data", (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4096);
     });
 
     const rl = readline.createInterface({ input: child.stdout });
+    this.rl = rl;
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -237,7 +266,9 @@ export class StreamlineRpcClient {
     });
 
     child.on("exit", (code) => {
-      const detail = this.stderrTail.trim();
+      this.rl?.close();
+      this.rl = null;
+      const detail = redactStderrSecrets(this.stderrTail.trim());
       const errMsg = detail
         ? `streamline RPC exited (code ${code}): ${detail.slice(-300)}`
         : `streamline RPC process exited (code ${code})`;
@@ -249,6 +280,8 @@ export class StreamlineRpcClient {
     });
 
     child.on("error", (err) => {
+      this.rl?.close();
+      this.rl = null;
       for (const [, p] of this.pending) {
         p.reject(err);
       }
@@ -277,6 +310,8 @@ export class StreamlineRpcClient {
   }
 
   public dispose(): void {
+    this.rl?.close();
+    this.rl = null;
     if (this.proc && !this.proc.killed) {
       this.proc.kill();
     }

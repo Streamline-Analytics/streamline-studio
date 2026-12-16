@@ -9,8 +9,8 @@ import {
   TableProfileReport,
 } from "./rpcClient";
 
-function escapeHtml(s: string): string {
-  return s
+function escapeHtml(val: unknown): string {
+  return String(val ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -18,7 +18,15 @@ function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function baseStyle(nonce: string): string {
+function safeDiffStatusClass(status: unknown): string {
+  const s = String(status ?? "").toLowerCase();
+  if (s === "same" || s === "added" || s === "modified" || s === "removed") {
+    return `st-${s}`;
+  }
+  return "st-same";
+}
+
+function baseStyle(nonce: string, extraCss = ""): string {
   return `<style nonce="${nonce}">
     * { box-sizing: border-box; }
     body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; padding: 14px; font-size: 12px; }
@@ -47,6 +55,7 @@ function baseStyle(nonce: string): string {
     .card { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 8px 10px; background: var(--vscode-sideBar-background); }
     .card-title { font-weight: 700; margin-bottom: 4px; font-family: var(--vscode-editor-font-family); }
     .muted { opacity: 0.7; font-size: 11px; }
+    ${extraCss}
   </style>`;
 }
 
@@ -58,10 +67,12 @@ export function showProfilePanel(report: TableProfileReport): void {
     { enableScripts: false, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
+  const barWidthCss: string[] = [];
   const rowsHtml = report.columns
-    .map((c) => {
+    .map((c, idx) => {
       const cls = c.null_pct === 0 ? "ok" : c.null_pct >= 50 ? "bad" : "";
       const pctW = Math.min(100, Math.max(0, Math.round(c.null_pct)));
+      barWidthCss.push(`.bw-${idx} { width: ${pctW}%; }`);
       const tops = (c.top_values || [])
         .map((t) => `<span class="chip">${escapeHtml(t.value)} (${t.count})</span>`)
         .join("");
@@ -74,7 +85,7 @@ export function showProfilePanel(report: TableProfileReport): void {
         .join(" · ");
       return `<tr>
         <td><strong>${escapeHtml(c.name)}</strong><div class="muted">${escapeHtml(c.data_type)}</div></td>
-        <td><div class="bar-bg"><div class="bar-fill ${cls}" style="width:${pctW}%"></div></div>${c.null_pct.toFixed(1)}% (${c.null_count})</td>
+        <td><div class="bar-bg"><div class="bar-fill ${cls} bw-${idx}"></div></div>${c.null_pct.toFixed(1)}% (${c.null_count})</td>
         <td>${c.distinct_count.toLocaleString()}</td>
         <td>${stats || `<span class="muted">len ${c.min_len}–${c.max_len}</span>`}</td>
         <td>${tops || '<span class="muted">—</span>'}</td>
@@ -84,7 +95,7 @@ export function showProfilePanel(report: TableProfileReport): void {
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
-    ${baseStyle(nonce)}
+    ${baseStyle(nonce, barWidthCss.join("\n"))}
   </head><body>
     <div class="hdr">
       <h2>Table Profile: ${escapeHtml(report.title)}</h2>
@@ -106,15 +117,17 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
     { enableScripts: true, localResourceRoots: [] }
   );
   panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object") return;
     if (msg.type === "copyMermaid") {
       const code = msg.kind === "er" ? graph.mermaid_er : graph.mermaid_lineage;
       await vscode.env.clipboard.writeText(code || "");
       vscode.window.showInformationMessage("Copied Mermaid diagram to clipboard.");
     } else if (msg.type === "openMermaid") {
-      const code = msg.kind === "er" ? graph.mermaid_er : graph.mermaid_lineage;
+      const rawCode = (msg.kind === "er" ? graph.mermaid_er : graph.mermaid_lineage) || "";
+      const safeCode = rawCode.replace(/`{3,}/g, "'''");
       const doc = await vscode.workspace.openTextDocument({
         language: "markdown",
-        content: `# ${title}\n\n\`\`\`mermaid\n${code || ""}\n\`\`\`\n`,
+        content: `# ${title}\n\n\`\`\`mermaid\n${safeCode}\n\`\`\`\n`,
       });
       await vscode.window.showTextDocument(doc);
     }
@@ -196,6 +209,7 @@ export function showDiffPanel(title: string, report: DiffReport): void {
     { enableScripts: true, localResourceRoots: [] }
   );
   panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object") return;
     if (msg.type === "openMigration") {
       const doc = await vscode.workspace.openTextDocument({
         language: "sql",
@@ -210,7 +224,7 @@ export function showDiffPanel(title: string, report: DiffReport): void {
     .map(
       (c) => `<tr>
         <td><strong>${escapeHtml(c.column)}</strong></td>
-        <td class="st-${escapeHtml(c.status)}">${escapeHtml(c.status.toUpperCase())}</td>
+        <td class="${safeDiffStatusClass(c.status)}">${escapeHtml(String(c.status || "").toUpperCase())}</td>
         <td>${escapeHtml(c.source_type || "—")}${c.source_nullable === false ? " NOT NULL" : ""}</td>
         <td>${escapeHtml(c.target_type || "—")}${c.target_nullable === false ? " NOT NULL" : ""}</td>
       </tr>`
@@ -275,11 +289,20 @@ export async function showActivityPanel(
     { enableScripts: true, localResourceRoots: [] }
   );
 
+  let disposed = false;
+  let activeSessionIds = new Set<string>();
+  panel.onDidDispose(() => {
+    disposed = true;
+  });
+
   const render = async () => {
     const sessions = await rpc.call<ActivitySession[]>("list_activity", {
       profile: conn,
       database: database || conn.database || null,
     });
+    if (disposed) return;
+    activeSessionIds = new Set(sessions.map((s) => String(s.session_id)));
+
     const nonce = crypto.randomBytes(16).toString("hex");
     const rows = sessions
       .map(
@@ -287,10 +310,10 @@ export async function showActivityPanel(
           <td>${escapeHtml(s.session_id)}</td>
           <td>${escapeHtml(s.status)}</td>
           <td>${escapeHtml(s.login_name)}</td>
-          <td>${escapeHtml(s.database)}</td>
-          <td>${(s.elapsed_ms / 1000).toFixed(1)}s</td>
+          <td>${escapeHtml(s.database_name)}</td>
+          <td>${((Number(s.elapsed_ms) || 0) / 1000).toFixed(1)}s</td>
           <td>${escapeHtml(s.wait_type || "—")}</td>
-          <td><code>${escapeHtml((s.sql_text || "").slice(0, 180))}</code></td>
+          <td><code>${escapeHtml(String(s.sql_text ?? "").slice(0, 180))}</code></td>
           <td><button class="btn btn-danger" data-kill="${escapeHtml(s.session_id)}">Kill</button></td>
         </tr>`
       )
@@ -321,11 +344,23 @@ export async function showActivityPanel(
   };
 
   panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object" || disposed) return;
     if (msg.type === "refresh") {
-      await render();
-    } else if (msg.type === "kill" && msg.sessionId) {
+      try {
+        await render();
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `Activity refresh failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    } else if (msg.type === "kill" && typeof msg.sessionId === "string") {
+      const sid = msg.sessionId.trim();
+      if (!activeSessionIds.has(sid)) {
+        vscode.window.showWarningMessage(`Refused kill for unknown session '${sid}'.`);
+        return;
+      }
       const ok = await vscode.window.showWarningMessage(
-        `Kill session ${msg.sessionId} on ${conn.name}?`,
+        `Kill session ${sid} on ${conn.name}?`,
         { modal: true },
         "Kill Session"
       );
@@ -334,9 +369,9 @@ export async function showActivityPanel(
           await rpc.call("kill_session", {
             profile: conn,
             database: database || conn.database || null,
-            sessionId: String(msg.sessionId),
+            sessionId: sid,
           });
-          vscode.window.showInformationMessage(`Killed session ${msg.sessionId}.`);
+          vscode.window.showInformationMessage(`Killed session ${sid}.`);
           await render();
         } catch (err) {
           vscode.window.showErrorMessage(

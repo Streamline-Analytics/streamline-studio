@@ -122,7 +122,7 @@ async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> 
     let mut allow_unencrypted_fallback = false;
 
     // Follow up to 3 TDS Routing redirects (used by Microsoft Fabric Lakehouse / DW & Azure SQL Gateways)
-    for _attempt in 0..5 {
+    for attempt in 0..5 {
         let mut config = Config::new();
         // Fabric routing strings look like `node.pbidedicated.windows.net\INSTANCE-dw`.
         // TCP connects to the hostname before `\`, while LOGIN7.ServerName preserves the full routed string.
@@ -138,7 +138,9 @@ async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> 
         } else {
             config.encryption(EncryptionLevel::Required);
         }
-        if profile.trust_server_certificate || cur_host.contains('\\') {
+        // Only bypass cert hostname match for post-routing Fabric `host\instance` redirects;
+        // initial connection always strictly verifies TLS unless explicitly opted in.
+        if profile.trust_server_certificate || (attempt > 0 && cur_host.contains('\\')) {
             config.trust_cert();
         }
         config.authentication(auth.clone());
@@ -418,11 +420,34 @@ pub async fn execute_query(
     actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
+    if estimated_plan && actual_plan {
+        return Err("Cannot request both estimated and actual execution plan simultaneously.".into());
+    }
+    let batches = split_tsql_go_batches(sql);
+    let non_empty_batches: Vec<&str> = batches
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if estimated_plan {
+        if non_empty_batches.len() > 1 {
+            return Err("Estimated execution plan requires a single batch (GO batch separators are not allowed).".into());
+        }
+        for b in &non_empty_batches {
+            let up = b.to_ascii_uppercase();
+            if up.contains("SHOWPLAN_XML") || up.contains("SHOWPLAN_ALL") || up.contains("SHOWPLAN_TEXT") {
+                return Err("Estimated execution plan refused: batch must not toggle SHOWPLAN directives.".into());
+            }
+        }
+    }
+
     let mut client = connect_tds(profile, database).await?;
     let mut result_sets: Vec<ResultSetGrid> = Vec::new();
     let mut messages: Vec<QueryMessage> = Vec::new();
     let mut plan_xml: Option<String> = None;
-    let mut actual_plan_fallback = false;
+    let mut actual_plan_fallback_reason: Option<String> = None;
+    let mut statistics_xml_on = false;
+    let mut showplan_xml_on = false;
     let want_plan = estimated_plan || actual_plan;
 
     if actual_plan {
@@ -430,20 +455,14 @@ pub async fn execute_query(
             Ok(s) => s.into_results().await.map(|_| ()),
             Err(e) => Err(e),
         };
-        if let Err(e) = stat_res {
-            // Microsoft Fabric SQL Analytics Endpoint / Warehouse does not support
-            // SET STATISTICS XML ON; fall back cleanly to executing the query normally
-            // + capturing Estimated SHOWPLAN_XML (zero-scan) so Actual Plan still works.
-            actual_plan_fallback = true;
-            let (reason, _) = extract_tds_error(&e);
-            messages.push(QueryMessage {
-                level: "info".to_string(),
-                text: format!(
-                    "Actual Plan fallback: SET STATISTICS XML ON is not supported by this endpoint ({}). Executed query with real timings and attached the Estimated Execution Plan.",
-                    reason
-                ),
-                line: None,
-            });
+        match stat_res {
+            Ok(()) => statistics_xml_on = true,
+            Err(e) => {
+                // Microsoft Fabric SQL Analytics Endpoint / Warehouse does not support
+                // SET STATISTICS XML ON; defer fallback to after executing the query.
+                let (reason, _) = extract_tds_error(&e);
+                actual_plan_fallback_reason = Some(reason);
+            }
         }
     } else if estimated_plan {
         client
@@ -453,9 +472,9 @@ pub async fn execute_query(
             .into_results()
             .await
             .map_err(|e| format!("SET SHOWPLAN_XML ON failed: {}", e))?;
+        showplan_xml_on = true;
     }
 
-    let batches = split_tsql_go_batches(sql);
     let max_keep = if max_rows == 0 { 100_000 } else { max_rows };
 
     for (batch_idx, batch_sql) in batches.iter().enumerate() {
@@ -471,17 +490,7 @@ pub async fn execute_query(
                     text: msg,
                     line,
                 });
-                return Ok(QueryResultPayload {
-                    result_sets,
-                    messages,
-                    execution_ms: t0.elapsed().as_millis() as u64,
-                    engine_ms: None,
-                    data_scanned_bytes: None,
-                    plan_xml,
-                    plan_tree: None,
-                    plan_mode: None,
-                    missing_indexes: Vec::new(),
-                });
+                break;
             }
         };
 
@@ -522,12 +531,19 @@ pub async fn execute_query(
                 }
                 Ok(QueryItem::Row(row)) => {
                     let vals = format_row(&row);
-                    if want_plan {
-                        if let Some(Some(xml)) = vals.first() {
-                            if xml.contains("<ShowPlanXML") {
-                                plan_xml = Some(xml.clone());
-                                current_is_plan_rs = true;
-                                continue;
+                    if want_plan && (showplan_xml_on || statistics_xml_on) {
+                        let is_single_plan_col = current_cols.as_ref().is_some_and(|cols| {
+                            cols.len() == 1
+                                && (cols[0].name.to_ascii_lowercase().contains("showplan")
+                                    || cols[0].data_type.eq_ignore_ascii_case("Xml"))
+                        });
+                        if is_single_plan_col {
+                            if let Some(Some(xml)) = vals.first() {
+                                if xml.contains("<ShowPlanXML") {
+                                    plan_xml = Some(xml.clone());
+                                    current_is_plan_rs = true;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -585,33 +601,63 @@ pub async fn execute_query(
 
     let elapsed = t0.elapsed().as_millis() as u64;
 
-    if actual_plan_fallback && plan_xml.is_none() && !messages.iter().any(|m| m.level == "error") {
-        let showplan_ok = match client.simple_query("SET SHOWPLAN_XML ON").await {
-            Ok(s) => s.into_results().await.is_ok(),
-            Err(_) => false,
-        };
-        if showplan_ok {
-            for batch_sql in &batches {
-                if batch_sql.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(mut pstream) = client.simple_query(batch_sql.as_str()).await {
-                    use futures_util::StreamExt;
-                    while let Some(item_res) = pstream.next().await {
-                        if let Ok(QueryItem::Row(row)) = item_res {
-                            if let Ok(Some(xml)) = row.try_get::<&str, _>(0) {
-                                if xml.contains("<ShowPlanXML") {
-                                    plan_xml = Some(xml.to_string());
+    if showplan_xml_on {
+        if let Ok(off) = client.simple_query("SET SHOWPLAN_XML OFF").await {
+            let _ = off.into_results().await;
+        }
+    }
+    if statistics_xml_on {
+        if let Ok(off) = client.simple_query("SET STATISTICS XML OFF").await {
+            let _ = off.into_results().await;
+        }
+    }
+
+    if let Some(reason) = actual_plan_fallback_reason.as_deref() {
+        if plan_xml.is_none() && !messages.iter().any(|m| m.level == "error") {
+            let showplan_ok = match client.simple_query("SET SHOWPLAN_XML ON").await {
+                Ok(s) => s.into_results().await.is_ok(),
+                Err(_) => false,
+            };
+            if showplan_ok {
+                for batch_sql in &non_empty_batches {
+                    let up = batch_sql.to_ascii_uppercase();
+                    if up.contains("SHOWPLAN_XML") || up.contains("SHOWPLAN_ALL") || up.contains("SHOWPLAN_TEXT") {
+                        continue;
+                    }
+                    if let Ok(mut pstream) = client.simple_query(*batch_sql).await {
+                        use futures_util::StreamExt;
+                        while let Some(item_res) = pstream.next().await {
+                            if let Ok(QueryItem::Row(row)) = item_res {
+                                let vals = format_row(&row);
+                                if let Some(Some(xml)) = vals.first() {
+                                    if xml.contains("<ShowPlanXML") {
+                                        plan_xml = Some(xml.clone());
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if let Ok(off) = client.simple_query("SET SHOWPLAN_XML OFF").await {
-                let _ = off.into_results().await;
+                if let Ok(off) = client.simple_query("SET SHOWPLAN_XML OFF").await {
+                    let _ = off.into_results().await;
+                }
             }
         }
+        messages.push(QueryMessage {
+            level: "info".to_string(),
+            text: if plan_xml.is_some() {
+                format!(
+                    "Actual Plan fallback: SET STATISTICS XML ON is not supported by this endpoint ({}). Executed query with real timings and attached the Estimated Execution Plan.",
+                    reason
+                )
+            } else {
+                format!(
+                    "Actual Plan unavailable: SET STATISTICS XML ON is not supported by this endpoint ({}), and Estimated SHOWPLAN_XML could not be retrieved for this batch.",
+                    reason
+                )
+            },
+            line: None,
+        });
     }
 
     messages.push(QueryMessage {
@@ -626,14 +672,7 @@ pub async fn execute_query(
         .map(parse_missing_indexes)
         .unwrap_or_default();
     let plan_mode = if plan_xml.is_some() {
-        Some(
-            if actual_plan && !actual_plan_fallback {
-                "actual"
-            } else {
-                "estimated"
-            }
-            .to_string(),
-        )
+        Some(if statistics_xml_on { "actual" } else { "estimated" }.to_string())
     } else {
         None
     };

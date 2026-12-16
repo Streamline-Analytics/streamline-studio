@@ -1,6 +1,6 @@
 [package]
 name = "streamline-core"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "Pure-Rust 12-engine SQL core, native Browser SSO, Execution Plan parser, Export/Import & BYOK AI Copilot for Streamline Studio"
 license = "MIT"

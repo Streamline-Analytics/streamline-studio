@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 12-Engine SQL, Fabric, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB",
   "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/products/streamline-studio",
@@ -184,6 +184,11 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "streamline.configureAi",
+        "title": "Streamline: Configure AI Provider / API Key",
+        "icon": "$(key)"
+      },
+      {
         "command": "streamline.openHistory",
         "title": "Streamline: Query History",
         "icon": "$(history)"
@@ -202,6 +207,11 @@
         "command": "streamline.copyMcpConfig",
         "title": "Streamline: Copy MCP Server Config for AI Agents",
         "icon": "$(plug)"
+      },
+      {
+        "command": "streamline.openScratchFolder",
+        "title": "Streamline: Open Scratch Queries Folder",
+        "icon": "$(folder-opened)"
       }
     ],
     "menus": {
@@ -245,6 +255,16 @@
           "command": "streamline.copyMcpConfig",
           "when": "view == streamline.explorer",
           "group": "2_mcp@1"
+        },
+        {
+          "command": "streamline.openScratchFolder",
+          "when": "view == streamline.explorer",
+          "group": "2_mcp@2"
+        },
+        {
+          "command": "streamline.configureAi",
+          "when": "view == streamline.explorer",
+          "group": "2_mcp@3"
         }
       ],
       "view/item/context": [
@@ -484,6 +504,11 @@
           "enum": ["panel", "beside"],
           "default": "panel",
           "description": "Where to display SQL query results and execution plans: 'panel' (bottom panel beside Terminal/Output) or 'beside' (side editor tab)."
+        },
+        "streamline.scratchQueryFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Back generated SQL tabs (New Query, Select Top 100, View Definition, AI SQL) with real .sql files in ~/.streamline-studio/queries/ so Claude Code, Codex, Cursor, Cline, and Antigravity can edit them directly without Cmd+S."
         }
       }
     }

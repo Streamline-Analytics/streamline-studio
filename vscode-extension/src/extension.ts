@@ -1,8 +1,13 @@
+import * as crypto from "crypto";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
 import { registerSqlIntelliSense } from "./completion";
 import { ExplorerNode, StreamlineExplorerProvider } from "./explorer";
 import { ResultsPanelManager } from "./resultsPanel";
 import {
+  AiConfigSummary,
   AiSqlResponse,
   ConnectionProfile,
   DiffReport,
@@ -32,31 +37,151 @@ interface HistoryEntry {
 
 const HISTORY_KEY = "streamline.queryHistory.v1";
 
+function ensurePrivateRealDir(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { mode: 0o700 });
+  }
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing non-directory or symlink path: ${dirPath}`);
+  }
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(dirPath, 0o700);
+    } catch {
+      // ignore chmod errors on special filesystems
+    }
+  }
+}
+
+function getScratchQueriesDir(): string {
+  const baseDir = path.join(os.homedir(), ".streamline-studio");
+  ensurePrivateRealDir(baseDir);
+  const queriesDir = path.join(baseDir, "queries");
+  ensurePrivateRealDir(queriesDir);
+  return queriesDir;
+}
+
+function sanitizeFileHint(hint: string): string {
+  const cleaned = hint
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return cleaned || "query";
+}
+
+function createScratchSqlFile(hint: string, content: string): vscode.Uri {
+  const dir = getScratchQueriesDir();
+  const base = sanitizeFileHint(hint);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(
+    now.getHours()
+  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+
+  let filePath = "";
+  let written = false;
+  for (let i = 0; i < 10; i++) {
+    const rand = crypto.randomBytes(3).toString("hex");
+    filePath = path.join(dir, `${base}_${stamp}_${rand}.sql`);
+    try {
+      fs.writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      written = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!written) {
+    throw new Error("Failed to allocate unique scratch SQL filename");
+  }
+
+  // Keep scratch directory tidy (cap at 200 most recent real .sql files; never follow symlinks)
+  try {
+    const entries: { full: string; mtime: number }[] = [];
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".sql")) continue;
+      const full = path.join(dir, f);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          entries.push({ full, mtime: st.mtimeMs });
+        }
+      } catch {
+        // skip broken or vanished entries
+      }
+    }
+    entries.sort((a, b) => b.mtime - a.mtime);
+    for (const stale of entries.slice(200)) {
+      try {
+        const st = fs.lstatSync(stale.full);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          fs.unlinkSync(stale.full);
+        }
+      } catch {
+        // ignore best-effort cleanup
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+
+  return vscode.Uri.file(filePath);
+}
+
+function redactSqlForHistory(sql: string): string {
+  return sql
+    .replace(/(password|secret|token|credential|sas|api[_-]?key)\s*=\s*'[^']*'/gi, "$1='[REDACTED]'")
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED_JWT]");
+}
+
+function quoteDouble(s: string): string {
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function quoteBracket(s: string): string {
+  return `[${s.replace(/\]/g, "]]")}]`;
+}
+
+function quoteBacktick(s: string): string {
+  return `\`${s.replace(/`/g, "``")}\``;
+}
+
+function quoteBigQueryParts(parts: string[]): string {
+  const safe = parts.filter(Boolean).map((p) => p.replace(/[`\r\n]/g, ""));
+  return `\`${safe.join(".")}\``;
+}
+
 function quoteObject(conn: ConnectionProfile, db: string, obj: ObjectItem): string {
   switch (conn.engine) {
     case "athena":
-      return `"${db || obj.schema}"."${obj.name}"`;
+      return `${quoteDouble(db || obj.schema)}.${quoteDouble(obj.name)}`;
     case "snowflake":
-      return `"${db}"."${obj.schema}"."${obj.name}"`;
+      return `${quoteDouble(db)}.${quoteDouble(obj.schema)}.${quoteDouble(obj.name)}`;
     case "databricks":
       return conn.catalog
-        ? `\`${conn.catalog}\`.\`${db}\`.\`${obj.name}\``
-        : `\`${db}\`.\`${obj.name}\``;
+        ? `${quoteBacktick(String(conn.catalog))}.${quoteBacktick(db)}.${quoteBacktick(obj.name)}`
+        : `${quoteBacktick(db)}.${quoteBacktick(obj.name)}`;
     case "bigquery":
-      return conn.project_id
-        ? `\`${conn.project_id}.${db}.${obj.name}\``
-        : `\`${db}.${obj.name}\``;
+      return quoteBigQueryParts([String(conn.project_id || ""), db, obj.name]);
     case "postgres":
     case "duckdb":
     case "trino":
-      return obj.schema ? `"${obj.schema}"."${obj.name}"` : `"${obj.name}"`;
+      return obj.schema
+        ? `${quoteDouble(obj.schema)}.${quoteDouble(obj.name)}`
+        : quoteDouble(obj.name);
     case "mysql":
     case "clickhouse":
-      return `\`${db || obj.schema}\`.\`${obj.name}\``;
+      return `${quoteBacktick(db || obj.schema)}.${quoteBacktick(obj.name)}`;
     case "sqlite":
-      return `"${obj.name}"`;
+      return quoteDouble(obj.name);
     default:
-      return `[${obj.schema}].[${obj.name}]`;
+      return obj.schema
+        ? `${quoteBracket(obj.schema)}.${quoteBracket(obj.name)}`
+        : quoteBracket(obj.name);
   }
 }
 
@@ -127,8 +252,9 @@ export function activate(context: vscode.ExtensionContext): void {
   updateStatusBar();
 
   const recordHistory = (entry: HistoryEntry) => {
+    const safeEntry: HistoryEntry = { ...entry, sql: redactSqlForHistory(entry.sql) };
     const list = context.globalState.get<HistoryEntry[]>(HISTORY_KEY, []);
-    const next = [entry, ...list.filter((x) => x.sql !== entry.sql)].slice(0, 60);
+    const next = [safeEntry, ...list.filter((x) => x.sql !== safeEntry.sql)].slice(0, 60);
     void context.globalState.update(HISTORY_KEY, next);
   };
 
@@ -219,9 +345,25 @@ export function activate(context: vscode.ExtensionContext): void {
   const openBoundSqlEditor = async (
     sql: string,
     conn?: ConnectionProfile | null,
-    db?: string
+    db?: string,
+    fileHint = "query"
   ): Promise<vscode.TextEditor> => {
-    const doc = await vscode.workspace.openTextDocument({ language: "sql", content: sql });
+    const useScratchFiles = vscode.workspace
+      .getConfiguration("streamline")
+      .get<boolean>("scratchQueryFiles", true);
+
+    let doc: vscode.TextDocument;
+    if (useScratchFiles) {
+      try {
+        const uri = createScratchSqlFile(fileHint, sql);
+        doc = await vscode.workspace.openTextDocument(uri);
+      } catch {
+        doc = await vscode.workspace.openTextDocument({ language: "sql", content: sql });
+      }
+    } else {
+      doc = await vscode.workspace.openTextDocument({ language: "sql", content: sql });
+    }
+
     const ed = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
     if (conn) {
       setActiveContext(conn, db ?? conn.database ?? "", ed);
@@ -291,7 +433,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const runSelectTop = async (node: ExplorerNode, limit: number) => {
     if (!node || node.kind !== "object") return;
     const sql = buildSelectTopSql(node.conn, node.db, node.obj, limit);
-    await openBoundSqlEditor(sql, node.conn, node.db);
+    await openBoundSqlEditor(
+      sql,
+      node.conn,
+      node.db,
+      `${node.obj.schema ? `${node.obj.schema}_` : ""}${node.obj.name}_top${limit}`
+    );
     await runActiveEditorSql("none");
   };
 
@@ -329,7 +476,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const cur = explorer.getFilter();
       const input = await vscode.window.showInputBox({
         prompt: "Filter tables, views & routines (leave blank to clear filter)",
-        placeHolder: "e.g. vw_exec, fact_, dim.",
+        placeHolder: "e.g. orders, dim_, fact_",
         value: cur,
       });
       if (input === undefined) return;
@@ -357,7 +504,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const header = conn
         ? `-- Streamline Studio · ${conn.name}${db ? ` · ${db}` : ""} (${conn.engine.toUpperCase()})\n\n`
         : "-- Streamline Studio SQL (click Select Connection in the CodeLens or status bar)\n\n";
-      await openBoundSqlEditor(header, conn, db);
+      await openBoundSqlEditor(header, conn, db, db || conn?.name || "query");
     }),
 
     vscode.commands.registerCommand("streamline.selectConnection", async () => {
@@ -369,13 +516,13 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("streamline.addConnection", async () => {
       const enginePick = await vscode.window.showQuickPick(
         [
-          { label: "Microsoft Fabric (Entra Browser SSO)", engine: "fabric", auth: "entra_browser", port: 1433 },
+          { label: "Microsoft Fabric (Entra Browser SSO)", engine: "fabric", auth: "entra_sso", port: 1433 },
           { label: "SQL Server / Azure SQL", engine: "sql_server", auth: "sql_auth", port: 1433 },
           { label: "AWS Athena (AWS Profile)", engine: "athena", auth: "aws_profile", port: 443 },
           { label: "PostgreSQL / Redshift", engine: "postgres", auth: "sql_auth", port: 5432 },
-          { label: "Snowflake", engine: "snowflake", auth: "entra_browser", port: 443 },
+          { label: "Snowflake", engine: "snowflake", auth: "external_browser", port: 443 },
           { label: "Databricks SQL Warehouse", engine: "databricks", auth: "access_token", port: 443 },
-          { label: "Google BigQuery", engine: "bigquery", auth: "google_oauth", port: 443 },
+          { label: "Google BigQuery", engine: "bigquery", auth: "google_sso", port: 443 },
           { label: "DuckDB (Local File)", engine: "duckdb", auth: "none", port: 0 },
           { label: "SQLite (Local File)", engine: "sqlite", auth: "none", port: 0 },
           { label: "MySQL / MariaDB", engine: "mysql", auth: "sql_auth", port: 3306 },
@@ -417,9 +564,9 @@ export function activate(context: vscode.ExtensionContext): void {
       } else if (enginePick.engine === "athena") {
         const region = await vscode.window.showInputBox({
           prompt: "AWS Region",
-          value: "ap-southeast-2",
+          placeHolder: "us-east-1",
         });
-        if (!region) return;
+        if (!region?.trim()) return;
         const awsProfile = await vscode.window.showInputBox({
           prompt: "AWS CLI Profile name",
           value: "default",
@@ -430,11 +577,11 @@ export function activate(context: vscode.ExtensionContext): void {
         });
         const db = await vscode.window.showInputBox({
           prompt: "Default Athena Database",
-          placeHolder: "data_platform_silver",
+          placeHolder: "analytics_db",
         });
         profile.aws_region = region.trim();
         profile.aws_profile = (awsProfile || "default").trim();
-        profile.athena_workgroup = (workgroup || "primary").trim();
+        profile.workgroup = (workgroup || "primary").trim();
         profile.database = (db || "").trim();
       } else {
         const host = await vscode.window.showInputBox({
@@ -511,7 +658,12 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!node || node.kind !== "object") return;
       const target = quoteObject(node.conn, node.db, node.obj);
       const sql = `SELECT COUNT(*) AS row_count\nFROM ${target};\n`;
-      await openBoundSqlEditor(sql, node.conn, node.db);
+      await openBoundSqlEditor(
+        sql,
+        node.conn,
+        node.db,
+        `${node.obj.schema ? `${node.obj.schema}_` : ""}${node.obj.name}_count`
+      );
       await runActiveEditorSql("none");
     }),
 
@@ -531,7 +683,12 @@ export function activate(context: vscode.ExtensionContext): void {
               name: node.obj.name,
               kind: node.obj.kind,
             });
-            await openBoundSqlEditor(ddl, node.conn, node.db);
+            await openBoundSqlEditor(
+              ddl,
+              node.conn,
+              node.db,
+              `${node.obj.schema ? `${node.obj.schema}_` : ""}${node.obj.name}_ddl`
+            );
           } catch (err) {
             vscode.window.showErrorMessage(
               `View Definition failed: ${err instanceof Error ? err.message : String(err)}`
@@ -646,7 +803,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
       const keyStr = await vscode.window.showInputBox({
         prompt: "Optional comma-separated key columns for row/cell diff (leave blank for auto-detect)",
-        placeHolder: "e.g. id or address_code, month_end",
+        placeHolder: "e.g. id or customer_id, order_date",
       });
       const keyColumns = (keyStr || "")
         .split(",")
@@ -749,9 +906,160 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
+    vscode.commands.registerCommand("streamline.configureAi", async () => {
+      let existing: AiConfigSummary | null = null;
+      try {
+        existing = await rpc.call<AiConfigSummary>("get_ai_config");
+      } catch {
+        // ignore if first run
+      }
+
+      const providerPick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "OpenAI",
+            description: "Direct HTTPS to api.openai.com (OS Keychain API key)",
+            provider: "openai" as const,
+            defaultEndpoint: "https://api.openai.com/v1",
+            defaultModel: "gpt-4o",
+          },
+          {
+            label: "Google Gemini",
+            description: "Direct HTTPS to generativelanguage.googleapis.com (OS Keychain API key)",
+            provider: "gemini" as const,
+            defaultEndpoint: "https://generativelanguage.googleapis.com/v1beta",
+            defaultModel: "gemini-2.5-pro",
+          },
+          {
+            label: "Azure OpenAI / Microsoft Foundry",
+            description: "API Key or Entra ID Browser SSO",
+            provider: "azure_openai" as const,
+            defaultEndpoint: "https://<resource>.openai.azure.com",
+            defaultModel: "gpt-4o",
+          },
+          {
+            label: "Local / OpenAI-Compatible (Ollama, LM Studio, vLLM, DGX Spark)",
+            description: "Any OpenAI-compatible /v1/chat/completions endpoint",
+            provider: "openai_compatible" as const,
+            defaultEndpoint: "http://localhost:11434/v1",
+            defaultModel: "qwen2.5-coder:32b",
+          },
+        ],
+        {
+          placeHolder: existing
+            ? `Current: ${existing.provider} (${existing.model})${
+                existing.has_api_key ? " · key saved in Keychain" : ""
+              }`
+            : "Select Bring-Your-Own-AI provider (shared with Streamline Studio Desktop)",
+        }
+      );
+      if (!providerPick) return;
+
+      const endpoint = await vscode.window.showInputBox({
+        prompt: "API Endpoint URL",
+        value:
+          existing?.provider === providerPick.provider && existing.endpoint
+            ? existing.endpoint
+            : providerPick.defaultEndpoint,
+      });
+      if (!endpoint?.trim()) return;
+
+      const model = await vscode.window.showInputBox({
+        prompt: "Model / Deployment name",
+        value:
+          existing?.provider === providerPick.provider && existing.model
+            ? existing.model
+            : providerPick.defaultModel,
+      });
+      if (!model?.trim()) return;
+
+      let useEntraSso = false;
+      let tenantId = existing?.tenant_id || "";
+      let apiKey = "";
+      let keepExistingKey = false;
+
+      if (providerPick.provider === "azure_openai") {
+        const authPick = await vscode.window.showQuickPick(
+          [
+            { label: "API Key (OS Keychain)", sso: false },
+            { label: "Microsoft Entra ID Browser SSO", sso: true },
+          ],
+          { placeHolder: "Select Azure OpenAI authentication method" }
+        );
+        if (!authPick) return;
+        useEntraSso = authPick.sso;
+        if (useEntraSso) {
+          const tid = await vscode.window.showInputBox({
+            prompt: "Azure Entra Tenant ID (optional, leave blank for organizations)",
+            value: tenantId,
+          });
+          if (tid === undefined) return;
+          tenantId = tid.trim();
+        }
+      }
+
+      if (!useEntraSso) {
+        const keyInput = await vscode.window.showInputBox({
+          prompt:
+            existing?.has_api_key
+              ? "API Key (stored in OS Keychain — leave blank to keep existing key)"
+              : providerPick.provider === "openai_compatible"
+              ? "API Key (optional for local servers — stored in OS Keychain)"
+              : "API Key (stored securely in OS Keychain)",
+          password: true,
+        });
+        if (keyInput === undefined) return;
+        apiKey = keyInput.trim();
+        keepExistingKey = apiKey.length === 0 && Boolean(existing?.has_api_key);
+      }
+
+      try {
+        await rpc.call("save_ai_config", {
+          config: {
+            provider: providerPick.provider,
+            endpoint: endpoint.trim(),
+            model: model.trim(),
+            api_key: apiKey,
+            tenant_id: tenantId,
+            use_entra_sso: useEntraSso,
+            auto_dry_run: existing?.auto_dry_run ?? true,
+          },
+          keepExistingKey,
+        });
+        vscode.window.showInformationMessage(
+          `Saved Streamline AI config (${providerPick.label} · ${model.trim()}) to OS Keychain.`
+        );
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `Failed to save AI config: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }),
+
     vscode.commands.registerCommand("streamline.aiGenerateSql", async () => {
       const ctx = await ensureContext();
       if (!ctx) return;
+
+      try {
+        const aiCfg = await rpc.call<AiConfigSummary>("get_ai_config");
+        if (
+          !aiCfg.has_api_key &&
+          !aiCfg.use_entra_sso &&
+          aiCfg.provider !== "openai_compatible"
+        ) {
+          const choice = await vscode.window.showWarningMessage(
+            `No API key configured for ${aiCfg.provider} yet.`,
+            "Configure AI Provider"
+          );
+          if (choice === "Configure AI Provider") {
+            await vscode.commands.executeCommand("streamline.configureAi");
+          }
+          return;
+        }
+      } catch {
+        // continue if older RPC binary
+      }
+
       const prompt = await vscode.window.showInputBox({
         prompt: `AI Generate SQL (${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""})`,
         placeHolder: "Describe the query you want in plain English…",
@@ -782,8 +1090,16 @@ export function activate(context: vscode.ExtensionContext): void {
                 current_sql: currentSql,
               },
             });
-            const header = resp.explanation ? `-- ${resp.explanation.replace(/\r?\n/g, "\n-- ")}\n\n` : "";
-            await openBoundSqlEditor(`${header}${resp.sql}\n`, ctx.conn, ctx.db);
+            const header = resp.explanation
+              ? `-- ${resp.explanation.replace(/\r?\n/g, "\n-- ")}\n\n`
+              : "";
+            const body = resp.sql ? `${resp.sql}\n` : "-- (No SQL returned — see explanation above)\n";
+            await openBoundSqlEditor(
+              `${header}${body}`,
+              ctx.conn,
+              ctx.db,
+              `ai_${ctx.db || ctx.conn.name}`
+            );
           } catch (err) {
             vscode.window.showErrorMessage(
               `AI Generate SQL failed: ${err instanceof Error ? err.message : String(err)}`
@@ -813,7 +1129,12 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!picked) return;
       const conns = explorer.getCachedConnections();
       const matchConn = conns.find((c) => c.name === picked.entry.connectionName) ?? activeConn;
-      await openBoundSqlEditor(picked.entry.sql + "\n", matchConn, picked.entry.database);
+      await openBoundSqlEditor(
+        picked.entry.sql + "\n",
+        matchConn,
+        picked.entry.database,
+        `history_${picked.entry.database || "query"}`
+      );
     }),
 
     vscode.commands.registerCommand("streamline.openSnippets", async () => {
@@ -839,7 +1160,12 @@ export function activate(context: vscode.ExtensionContext): void {
         if (editor && editor.document.languageId === "sql") {
           await editor.edit((eb) => eb.insert(editor.selection.active, picked.snippet.sql));
         } else {
-          await openBoundSqlEditor(picked.snippet.sql + "\n", activeConn, activeDb);
+          await openBoundSqlEditor(
+            picked.snippet.sql + "\n",
+            activeConn,
+            activeDb,
+            `snippet_${picked.snippet.name}`
+          );
         }
       } catch (err) {
         vscode.window.showErrorMessage(
@@ -856,7 +1182,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!sql) return;
       const name = await vscode.window.showInputBox({
         prompt: "Snippet name",
-        placeHolder: "e.g. Monthly EBITDA Tie-Out",
+        placeHolder: "e.g. Monthly Revenue Summary",
       });
       if (!name?.trim()) return;
       const description =
@@ -901,6 +1227,11 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showInformationMessage(
         "Copied Streamline Studio MCP Server config to clipboard."
       );
+    }),
+
+    vscode.commands.registerCommand("streamline.openScratchFolder", async () => {
+      const dir = getScratchQueriesDir();
+      await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(dir));
     })
   );
 
@@ -926,8 +1257,11 @@ export function activate(context: vscode.ExtensionContext): void {
   if (lmAny?.registerTool && ToolResultCtor && TextPartCtor) {
     const wrapText = (text: string) => new ToolResultCtor([new TextPartCtor(text)]);
     const findConn = async (nameOrId: string): Promise<ConnectionProfile> => {
-      const conns = await rpc.call<ConnectionProfile[]>("get_connections");
       const needle = (nameOrId || "").trim().toLowerCase();
+      if (!needle) {
+        throw new Error("Connection name or ID is required.");
+      }
+      const conns = await rpc.call<ConnectionProfile[]>("get_connections");
       const found =
         conns.find((c) => c.id.toLowerCase() === needle || c.name.toLowerCase() === needle) ||
         conns.find((c) => c.name.toLowerCase().includes(needle));
@@ -982,6 +1316,7 @@ export function activate(context: vscode.ExtensionContext): void {
             maxRows: 100,
             estimatedPlan: true,
             actualPlan: false,
+            readOnly: true,
           });
           return wrapText(JSON.stringify(res, null, 2));
         },
@@ -990,11 +1325,14 @@ export function activate(context: vscode.ExtensionContext): void {
         invoke: async ({ input }) => {
           const sql = String(input.sql || "");
           const conn = await findConn(String(input.connection || ""));
+          const rawMax = Number(input.max_rows);
+          const safeMaxRows =
+            Number.isFinite(rawMax) && rawMax > 0 ? Math.min(Math.floor(rawMax), 2000) : 200;
           const res = await rpc.call("execute_query", {
             profile: conn,
             database: input.database ? String(input.database) : conn.database || null,
             sql,
-            maxRows: Math.min(Number(input.max_rows || 200), 2000),
+            maxRows: safeMaxRows,
             estimatedPlan: false,
             actualPlan: false,
             readOnly: true,

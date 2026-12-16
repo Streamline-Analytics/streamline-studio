@@ -150,6 +150,9 @@ enum Commands {
 fn find_connection(conn_ref: &str) -> Result<ConnectionProfile, String> {
     let conns = store::load_connections();
     let needle = conn_ref.trim();
+    if needle.is_empty() {
+        return Err("Connection name or ID is required.".to_string());
+    }
     conns
         .iter()
         .find(|c| c.id.eq_ignore_ascii_case(needle) || c.name.eq_ignore_ascii_case(needle))
@@ -560,8 +563,8 @@ async fn handle_mcp_tool(
             let db = args.get("database").and_then(|v| v.as_str());
             let sql = get_str("sql");
             let actual = args.get("actual").and_then(|v| v.as_bool()).unwrap_or(false);
-            if actual && !allow_write && !ai::is_read_only_sql(&sql) {
-                return Err("Actual plan blocked on non-read-only SQL.".to_string());
+            if !allow_write && !ai::is_read_only_sql(&sql) {
+                return Err("Safety gate blocked explain_query on non-read-only SQL.".to_string());
             }
             let res = dispatcher::execute_query(&p, db, &sql, 100, !actual, actual).await?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
@@ -721,15 +724,39 @@ fn scrub_profile_secrets(mut p: ConnectionProfile) -> ConnectionProfile {
     p
 }
 
-fn hydrate_profile_from_store(mut p: ConnectionProfile) -> ConnectionProfile {
-    if !p.id.trim().is_empty() {
+/// Resolve an authoritative saved ConnectionProfile by ID for runtime RPC calls.
+/// Never copies Keychain secrets onto a caller-altered host/port/endpoint.
+fn resolve_authoritative_profile(p: ConnectionProfile) -> Result<ConnectionProfile, String> {
+    if p.id.trim().is_empty() {
+        // Unsaved profile (e.g. test_connection before saving): no stored Keychain secrets are attached.
+        return Ok(p);
+    }
+    store::load_connections()
+        .into_iter()
+        .find(|c| c.id == p.id)
+        .ok_or_else(|| format!("Saved connection '{}' not found.", p.id))
+}
+
+/// For `save_connection`, only re-hydrate existing Keychain secrets when target endpoint identity
+/// is unchanged and `clear_secrets` is false — preventing credential redirection on host edit.
+fn hydrate_profile_for_save(mut p: ConnectionProfile, clear_secrets: bool) -> ConnectionProfile {
+    if !clear_secrets && !p.id.trim().is_empty() {
         if let Some(saved) = store::load_connections().into_iter().find(|c| c.id == p.id) {
-            if p.password.is_empty() { p.password = saved.password; }
-            if p.access_token.is_empty() { p.access_token = saved.access_token; }
-            if p.service_account_json.is_empty() { p.service_account_json = saved.service_account_json; }
-            if p.google_client_secret.is_empty() { p.google_client_secret = saved.google_client_secret; }
-            if p.ssh_password.is_empty() { p.ssh_password = saved.ssh_password; }
-            if p.ssh_passphrase.is_empty() { p.ssh_passphrase = saved.ssh_passphrase; }
+            let same_target = saved.engine == p.engine
+                && saved.host.eq_ignore_ascii_case(&p.host)
+                && saved.port == p.port
+                && saved.account.eq_ignore_ascii_case(&p.account)
+                && saved.http_path == p.http_path
+                && saved.ssh_host.eq_ignore_ascii_case(&p.ssh_host)
+                && saved.ssh_port == p.ssh_port;
+            if same_target {
+                if p.password.is_empty() { p.password = saved.password; }
+                if p.access_token.is_empty() { p.access_token = saved.access_token; }
+                if p.service_account_json.is_empty() { p.service_account_json = saved.service_account_json; }
+                if p.google_client_secret.is_empty() { p.google_client_secret = saved.google_client_secret; }
+                if p.ssh_password.is_empty() { p.ssh_password = saved.ssh_password; }
+                if p.ssh_passphrase.is_empty() { p.ssh_passphrase = saved.ssh_passphrase; }
+            }
         }
     }
     p
@@ -739,7 +766,7 @@ fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
     let p: ConnectionProfile =
         serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
             .map_err(|e| e.to_string())?;
-    Ok(hydrate_profile_from_store(p))
+    resolve_authoritative_profile(p)
 }
 
 async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
@@ -753,9 +780,19 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             serde_json::to_value(scrubbed).map_err(|e| e.to_string())
         }
         "save_connection" => {
-            let mut p = hydrate_rpc_profile(params)?;
+            let raw_p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let clear_secrets = params
+                .get("clearSecrets")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut p = hydrate_profile_for_save(raw_p, clear_secrets);
             if p.id.trim().is_empty() {
                 p.id = uuid::Uuid::new_v4().to_string();
+            }
+            if clear_secrets {
+                store::delete_secrets(&p.id);
             }
             let mut conns = store::load_connections();
             if let Some(ex) = conns.iter_mut().find(|c| c.id == p.id) {
@@ -820,8 +857,8 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let max_rows = params.get("maxRows").and_then(|v| v.as_u64()).unwrap_or(50_000) as usize;
             let est = params.get("estimatedPlan").and_then(|v| v.as_bool()).unwrap_or(false);
             let act = params.get("actualPlan").and_then(|v| v.as_bool()).unwrap_or(false);
-            if act && read_only && !ai::is_read_only_sql(sql) {
-                return Err("Safety gate blocked actual execution plan on non-read-only SQL.".to_string());
+            if est && act {
+                return Err("Cannot request both estimatedPlan and actualPlan simultaneously.".to_string());
             }
             let res: QueryResultPayload =
                 dispatcher::execute_query(&p, db, sql, max_rows, est, act).await?;
@@ -848,6 +885,37 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .await
                 .map_err(|e| e.to_string())??;
             Ok(json!(count))
+        }
+        "get_ai_config" => {
+            let cfg = ai::load_config();
+            let has_api_key = !cfg.api_key.trim().is_empty();
+            Ok(json!({
+                "provider": cfg.provider,
+                "endpoint": cfg.endpoint,
+                "model": cfg.model,
+                "tenant_id": cfg.tenant_id,
+                "use_entra_sso": cfg.use_entra_sso,
+                "auto_dry_run": cfg.auto_dry_run,
+                "has_api_key": has_api_key
+            }))
+        }
+        "save_ai_config" => {
+            let mut cfg: ai::AiConfig = serde_json::from_value(
+                params.get("config").cloned().ok_or("missing config")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let keep_existing = params
+                .get("keepExistingKey")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if cfg.api_key.trim().is_empty() && keep_existing {
+                cfg.api_key = ai::load_config().api_key;
+            }
+            ai::save_config(&cfg)?;
+            Ok(json!({
+                "ok": true,
+                "has_api_key": !cfg.api_key.trim().is_empty()
+            }))
         }
         "ai_generate_sql" => {
             let req: ai::AiSqlRequest =
@@ -890,8 +958,8 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let mut req: DiffRequest =
                 serde_json::from_value(params.get("req").cloned().ok_or("missing req")?)
                     .map_err(|e| e.to_string())?;
-            req.source.profile = hydrate_profile_from_store(req.source.profile);
-            req.target.profile = hydrate_profile_from_store(req.target.profile);
+            req.source.profile = resolve_authoritative_profile(req.source.profile)?;
+            req.target.profile = resolve_authoritative_profile(req.target.profile)?;
             let rep = power_tools::compare_tables(&req).await?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
