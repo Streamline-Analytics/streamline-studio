@@ -1,6 +1,6 @@
 [package]
 name = "streamline-studio"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Native macOS/Windows/Linux SQL Management Studio for 12 Cloud & Local SQL Engines in pure Rust"
 license = "MIT"

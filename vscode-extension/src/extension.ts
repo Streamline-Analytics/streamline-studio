@@ -264,7 +264,11 @@ export function activate(context: vscode.ExtensionContext): void {
             estimatedPlan: planMode === "estimated",
             actualPlan: planMode === "actual",
           });
-          results.show(`${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""}`, payload);
+          await results.show(
+            `${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""}`,
+            payload,
+            editor.document.uri.toString()
+          );
           if (planMode === "none") {
             recordHistory({
               timestamp: new Date().toISOString(),
@@ -300,16 +304,23 @@ export function activate(context: vscode.ExtensionContext): void {
     rpc,
     statusBar,
     treeView,
+    vscode.window.registerWebviewViewProvider(ResultsPanelManager.viewType, results, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
     vscode.languages.registerCodeLensProvider({ language: "sql" }, codeLensProvider),
     ...registerSqlIntelliSense(explorer, () => getContextForEditor()),
 
-    vscode.window.onDidChangeActiveTextEditor(() => {
+    vscode.window.onDidChangeActiveTextEditor((ed) => {
       updateStatusBar();
       codeLensEmitter.fire();
+      if (ed && ed.document.languageId === "sql") {
+        results.setActiveEditor(ed.document.uri.toString());
+      }
     }),
 
     vscode.workspace.onDidCloseTextDocument((doc) => {
       docBindings.delete(doc.uri.toString());
+      results.clearEditor(doc.uri.toString());
     }),
 
     vscode.commands.registerCommand("streamline.refreshExplorer", () => explorer.refresh(true)),

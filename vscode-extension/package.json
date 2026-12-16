@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 12-Engine SQL, Fabric, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB",
   "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/products/streamline-studio",
@@ -58,6 +58,13 @@
           "title": "Streamline Studio",
           "icon": "media/activity-icon.svg"
         }
+      ],
+      "panel": [
+        {
+          "id": "streamline-results-panel",
+          "title": "Streamline Results",
+          "icon": "media/activity-icon.svg"
+        }
       ]
     },
     "views": {
@@ -65,6 +72,13 @@
         {
           "id": "streamline.explorer",
           "name": "Object Explorer"
+        }
+      ],
+      "streamline-results-panel": [
+        {
+          "type": "webview",
+          "id": "streamline.resultsView",
+          "name": "Streamline Results"
         }
       ]
     },
@@ -464,6 +478,12 @@
           "type": "number",
           "default": 5000,
           "description": "Maximum rows returned per query in the VS Code results grid."
+        },
+        "streamline.resultsLocation": {
+          "type": "string",
+          "enum": ["panel", "beside"],
+          "default": "panel",
+          "description": "Where to display SQL query results and execution plans: 'panel' (bottom panel beside Terminal/Output) or 'beside' (side editor tab)."
         }
       }
     }

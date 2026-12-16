@@ -422,16 +422,29 @@ pub async fn execute_query(
     let mut result_sets: Vec<ResultSetGrid> = Vec::new();
     let mut messages: Vec<QueryMessage> = Vec::new();
     let mut plan_xml: Option<String> = None;
+    let mut actual_plan_fallback = false;
     let want_plan = estimated_plan || actual_plan;
 
     if actual_plan {
-        client
-            .simple_query("SET STATISTICS XML ON")
-            .await
-            .map_err(|e| format!("SET STATISTICS XML ON failed: {}", e))?
-            .into_results()
-            .await
-            .map_err(|e| format!("SET STATISTICS XML ON failed: {}", e))?;
+        let stat_res = match client.simple_query("SET STATISTICS XML ON").await {
+            Ok(s) => s.into_results().await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stat_res {
+            // Microsoft Fabric SQL Analytics Endpoint / Warehouse does not support
+            // SET STATISTICS XML ON; fall back cleanly to executing the query normally
+            // + capturing Estimated SHOWPLAN_XML (zero-scan) so Actual Plan still works.
+            actual_plan_fallback = true;
+            let (reason, _) = extract_tds_error(&e);
+            messages.push(QueryMessage {
+                level: "info".to_string(),
+                text: format!(
+                    "Actual Plan fallback: SET STATISTICS XML ON is not supported by this endpoint ({}). Executed query with real timings and attached the Estimated Execution Plan.",
+                    reason
+                ),
+                line: None,
+            });
+        }
     } else if estimated_plan {
         client
             .simple_query("SET SHOWPLAN_XML ON")
@@ -571,6 +584,36 @@ pub async fn execute_query(
     }
 
     let elapsed = t0.elapsed().as_millis() as u64;
+
+    if actual_plan_fallback && plan_xml.is_none() && !messages.iter().any(|m| m.level == "error") {
+        let showplan_ok = match client.simple_query("SET SHOWPLAN_XML ON").await {
+            Ok(s) => s.into_results().await.is_ok(),
+            Err(_) => false,
+        };
+        if showplan_ok {
+            for batch_sql in &batches {
+                if batch_sql.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(mut pstream) = client.simple_query(batch_sql.as_str()).await {
+                    use futures_util::StreamExt;
+                    while let Some(item_res) = pstream.next().await {
+                        if let Ok(QueryItem::Row(row)) = item_res {
+                            if let Ok(Some(xml)) = row.try_get::<&str, _>(0) {
+                                if xml.contains("<ShowPlanXML") {
+                                    plan_xml = Some(xml.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(off) = client.simple_query("SET SHOWPLAN_XML OFF").await {
+                let _ = off.into_results().await;
+            }
+        }
+    }
+
     messages.push(QueryMessage {
         level: "info".to_string(),
         text: format!("Completion time: {:.2}s", elapsed as f64 / 1000.0),
@@ -583,7 +626,14 @@ pub async fn execute_query(
         .map(parse_missing_indexes)
         .unwrap_or_default();
     let plan_mode = if plan_xml.is_some() {
-        Some(if actual_plan { "actual" } else { "estimated" }.to_string())
+        Some(
+            if actual_plan && !actual_plan_fallback {
+                "actual"
+            } else {
+                "estimated"
+            }
+            .to_string(),
+        )
     } else {
         None
     };

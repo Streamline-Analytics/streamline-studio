@@ -82,79 +82,226 @@ function gridToJson(grid: ResultSetGrid): string {
   return JSON.stringify(objs, null, 2);
 }
 
-export class ResultsPanelManager {
-  private panel: vscode.WebviewPanel | null = null;
-  private lastResult: QueryResultPayload | null = null;
+interface StoredResult {
+  title: string;
+  payload: QueryResultPayload;
+}
+
+export class ResultsPanelManager implements vscode.WebviewViewProvider {
+  public static readonly viewType = "streamline.resultsView";
+
+  private bottomView: vscode.WebviewView | null = null;
+  private sidePanel: vscode.WebviewPanel | null = null;
+  private perEditor = new Map<string, StoredResult>();
+  private currentResult: StoredResult | null = null;
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
 
-  public show(title: string, payload: QueryResultPayload): void {
-    this.lastResult = payload;
-    if (!this.panel) {
-      this.panel = vscode.window.createWebviewPanel(
+  public resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.bottomView = webviewView;
+    webviewView.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [],
+    };
+    webviewView.onDidDispose(() => {
+      this.bottomView = null;
+    });
+    this.attachMessageHandler(webviewView.webview, true);
+
+    if (this.currentResult) {
+      webviewView.description = this.currentResult.title;
+      webviewView.webview.html = this.buildHtml(
+        this.currentResult.title,
+        this.currentResult.payload,
+        true
+      );
+    } else {
+      webviewView.description = undefined;
+      webviewView.webview.html = this.buildEmptyHtml();
+    }
+  }
+
+  public setActiveEditor(editorUri?: string): void {
+    if (!editorUri || !this.bottomView) return;
+    const stored = this.perEditor.get(editorUri);
+    if (stored) {
+      this.currentResult = stored;
+      this.bottomView.description = stored.title;
+      this.bottomView.webview.html = this.buildHtml(stored.title, stored.payload, true);
+    } else if (this.perEditor.size > 0) {
+      // Only show empty state when switching to a SQL tab that hasn't been executed yet
+      this.bottomView.description = undefined;
+      this.bottomView.webview.html = this.buildEmptyHtml();
+    }
+  }
+
+  public clearEditor(editorUri: string): void {
+    this.perEditor.delete(editorUri);
+  }
+
+  public async show(
+    title: string,
+    payload: QueryResultPayload,
+    editorUri?: string
+  ): Promise<void> {
+    const entry: StoredResult = { title, payload };
+    this.currentResult = entry;
+    if (editorUri) {
+      this.perEditor.set(editorUri, entry);
+    }
+
+    const loc = vscode.workspace
+      .getConfiguration("streamline")
+      .get<string>("resultsLocation", "panel");
+
+    if (loc === "beside") {
+      this.openInSidePanel(title, payload);
+      return;
+    }
+
+    // Focus/reveal the bottom panel view (creates it on first use) without stealing editor focus
+    if (!this.bottomView) {
+      await vscode.commands.executeCommand("streamline.resultsView.focus");
+    } else {
+      this.bottomView.show(true);
+    }
+
+    if (this.bottomView) {
+      this.bottomView.description = title;
+      this.bottomView.webview.html = this.buildHtml(title, payload, true);
+    } else {
+      // Fallback if host hides panel container
+      this.openInSidePanel(title, payload);
+    }
+  }
+
+  private openInSidePanel(title: string, payload: QueryResultPayload): void {
+    if (!this.sidePanel) {
+      this.sidePanel = vscode.window.createWebviewPanel(
         "streamline.results",
         `Streamline: ${title}`,
         vscode.ViewColumn.Beside,
         { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
       );
-      this.panel.onDidDispose(() => {
-        this.panel = null;
+      this.sidePanel.onDidDispose(() => {
+        this.sidePanel = null;
       });
-      this.panel.webview.onDidReceiveMessage(async (msg) => {
-        const rsIdx = Math.max(0, Number(msg.resultSetIndex ?? 0));
-        const grid = this.lastResult?.result_sets?.[rsIdx];
-
-        if (msg.type === "copyCell") {
-          await vscode.env.clipboard.writeText(String(msg.text ?? ""));
-          vscode.window.setStatusBarMessage("Copied cell value to clipboard", 1800);
-          return;
-        }
-        if (msg.type === "copyGrid" && grid) {
-          const fmt = String(msg.format || "markdown");
-          const out =
-            fmt === "csv"
-              ? gridToCsv(grid)
-              : fmt === "json"
-              ? gridToJson(grid)
-              : gridToMarkdown(grid);
-          await vscode.env.clipboard.writeText(out);
-          vscode.window.showInformationMessage(
-            `Copied ${grid.rows.length.toLocaleString()} rows as ${fmt.toUpperCase()}.`
-          );
-          return;
-        }
-        if (msg.type === "export" && grid) {
-          const fmt = String(msg.format || "").toLowerCase();
-          if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "parquet") {
-            vscode.window.showErrorMessage(`Unsupported export format: ${fmt}`);
-            return;
-          }
-          const uri = await vscode.window.showSaveDialog({
-            defaultUri: vscode.Uri.file(`query_results.${fmt}`),
-            filters: { [fmt.toUpperCase()]: [fmt] },
-          });
-          if (!uri) return;
-          try {
-            const count = await this.rpc.call<number>("export_results", {
-              grid,
-              path: uri.fsPath,
-              format: fmt,
-            });
-            vscode.window.showInformationMessage(
-              `Exported ${count.toLocaleString()} rows to ${uri.fsPath}`
-            );
-          } catch (e) {
-            vscode.window.showErrorMessage(
-              `Export failed: ${e instanceof Error ? e.message : String(e)}`
-            );
-          }
-        }
-      });
+      this.attachMessageHandler(this.sidePanel.webview, false);
     } else {
-      this.panel.title = `Streamline: ${title}`;
-      this.panel.reveal(vscode.ViewColumn.Beside, true);
+      this.sidePanel.title = `Streamline: ${title}`;
+      this.sidePanel.reveal(vscode.ViewColumn.Beside, true);
     }
+    this.sidePanel.webview.html = this.buildHtml(title, payload, false);
+  }
 
+  private attachMessageHandler(webview: vscode.Webview, isBottomPanel: boolean): void {
+    webview.onDidReceiveMessage(async (msg) => {
+      if (msg.type === "popOut" && this.currentResult) {
+        this.openInSidePanel(this.currentResult.title, this.currentResult.payload);
+        return;
+      }
+      if (msg.type === "dockBottom" && this.currentResult) {
+        await vscode.commands.executeCommand("streamline.resultsView.focus");
+        if (this.bottomView) {
+          this.bottomView.description = this.currentResult.title;
+          this.bottomView.webview.html = this.buildHtml(
+            this.currentResult.title,
+            this.currentResult.payload,
+            true
+          );
+        }
+        return;
+      }
+      if (msg.type === "runActive") {
+        await vscode.commands.executeCommand("streamline.executeQuery");
+        return;
+      }
+
+      const rsIdx = Math.max(0, Number(msg.resultSetIndex ?? 0));
+      const grid = this.currentResult?.payload?.result_sets?.[rsIdx];
+
+      if (msg.type === "copyCell") {
+        await vscode.env.clipboard.writeText(String(msg.text ?? ""));
+        vscode.window.setStatusBarMessage("Copied cell value to clipboard", 1800);
+        return;
+      }
+      if (msg.type === "copyGrid" && grid) {
+        const fmt = String(msg.format || "markdown");
+        const out =
+          fmt === "csv"
+            ? gridToCsv(grid)
+            : fmt === "json"
+            ? gridToJson(grid)
+            : gridToMarkdown(grid);
+        await vscode.env.clipboard.writeText(out);
+        vscode.window.showInformationMessage(
+          `Copied ${grid.rows.length.toLocaleString()} rows as ${fmt.toUpperCase()}.`
+        );
+        return;
+      }
+      if (msg.type === "export" && grid) {
+        const fmt = String(msg.format || "").toLowerCase();
+        if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "parquet") {
+          vscode.window.showErrorMessage(`Unsupported export format: ${fmt}`);
+          return;
+        }
+        const uri = await vscode.window.showSaveDialog({
+          defaultUri: vscode.Uri.file(`query_results.${fmt}`),
+          filters: { [fmt.toUpperCase()]: [fmt] },
+        });
+        if (!uri) return;
+        try {
+          const count = await this.rpc.call<number>("export_results", {
+            grid,
+            path: uri.fsPath,
+            format: fmt,
+          });
+          vscode.window.showInformationMessage(
+            `Exported ${count.toLocaleString()} rows to ${uri.fsPath}`
+          );
+        } catch (e) {
+          vscode.window.showErrorMessage(
+            `Export failed: ${e instanceof Error ? e.message : String(e)}`
+          );
+        }
+      }
+      void isBottomPanel;
+    });
+  }
+
+  private buildEmptyHtml(): string {
+    const nonce = crypto.randomBytes(16).toString("hex");
+    return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+<style nonce="${nonce}">
+  html, body { width: 100%; height: 100vh; margin: 0; overflow: hidden; }
+  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-panel-background, var(--vscode-editor-background)); display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; font-size: 12px; }
+  .title { font-size: 14px; font-weight: 600; }
+  .sub { opacity: 0.72; }
+  .btn { margin-top: 6px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; border-radius: 4px; padding: 5px 12px; cursor: pointer; font-size: 12px; }
+  .btn:hover { background: var(--vscode-button-hoverBackground); }
+</style>
+</head>
+<body>
+  <div class="title">No Streamline results for the active editor</div>
+  <div class="sub">Run a SQL query (Cmd+Enter / F5) or switch to a SQL tab with results.</div>
+  <button class="btn" id="runBtn">Execute Active SQL</button>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    document.getElementById("runBtn").addEventListener("click", () => vscode.postMessage({ type: "runActive" }));
+  </script>
+</body>
+</html>`;
+  }
+
+  private buildHtml(
+    title: string,
+    payload: QueryResultPayload,
+    isBottomPanel: boolean
+  ): string {
     const grids = payload.result_sets || [];
     const hasPlan = !!(payload.plan_tree || payload.plan_xml);
     const scannedMb =
@@ -172,7 +319,6 @@ export class ResultsPanelManager {
       .map((m) => `<div class="msg msg-${escapeHtml(m.level)}">${escapeHtml(m.text)}</div>`)
       .join("");
 
-    // Cap in-browser interactive grid rows to 2000 for snappy filter/sort; full rows still export via RPC
     const clientGrids = grids.map((g) => ({
       columns: g.columns,
       rows: g.rows.slice(0, 2000),
@@ -183,24 +329,31 @@ export class ResultsPanelManager {
     const nonce = crypto.randomBytes(16).toString("hex");
     const defaultTab = hasPlan && grids.length === 0 ? "plan" : grids.length > 0 ? "rs-0" : "messages";
 
-    this.panel.webview.html = `<!DOCTYPE html>
+    return `<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
 <style nonce="${nonce}">
   * { box-sizing: border-box; }
-  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; font-size: 12px; display: flex; flex-direction: column; height: 100vh; }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background); }
-  .tabs { display: flex; align-items: center; gap: 4px; padding: 5px 10px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); }
+  html, body { width: 100%; height: 100vh; overflow: hidden; margin: 0; }
+  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-panel-background, var(--vscode-editor-background)); font-size: 12px; display: flex; flex-direction: column; }
+  .bar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background); }
+  .tabs { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-panel-background, var(--vscode-editor-background)); }
   .tab { background: transparent; color: var(--vscode-foreground); border: 1px solid transparent; border-radius: 4px; padding: 3px 9px; cursor: pointer; font-size: 11px; opacity: 0.78; }
   .tab.active { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); opacity: 1; font-weight: 600; border-color: var(--vscode-panel-border); }
-  .btn { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; border-radius: 4px; padding: 4px 8px; cursor: pointer; font-size: 11px; }
+  .btn { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; border-radius: 4px; padding: 3px 8px; cursor: pointer; font-size: 11px; }
   .btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
-  .search { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 3px 8px; font-size: 11px; width: 190px; }
-  .meta { margin-left: auto; opacity: 0.8; font-family: var(--vscode-editor-font-family); font-size: 11px; }
-  .pane { display: none; flex: 1; overflow: auto; }
+  .search { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 3px 8px; font-size: 11px; width: 180px; }
+  .meta { margin-left: auto; opacity: 0.82; font-family: var(--vscode-editor-font-family); font-size: 11px; }
+  .ctx-pill { opacity: 0.75; font-size: 11px; margin-right: 6px; font-weight: 600; }
+  .pane { display: none; flex: 1 1 auto; min-width: 0; min-height: 0; width: 100%; overflow: auto; }
   .pane.active { display: block; }
+  .pane::-webkit-scrollbar { width: 11px; height: 11px; }
+  .pane::-webkit-scrollbar-track { background: var(--vscode-editor-background); }
+  .pane::-webkit-scrollbar-thumb { background: var(--vscode-scrollbarSlider-background, rgba(128,128,128,0.45)); border-radius: 6px; border: 2px solid var(--vscode-editor-background); }
+  .pane::-webkit-scrollbar-thumb:hover { background: var(--vscode-scrollbarSlider-hoverBackground, rgba(128,128,128,0.7)); }
+  .pane::-webkit-scrollbar-corner { background: var(--vscode-editor-background); }
   table { border-collapse: collapse; width: max-content; min-width: 100%; font-family: var(--vscode-editor-font-family); font-size: 12px; }
   th, td { border: 1px solid var(--vscode-panel-border); padding: 4px 8px; text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
   th { position: sticky; top: 0; background: var(--vscode-sideBar-background); cursor: pointer; user-select: none; z-index: 2; }
@@ -212,9 +365,10 @@ export class ResultsPanelManager {
   .null { font-style: italic; opacity: 0.5; }
   .msgs { padding: 10px 12px; font-family: var(--vscode-editor-font-family); line-height: 1.5; }
   .msg-error { color: var(--vscode-errorForeground); }
-  .plan-wrap { overflow: auto; padding: 14px; }
-  .plan-node { display: flex; align-items: flex-start; gap: 16px; }
-  .plan-card { min-width: 185px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background); }
+  .plan-wrap { width: max-content; min-width: 100%; padding: 14px; cursor: grab; }
+  .plan-wrap.grabbing { cursor: grabbing; user-select: none; }
+  .plan-node { display: flex; align-items: flex-start; gap: 16px; width: max-content; }
+  .plan-card { flex: 0 0 auto; min-width: 195px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background); }
   .plan-card.hot { border-color: #f97316; }
   .plan-title { font-weight: 700; }
   .plan-obj { font-family: var(--vscode-editor-font-family); font-size: 11px; opacity: 0.85; margin-top: 2px; }
@@ -233,7 +387,12 @@ export class ResultsPanelManager {
     <button class="btn" data-export="xlsx">Export XLSX</button>
     <button class="btn" data-export="csv">Export CSV</button>
     <button class="btn" data-export="parquet">Export Parquet</button>
-    <span class="meta" id="metaLabel">${(payload.execution_ms / 1000).toFixed(2)}s${scannedMb}</span>
+    ${
+      isBottomPanel
+        ? `<button class="btn" id="dockToggle" data-dock="popOut" title="Open in full editor tab">Pop Out ↗</button>`
+        : `<button class="btn" id="dockToggle" data-dock="dockBottom" title="Move to bottom panel">Dock Bottom ↘</button>`
+    }
+    <span class="meta" id="metaLabel">${escapeHtml(title)} · ${(payload.execution_ms / 1000).toFixed(2)}s${scannedMb}</span>
   </div>
   <div class="tabs" id="tabBar">
     ${grids
@@ -265,7 +424,7 @@ export class ResultsPanelManager {
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const GRIDS = ${safeJsonForScript(clientGrids)};
-    const EXEC_META = ${safeJsonForScript(`${(payload.execution_ms / 1000).toFixed(2)}s${scannedMb}`)};
+    const EXEC_META = ${safeJsonForScript(`${title} · ${(payload.execution_ms / 1000).toFixed(2)}s${scannedMb}`)};
 
     let activeRs = 0;
     let sortCol = -1;
@@ -405,7 +564,39 @@ export class ResultsPanelManager {
       });
     });
 
+    const dockBtn = document.getElementById("dockToggle");
+    if (dockBtn) {
+      dockBtn.addEventListener("click", () => {
+        vscode.postMessage({ type: dockBtn.getAttribute("data-dock") });
+      });
+    }
+
     if (GRIDS.length > 0) renderGrid();
+
+    // Drag-to-pan horizontally/vertically on wide execution plans
+    const planPane = document.getElementById("pane-plan");
+    const planWrap = planPane ? planPane.querySelector(".plan-wrap") : null;
+    if (planPane && planWrap) {
+      let dragging = false, startX = 0, startY = 0, scrollL = 0, scrollT = 0;
+      planWrap.addEventListener("mousedown", (e) => {
+        dragging = true;
+        planWrap.classList.add("grabbing");
+        startX = e.clientX;
+        startY = e.clientY;
+        scrollL = planPane.scrollLeft;
+        scrollT = planPane.scrollTop;
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!dragging) return;
+        planPane.scrollLeft = scrollL - (e.clientX - startX);
+        planPane.scrollTop = scrollT - (e.clientY - startY);
+      });
+      window.addEventListener("mouseup", () => {
+        if (!dragging) return;
+        dragging = false;
+        planWrap.classList.remove("grabbing");
+      });
+    }
   </script>
 </body>
 </html>`;
