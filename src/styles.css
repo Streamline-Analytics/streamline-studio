@@ -700,10 +700,11 @@ html, body, #root {
 }
 
 .modal {
-  width: 540px;
+  width: 600px;
   max-width: 92vw;
   max-height: 88vh;
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -719,7 +720,7 @@ html, body, #root {
 
 .form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -727,6 +728,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .form-field.full {
@@ -739,7 +741,14 @@ html, body, #root {
   color: var(--text-secondary);
 }
 
-.form-field input, .form-field select {
+.form-field input:not([type="checkbox"]), .form-field select, .form-field textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.form-field input:not([type="checkbox"]), .form-field select {
   height: 32px;
 }
 
