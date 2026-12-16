@@ -2,7 +2,18 @@
 
 Native cross-platform SQL Management Studio, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **12 cloud & local SQL engines** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, JVM, or Electron bloat.
 
-Built by [Streamline Analytics](https://www.streamlineanalytics.ai).
+Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-studio) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=streamline-analytics.streamline-studio) · [Open VSX (Cursor / Antigravity / Windsurf)](https://open-vsx.org/extension/streamline-analytics/streamline-studio) · [Releases](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
+
+## Screenshots
+
+### SQL Editor, Multi-Engine Object Explorer & Visual Execution Plan
+![Streamline Studio SQL Editor and Actual Execution Plan](docs/screenshots/editor-execution-plan.png)
+
+### Instant Column Data Profiler
+![Streamline Studio Column Data Profiler](docs/screenshots/column-profiler.png)
+
+### Focused ER Diagram & View Lineage
+![Streamline Studio ER Diagram and View Lineage](docs/screenshots/er-diagram-lineage.png)
 
 ## Supported Engines (12 Native Engines)
 
