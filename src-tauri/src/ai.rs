@@ -1,0 +1,669 @@
+//! Pure-Rust Bring-Your-Own-AI SQL Copilot engine (direct HTTPS, zero proxy, OS Keychain secrets).
+//! Supports OpenAI, Google Gemini, Azure OpenAI / Foundry (API Key or Entra ID Browser SSO),
+//! and any Local / Self-Hosted OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp).
+
+use crate::{entra_sso, store};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const SCOPE_AZURE_AI: &str = "https://cognitiveservices.azure.com/.default offline_access";
+pub const TAG_AZURE_AI: &str = "entra_refresh_ai";
+const AI_KEYCHAIN_ID: &str = "__streamline_ai__";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    Openai,
+    Gemini,
+    AzureOpenai,
+    OpenaiCompatible,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfig {
+    pub provider: AiProviderKind,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub use_entra_sso: bool,
+    #[serde(default = "default_true")]
+    pub auto_dry_run: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProviderKind::Openai,
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key: String::new(),
+            tenant_id: String::new(),
+            use_entra_sso: false,
+            auto_dry_run: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiChatTurn {
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSqlRequest {
+    pub prompt: String,
+    pub engine: String,
+    pub database: String,
+    #[serde(default)]
+    pub current_sql: String,
+    #[serde(default)]
+    pub schema_context: String,
+    #[serde(default)]
+    pub error_feedback: String,
+    #[serde(default)]
+    pub plan_summary: String,
+    #[serde(default)]
+    pub history: Vec<AiChatTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSqlResponse {
+    pub explanation: String,
+    pub sql: Option<String>,
+    pub is_read_only: bool,
+    pub model_used: String,
+}
+
+fn config_path() -> PathBuf {
+    let base = dirs::data_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("com.streamline-analytics.studio")
+        .join("ai_config.json")
+}
+
+pub fn load_config() -> AiConfig {
+    let path = config_path();
+    let mut cfg: AiConfig = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if cfg.api_key.is_empty() {
+        if let Some(k) = store::load_secret(AI_KEYCHAIN_ID, "api_key") {
+            cfg.api_key = k;
+        }
+    }
+    cfg
+}
+
+pub fn save_config(cfg: &AiConfig) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating AI config dir: {}", e))?;
+    }
+    store::store_secret(AI_KEYCHAIN_ID, "api_key", cfg.api_key.trim());
+    let mut scrubbed = cfg.clone();
+    scrubbed.api_key = String::new();
+    let json = serde_json::to_string_pretty(&scrubbed)
+        .map_err(|e| format!("Failed serializing AI config: {}", e))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed writing ai_config.json: {}", e))
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private();
+    }
+    false
+}
+
+fn validate_endpoint_url(raw: &str, allow_private_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid AI endpoint URL '{}': {}", raw, e))?;
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" if allow_private_http => {
+            let host = parsed.host_str().unwrap_or("");
+            if is_private_or_loopback_host(host) {
+                Ok(trimmed.to_string())
+            } else {
+                Err("Plaintext HTTP is only permitted for localhost or private LAN endpoints.".into())
+            }
+        }
+        _ => Err("AI endpoint URL must use HTTPS.".into()),
+    }
+}
+
+/// Strictly classifies whether a SQL script is read-only (safe for auto dry-run / read-only execution).
+/// Strips comments and single-quoted string literals before checking tokens.
+pub fn is_read_only_sql(sql: &str) -> bool {
+    let stripped = strip_comments_and_strings(sql);
+    let trimmed = stripped.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Reject multi-statement batches separated by semicolons
+    if trimmed.contains(';') {
+        return false;
+    }
+
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if !matches!(
+        first.as_str(),
+        "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC"
+    ) {
+        return false;
+    }
+
+    const FORBIDDEN: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE",
+        "EXEC", "EXECUTE", "KILL", "GRANT", "REVOKE", "COPY", "UNLOAD", "PUT", "CALL",
+        "INTO",
+    ];
+    for (i, tok) in tokens.iter().enumerate() {
+        if FORBIDDEN.contains(&tok.as_str()) {
+            // Allow `SELECT ... INTO` check -> `INTO` is forbidden for safety (creates tables in T-SQL)
+            let _ = i;
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_comments_and_strings(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(" '' ");
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Extract the first ```sql ... ``` (or generic ``` ... ```) code block and clean explanation text.
+pub fn extract_sql_block(text: &str) -> (String, Option<String>) {
+    let lower = text.to_ascii_lowercase();
+    let start_marker = lower
+        .find("```sql")
+        .or_else(|| lower.find("```tsql"))
+        .or_else(|| text.find("```"));
+
+    let Some(start) = start_marker else {
+        return (text.trim().to_string(), None);
+    };
+
+    let after_fence = &text[start..];
+    let Some(first_nl) = after_fence.find('\n') else {
+        return (text.trim().to_string(), None);
+    };
+    let code_start = start + first_nl + 1;
+    let Some(rel_end) = text[code_start..].find("```") else {
+        return (text.trim().to_string(), None);
+    };
+    let code = text[code_start..code_start + rel_end].trim().to_string();
+    let before = text[..start].trim();
+    let after = text[code_start + rel_end + 3..].trim();
+    let explanation = match (before.is_empty(), after.is_empty()) {
+        (true, true) => "Generated SQL query.".to_string(),
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{}\n\n{}", before, after),
+    };
+    (explanation, if code.is_empty() { None } else { Some(code) })
+}
+
+fn dialect_guide(engine: &str) -> &'static str {
+    match engine {
+        "fabric" | "sql_server" => {
+            "T-SQL (Microsoft SQL Server / Microsoft Fabric). Use TOP N (not LIMIT), [schema].[table] quoting, GETDATE()/DATEADD, and ISNULL/COALESCE."
+        }
+        "athena" => {
+            "Trino / Presto SQL (Amazon Athena). Use LIMIT N (not TOP), \"database\".\"table\" double-quote identifiers, DATE_ADD/CURRENT_DATE, and Trino functions."
+        }
+        "snowflake" => {
+            "Snowflake SQL. Use LIMIT N, \"DB\".\"SCHEMA\".\"TABLE\" identifiers, DATEADD/CURRENT_DATE(), QUALIFY, and Snowflake functions."
+        }
+        "databricks" => {
+            "Databricks Spark SQL. Use LIMIT N, `catalog`.`schema`.`table` backtick identifiers, DATE_SUB/CURRENT_DATE(), and Spark SQL functions."
+        }
+        _ => "Standard ANSI SQL.",
+    }
+}
+
+fn build_system_prompt(req: &AiSqlRequest) -> String {
+    let mut sys = format!(
+        "You are Streamline Studio's expert SQL assistant.\n\
+         Target Engine: {} ({})\n\
+         Active Database/Schema: {}\n\n\
+         Rules:\n\
+         1. Write accurate, production-ready SQL strictly matching the target dialect.\n\
+         2. Use ONLY tables, views, and columns present in the provided schema metadata (never invent column names).\n\
+         3. Put the final runnable SQL inside a single ```sql ... ``` fenced block.\n\
+         4. Keep explanations concise (1-4 bullet points or short sentences).\n\
+         5. Prefer safe read-only SELECT queries with sensible row limits (TOP 1000 / LIMIT 1000) unless the user explicitly requests DDL/DML.",
+        req.engine,
+        dialect_guide(&req.engine),
+        if req.database.is_empty() { "(default)" } else { &req.database }
+    );
+
+    if !req.schema_context.trim().is_empty() {
+        let truncated = if req.schema_context.len() > 14_000 {
+            &req.schema_context[..14_000]
+        } else {
+            &req.schema_context
+        };
+        sys.push_str("\n\nAvailable Schema Metadata (tables, views & known columns — NO row data):\n");
+        sys.push_str(truncated);
+    }
+    sys
+}
+
+fn build_user_prompt(req: &AiSqlRequest) -> String {
+    let mut msg = req.prompt.trim().to_string();
+    if !req.current_sql.trim().is_empty() {
+        msg.push_str("\n\nCurrent SQL in editor:\n```sql\n");
+        msg.push_str(req.current_sql.trim());
+        msg.push_str("\n```");
+    }
+    if !req.error_feedback.trim().is_empty() {
+        msg.push_str("\n\nDatabase Error to Fix:\n");
+        msg.push_str(req.error_feedback.trim());
+    }
+    if !req.plan_summary.trim().is_empty() {
+        let cap = req.plan_summary.len().min(8000);
+        msg.push_str("\n\nExecution Plan Summary:\n");
+        msg.push_str(&req.plan_summary[..cap]);
+    }
+    msg
+}
+
+async fn call_openai_compatible(
+    url: &str,
+    model: &str,
+    auth_header: (&str, String),
+    system_prompt: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    for turn in history.iter().rev().take(6).rev() {
+        messages.push(json!({ "role": turn.role, "content": turn.content }));
+    }
+    messages.push(json!({ "role": "user", "content": user_prompt }));
+
+    let mut body = json!({
+        "messages": messages,
+        "temperature": 0.1
+    });
+    if !model.trim().is_empty() {
+        body["model"] = json!(model.trim());
+    }
+
+    let mut req = client.post(url).json(&body);
+    if !auth_header.1.is_empty() {
+        req = req.header(auth_header.0, auth_header.1);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("AI request failed: {}", e))?;
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid AI response JSON (HTTP {}): {}", status, e))?;
+
+    if !status.is_success() {
+        let msg = val
+            .pointer("/error/message")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("AI provider returned an error");
+        return Err(format!("AI HTTP {}: {}", status.as_u16(), msg));
+    }
+
+    val.pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "AI response missing choices[0].message.content".to_string())
+}
+
+async fn call_gemini(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    system_prompt: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err("Google Gemini API key is required (Settings -> AI Provider).".into());
+    }
+    let mdl = if model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        model.trim()
+    };
+    let endpoint = format!(
+        "{}/v1beta/models/{}:generateContent",
+        base_url.trim_end_matches('/'),
+        mdl
+    );
+
+    let mut contents: Vec<Value> = Vec::new();
+    for turn in history.iter().rev().take(6).rev() {
+        let role = if turn.role == "assistant" { "model" } else { "user" };
+        contents.push(json!({ "role": role, "parts": [{ "text": turn.content }] }));
+    }
+    contents.push(json!({ "role": "user", "parts": [{ "text": user_prompt }] }));
+
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": system_prompt }] },
+        "contents": contents,
+        "generationConfig": { "temperature": 0.1 }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let resp = client
+        .post(&endpoint)
+        .header("x-goog-api-key", api_key.trim())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Gemini request failed: {}", e))?;
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Gemini JSON (HTTP {}): {}", status, e))?;
+
+    if !status.is_success() {
+        let msg = val
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Gemini API error");
+        return Err(format!("Gemini HTTP {}: {}", status.as_u16(), msg));
+    }
+
+    val.pointer("/candidates/0/content/parts/0/text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Gemini response missing text candidate".to_string())
+}
+
+async fn invoke_provider(
+    cfg: &AiConfig,
+    system_prompt: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+) -> Result<(String, String), String> {
+    match cfg.provider {
+        AiProviderKind::Openai => {
+            if cfg.api_key.trim().is_empty() {
+                return Err("OpenAI API key is empty. Configure it in Settings -> AI Provider.".into());
+            }
+            let base = if cfg.endpoint.trim().is_empty() {
+                "https://api.openai.com/v1".to_string()
+            } else {
+                validate_endpoint_url(&cfg.endpoint, false)?
+            };
+            let model = if cfg.model.trim().is_empty() {
+                "gpt-4o".to_string()
+            } else {
+                cfg.model.trim().to_string()
+            };
+            let url = format!("{}/chat/completions", base);
+            let txt = call_openai_compatible(
+                &url,
+                &model,
+                ("Authorization", format!("Bearer {}", cfg.api_key.trim())),
+                system_prompt,
+                history,
+                user_prompt,
+            )
+            .await?;
+            Ok((txt, model))
+        }
+        AiProviderKind::Gemini => {
+            let base = if cfg.endpoint.trim().is_empty() {
+                "https://generativelanguage.googleapis.com".to_string()
+            } else {
+                validate_endpoint_url(&cfg.endpoint, false)?
+            };
+            let model = if cfg.model.trim().is_empty() {
+                "gemini-2.5-flash".to_string()
+            } else {
+                cfg.model.trim().to_string()
+            };
+            let txt = call_gemini(&base, &model, &cfg.api_key, system_prompt, history, user_prompt).await?;
+            Ok((txt, model))
+        }
+        AiProviderKind::AzureOpenai => {
+            let base = validate_endpoint_url(&cfg.endpoint, false)?;
+            let deployment = cfg.model.trim();
+            if deployment.is_empty() {
+                return Err("Azure OpenAI Deployment Name is required.".into());
+            }
+            let url = format!(
+                "{}/openai/deployments/{}/chat/completions?api-version=2024-10-21",
+                base, deployment
+            );
+            let auth = if cfg.use_entra_sso {
+                let tok = entra_sso::get_access_token(
+                    AI_KEYCHAIN_ID,
+                    &cfg.tenant_id,
+                    "",
+                    SCOPE_AZURE_AI,
+                    TAG_AZURE_AI,
+                )
+                .await?;
+                ("Authorization", format!("Bearer {}", tok))
+            } else {
+                if cfg.api_key.trim().is_empty() {
+                    return Err("Azure OpenAI API key is empty (or enable Entra ID Browser SSO).".into());
+                }
+                ("api-key", cfg.api_key.trim().to_string())
+            };
+            let txt = call_openai_compatible(&url, "", auth, system_prompt, history, user_prompt).await?;
+            Ok((txt, deployment.to_string()))
+        }
+        AiProviderKind::OpenaiCompatible => {
+            let base = validate_endpoint_url(&cfg.endpoint, true)?;
+            let url = if base.ends_with("/chat/completions") {
+                base
+            } else {
+                format!("{}/chat/completions", base)
+            };
+            let model = cfg.model.trim().to_string();
+            let auth = if cfg.api_key.trim().is_empty() {
+                ("Authorization", String::new())
+            } else {
+                ("Authorization", format!("Bearer {}", cfg.api_key.trim()))
+            };
+            let txt = call_openai_compatible(&url, &model, auth, system_prompt, history, user_prompt).await?;
+            Ok((txt, if model.is_empty() { "local".into() } else { model }))
+        }
+    }
+}
+
+pub async fn generate_sql(cfg: &AiConfig, req: &AiSqlRequest) -> Result<AiSqlResponse, String> {
+    let sys = build_system_prompt(req);
+    let user = build_user_prompt(req);
+    let (raw, model_used) = invoke_provider(cfg, &sys, &req.history, &user).await?;
+    let (explanation, sql) = extract_sql_block(&raw);
+    let is_ro = sql.as_deref().map(is_read_only_sql).unwrap_or(true);
+    Ok(AiSqlResponse {
+        explanation,
+        sql,
+        is_read_only: is_ro,
+        model_used,
+    })
+}
+
+pub async fn test_connection(cfg: &AiConfig) -> Result<String, String> {
+    let (raw, model_used) = invoke_provider(
+        cfg,
+        "Reply with exactly: OK",
+        &[],
+        "Ping",
+    )
+    .await?;
+    let preview = raw.trim().lines().next().unwrap_or("OK");
+    Ok(format!("Connected to {} ({})", model_used, preview))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn sql_safety_classifier_blocks_writes_and_allows_reads() {
+        assert!(is_read_only_sql("SELECT TOP 100 * FROM [dbo].[orders];"));
+        assert!(is_read_only_sql("-- comment\nWITH cte AS (SELECT 1 AS a) SELECT * FROM cte"));
+        assert!(is_read_only_sql("SELECT 'DELETE FROM users' AS note FROM dbo.logs"));
+        assert!(is_read_only_sql("EXPLAIN SELECT * FROM orders"));
+
+        assert!(!is_read_only_sql("DROP TABLE dbo.orders"));
+        assert!(!is_read_only_sql("DELETE FROM dbo.orders WHERE id = 1"));
+        assert!(!is_read_only_sql("SELECT 1; DROP TABLE dbo.orders"));
+        assert!(!is_read_only_sql("WITH c AS (SELECT 1 AS id) DELETE FROM dbo.orders"));
+        assert!(!is_read_only_sql("SELECT * INTO dbo.backup_tbl FROM dbo.orders"));
+        assert!(!is_read_only_sql("UPDATE dbo.orders SET total = 0"));
+        assert!(!is_read_only_sql("EXEC sp_who2"));
+    }
+
+    #[test]
+    fn extracts_fenced_sql_and_explanation() {
+        let raw = "Here is your rolling total query:\n```sql\nSELECT id, SUM(total) OVER (ORDER BY dt) FROM orders;\n```\nUses a window function.";
+        let (exp, sql) = extract_sql_block(raw);
+        assert!(exp.contains("rolling total"));
+        assert!(exp.contains("window function"));
+        assert_eq!(
+            sql.as_deref(),
+            Some("SELECT id, SUM(total) OVER (ORDER BY dt) FROM orders;")
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_openai_compatible_generate_sql() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "choices": [{
+                    "message": {
+                        "content": "Top 10 orders by total.\n```sql\nSELECT TOP 10 id, total FROM [dbo].[orders] ORDER BY total DESC;\n```"
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = AiConfig {
+            provider: AiProviderKind::OpenaiCompatible,
+            endpoint: format!("http://{}/v1", addr),
+            model: "local-sql-model".into(),
+            api_key: String::new(),
+            tenant_id: String::new(),
+            use_entra_sso: false,
+            auto_dry_run: true,
+        };
+        let req = AiSqlRequest {
+            prompt: "top 10 orders".into(),
+            engine: "fabric".into(),
+            database: "Analytics".into(),
+            current_sql: String::new(),
+            schema_context: "TABLE dbo.orders (id, total)".into(),
+            error_feedback: String::new(),
+            plan_summary: String::new(),
+            history: vec![],
+        };
+
+        let res = generate_sql(&cfg, &req).await.expect("mock AI should succeed");
+        assert!(res.is_read_only);
+        assert!(res.sql.unwrap().contains("SELECT TOP 10"));
+        srv.await.unwrap();
+    }
+}

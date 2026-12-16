@@ -1,6 +1,6 @@
 [package]
 name = "streamline-studio"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Native macOS/Windows/Linux SQL Management Studio for Microsoft Fabric, SQL Server, Amazon Athena, Snowflake & Databricks in pure Rust"
 license = "MIT"

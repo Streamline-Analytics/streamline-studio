@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod athena;
 pub mod aws_sso;
 pub mod databricks;
@@ -422,6 +423,28 @@ fn write_sql_file(path: String, content: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_ai_config() -> ai::AiConfig {
+    ai::load_config()
+}
+
+#[tauri::command]
+fn save_ai_config(config: ai::AiConfig) -> Result<ai::AiConfig, String> {
+    ai::save_config(&config)?;
+    Ok(ai::load_config())
+}
+
+#[tauri::command]
+async fn test_ai_connection(config: ai::AiConfig) -> Result<String, String> {
+    ai::test_connection(&config).await
+}
+
+#[tauri::command]
+async fn ai_generate_sql(req: ai::AiSqlRequest) -> Result<ai::AiSqlResponse, String> {
+    let cfg = ai::load_config();
+    ai::generate_sql(&cfg, &req).await
+}
+
+#[tauri::command]
 async fn export_results(grid: ResultSetGrid, path: String, format: String) -> Result<usize, String> {
     tokio::task::spawn_blocking(move || io_transfer::export_result_set(&grid, &path, &format))
         .await
@@ -483,6 +506,10 @@ pub fn run() {
             kill_session,
             read_sql_file,
             write_sql_file,
+            get_ai_config,
+            save_ai_config,
+            test_ai_connection,
+            ai_generate_sql,
             export_results,
             preview_import,
             run_import,

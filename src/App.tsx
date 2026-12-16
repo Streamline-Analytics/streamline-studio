@@ -27,6 +27,7 @@ import {
   AlignLeft,
 } from "lucide-react";
 import {
+  AiConfig,
   AppSettings,
   ColumnItem,
   ConnectionProfile,
@@ -39,10 +40,11 @@ import {
 import { ObjectExplorer } from "./components/ObjectExplorer";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { ImportModal } from "./components/ImportModal";
-import { PlanView } from "./components/PlanView";
+import { PlanView, summarizePlanForAi } from "./components/PlanView";
 import { SettingsModal } from "./components/SettingsModal";
 import { HistoryModal } from "./components/HistoryModal";
 import { ActivityModal } from "./components/ActivityModal";
+import { AiPanel, AiSeedRequest } from "./components/AiPanel";
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
@@ -76,8 +78,21 @@ export const App: React.FC = () => {
   const [editingConn, setEditingConn] = useState<ConnectionProfile | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<"general" | "ai">("general");
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showActivityModal, setShowActivityModal] = useState(false);
+  const [showAiPanel, setShowAiPanel] = useState(false);
+  const [aiSeedRequest, setAiSeedRequest] = useState<AiSeedRequest | null>(null);
+  const [schemaVersion, setSchemaVersion] = useState(0);
+  const [aiConfig, setAiConfig] = useState<AiConfig>({
+    provider: "openai",
+    endpoint: "https://api.openai.com/v1",
+    model: "gpt-4o",
+    api_key: "",
+    tenant_id: "",
+    use_entra_sso: false,
+    auto_dry_run: true,
+  });
   const [history, setHistory] = useState<QueryHistoryEntry[]>(() => {
     try {
       const raw = localStorage.getItem("streamline_studio_history");
@@ -192,6 +207,9 @@ export const App: React.FC = () => {
         }
       })
       .catch((e) => showToast(`Failed loading connections: ${e}`));
+    invoke<AiConfig>("get_ai_config")
+      .then((c) => setAiConfig(c))
+      .catch(() => {});
   }, []);
 
   const activeTab = useMemo(
@@ -546,6 +564,7 @@ export const App: React.FC = () => {
                   table: tbl,
                 });
                 columnCacheRef.current[cacheKey] = cols;
+                setSchemaVersion((v) => v + 1);
               } catch {
                 cols = [];
               }
@@ -612,7 +631,11 @@ export const App: React.FC = () => {
         setActiveTabId(nt.id);
       } else if (k === ",") {
         e.preventDefault();
+        setSettingsInitialTab("general");
         setShowSettingsModal((prev) => !prev);
+      } else if (k === "k") {
+        e.preventDefault();
+        setShowAiPanel((prev) => !prev);
       } else if (k === "o") {
         e.preventDefault();
         void handleOpenSqlFile();
@@ -627,6 +650,43 @@ export const App: React.FC = () => {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [activeConn, activeTab]);
+
+  const aiSchemaContext = useMemo(() => {
+    const objs = schemaObjectsRef.current;
+    if (!objs.length) return "";
+    const conn = activeConn;
+    const db = activeTab?.database || conn?.database || "";
+    return objs
+      .slice(0, 120)
+      .map((o) => {
+        const cacheKey = conn ? `${conn.id}:${db}:${o.schema}.${o.name}` : "";
+        const cols = cacheKey ? columnCacheRef.current[cacheKey] : undefined;
+        if (cols && cols.length > 0) {
+          const colList = cols
+            .slice(0, 24)
+            .map((c) => `${c.name} ${c.data_type}${c.is_primary_key ? " PK" : ""}`)
+            .join(", ");
+          return `${o.kind} ${o.schema}.${o.name} (${colList})`;
+        }
+        return `${o.kind} ${o.schema}.${o.name}`;
+      })
+      .join("\n");
+  }, [activeConn, activeTab?.database, schemaVersion]);
+
+  const activePlanSummary = useMemo(() => {
+    if (!activeTab?.result?.plan_tree && !activeTab?.result?.plan_xml) return "";
+    return summarizePlanForAi(
+      activeTab.result.plan_tree,
+      activeTab.result.plan_xml,
+      activeTab.result.missing_indexes
+    );
+  }, [activeTab?.result]);
+
+  const activeLastError = useMemo(() => {
+    if (activeTab?.error) return activeTab.error;
+    const errMsg = activeTab?.result?.messages.find((m) => m.level === "error");
+    return errMsg?.text || null;
+  }, [activeTab?.error, activeTab?.result]);
 
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -886,6 +946,13 @@ export const App: React.FC = () => {
             <Clock size={14} />
           </button>
           <button
+            className={`btn ${showAiPanel ? "btn-primary" : ""}`}
+            title="AI SQL Copilot — Generate, Validate & Optimize SQL (⌘K)"
+            onClick={() => setShowAiPanel((prev) => !prev)}
+          >
+            <Sparkles size={13} /> AI
+          </button>
+          <button
             className="btn"
             title="Add New Connection"
             onClick={() => {
@@ -899,7 +966,10 @@ export const App: React.FC = () => {
             className="btn btn-ghost"
             style={{ padding: "0 7px" }}
             title="Settings (⌘,)"
-            onClick={() => setShowSettingsModal(true)}
+            onClick={() => {
+              setSettingsInitialTab("general");
+              setShowSettingsModal(true);
+            }}
           >
             <Settings size={14} />
           </button>
@@ -936,6 +1006,7 @@ export const App: React.FC = () => {
           }}
           onSchemaLoaded={(objs) => {
             schemaObjectsRef.current = objs;
+            setSchemaVersion((v) => v + 1);
           }}
         />
 
@@ -1212,10 +1283,54 @@ export const App: React.FC = () => {
                   setTabs((prev) => [...prev, nt]);
                   setActiveTabId(nt.id);
                 }}
+                onExplainPlan={(summary) => {
+                  setShowAiPanel(true);
+                  setAiSeedRequest({
+                    id: Date.now(),
+                    prompt:
+                      "Explain the bottlenecks in this execution plan and suggest concrete SQL or index optimizations.",
+                    planSummary: summary,
+                  });
+                }}
               />
             )}
           </section>
         </main>
+
+        {showAiPanel && (
+          <AiPanel
+            activeConn={activeConn}
+            activeDatabase={activeTab?.database || activeConn?.database || ""}
+            currentSql={activeTab?.sql || ""}
+            lastError={activeLastError}
+            planSummary={activePlanSummary}
+            schemaContext={aiSchemaContext}
+            aiConfig={aiConfig}
+            seedRequest={aiSeedRequest}
+            onInsertSql={(sql) => {
+              if (activeTab) {
+                updateTab(activeTab.id, { sql, dirty: true });
+              }
+            }}
+            onOpenNewTab={(sql) => {
+              const nt = createTab(activeConn, "AI_Query.sql", sql, activeTab?.database);
+              setTabs((prev) => [...prev, nt]);
+              setActiveTabId(nt.id);
+            }}
+            onRunSql={(sql, planMode) => {
+              if (activeTab) {
+                updateTab(activeTab.id, { sql, dirty: true });
+                void runQuery(planMode, sql, activeTab, activeConn || undefined);
+              }
+            }}
+            onOpenSettings={() => {
+              setSettingsInitialTab("ai");
+              setShowSettingsModal(true);
+            }}
+            onToast={showToast}
+            onClose={() => setShowAiPanel(false)}
+          />
+        )}
       </div>
 
       {/* Bottom Status Bar */}
@@ -1276,7 +1391,9 @@ export const App: React.FC = () => {
       {showSettingsModal && (
         <SettingsModal
           settings={settings}
+          initialTab={settingsInitialTab}
           onChange={setSettings}
+          onAiSaved={(cfg) => setAiConfig(cfg)}
           onClose={() => setShowSettingsModal(false)}
         />
       )}

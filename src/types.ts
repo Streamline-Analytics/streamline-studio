@@ -185,3 +185,27 @@ export const DEFAULT_SETTINGS: AppSettings = {
   minimap: false,
   intellisense: true,
 };
+
+export type AiProviderKind = "openai" | "gemini" | "azure_openai" | "openai_compatible";
+
+export interface AiConfig {
+  provider: AiProviderKind;
+  endpoint: string;
+  model: string;
+  api_key: string;
+  tenant_id: string;
+  use_entra_sso: boolean;
+  auto_dry_run: boolean;
+}
+
+export interface AiChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AiSqlResponse {
+  explanation: string;
+  sql: string | null;
+  is_read_only: boolean;
+  model_used: string;
+}

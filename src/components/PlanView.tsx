@@ -1,4 +1,5 @@
 import React, { useRef, useState } from "react";
+import { Sparkles } from "lucide-react";
 import { MissingIndexHint, PlanOperator } from "../types";
 
 interface Props {
@@ -7,6 +8,44 @@ interface Props {
   mode?: "estimated" | "actual" | null;
   missingIndexes?: MissingIndexHint[];
   onOpenSql?: (title: string, sql: string) => void;
+  onExplainPlan?: (summary: string) => void;
+}
+
+export function summarizePlanForAi(
+  tree: PlanOperator | null,
+  xml: string | null,
+  missingIndexes?: MissingIndexHint[]
+): string {
+  const lines: string[] = [];
+  if (tree) {
+    const walk = (n: PlanOperator, depth: number) => {
+      if (lines.length >= 60) return;
+      const indent = "  ".repeat(depth);
+      const obj = n.object_name ? ` ON ${n.object_name}` : "";
+      const act =
+        n.actual_rows != null
+          ? `, act_rows=${Math.round(n.actual_rows)}${
+              n.actual_elapsed_ms != null ? `, elapsed=${Math.round(n.actual_elapsed_ms)}ms` : ""
+            }`
+          : "";
+      lines.push(
+        `${indent}- ${n.physical_op}${obj} (cost=${n.estimated_cost_pct.toFixed(1)}%, est_rows=${Math.round(
+          n.estimated_rows
+        )}${act})`
+      );
+      for (const ch of n.children) walk(ch, depth + 1);
+    };
+    walk(tree, 0);
+  } else if (xml) {
+    lines.push(xml.slice(0, 3500));
+  }
+  if (missingIndexes && missingIndexes.length > 0) {
+    lines.push("\nMissing Index Hints:");
+    for (const mi of missingIndexes.slice(0, 5)) {
+      lines.push(`- Impact ${mi.impact_pct.toFixed(1)}%: ${mi.create_sql}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 const PlanNodeCard: React.FC<{ node: PlanOperator }> = ({ node }) => {
@@ -58,7 +97,7 @@ const PlanNodeCard: React.FC<{ node: PlanOperator }> = ({ node }) => {
   );
 };
 
-export const PlanView: React.FC<Props> = ({ tree, xml, mode, missingIndexes, onOpenSql }) => {
+export const PlanView: React.FC<Props> = ({ tree, xml, mode, missingIndexes, onOpenSql, onExplainPlan }) => {
   const [showXml, setShowXml] = useState(false);
   const [zoom, setZoom] = useState(1);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -145,6 +184,16 @@ export const PlanView: React.FC<Props> = ({ tree, xml, mode, missingIndexes, onO
                 +
               </button>
             </>
+          )}
+          {onExplainPlan && (
+            <button
+              className="btn"
+              style={{ height: 24, borderColor: "var(--accent-fabric)", color: "var(--accent-fabric)" }}
+              onClick={() => onExplainPlan(summarizePlanForAi(tree, xml, missingIndexes))}
+              title="Ask AI SQL Copilot to explain bottlenecks and suggest optimizations"
+            >
+              <Sparkles size={12} /> Explain Plan
+            </button>
           )}
           {xml && tree && (
             <button className="btn" style={{ height: 24 }} onClick={() => setShowXml(!showXml)}>

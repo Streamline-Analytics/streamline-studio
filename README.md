@@ -22,12 +22,14 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai).
 - **Estimated & Actual Execution Plan Viewer:** Unified operator tree across all 5 engines with **Actual Rows & Elapsed Time** (`SET STATISTICS XML ON` / Athena `EXPLAIN ANALYZE`), automatic **Missing Index `CREATE NONCLUSTERED INDEX` recommendations**, cost highlighting, click-and-drag panning, zoom controls, always-visible scrollbars, and Raw XML/JSON/Text toggle.
 - **Live Activity Monitor:** Inspect active sessions, running SQL, wait types, blocking locks, and terminate runaway sessions (`KILL SPID`) with optional 5-second auto-refresh.
 - **Native Rust Import & Export:** Export any result grid to **Excel (`.xlsx`)**, **CSV**, or **Apache Parquet**; bulk-import CSV/Excel into SQL Server / Fabric via native TDS `bulk_insert` with automatic type inference.
-- **Appearance & Preferences (`⌘,`):** Dark, Light, and System (Auto) themes synced with Monaco Editor, plus configurable font size, row caps, word wrap, line numbers, and minimap.
+- **Bring-Your-Own-AI SQL Copilot (`⌘K`):** Connect your own **OpenAI**, **Google Gemini**, **Azure OpenAI / Microsoft Foundry** (API Key or Entra ID Browser SSO), or **Local / OpenAI-Compatible** (Ollama, LM Studio, vLLM) model directly from Rust. Schema-aware SQL generation, automatic zero-scan `Est. Plan` dry-run validation & 1-click self-healing on errors, **Explain & Optimize Execution Plans**, and a strict read-only safety gate so write/DDL SQL never auto-runs.
+- **Appearance & Preferences (`⌘,`):** Light (default), Dark, and System (Auto) themes synced with Monaco Editor, plus configurable IntelliSense toggle, font size, row caps, word wrap, line numbers, and minimap.
 
 ## Security Architecture
 
 - **OS Keychain Secret Storage:** Passwords, PATs, bearer tokens, and per-connection Entra ID refresh tokens are stored exclusively in the OS Keychain (macOS Keychain / Windows Credential Manager) via `keyring` and scrubbed from local `connections.json`.
 - **Per-Connection Multi-Tenant Entra ID SSO:** Native OAuth2 Authorization Code + PKCE (`S256`) loopback flow stores separate Keychain refresh tokens per connection, so switching between client tenants never clobbers other sessions.
+- **Local-First AI Privacy:** AI requests go directly from your machine to your chosen provider with zero telemetry or proxy servers. AI API keys are stored in the OS Keychain, and only schema metadata (table/column names) is sent — **never query result rows**.
 - **Strict Webview CSP:** Offline-only Content Security Policy with zero external script/style/CDN loads.
 - **HTTPS & Input Validation:** Enforces HTTPS on cloud API and browser SSO redirect URLs, validates SQL import column types against an allowlist, and escapes identifiers in metadata/DDL queries.
 
