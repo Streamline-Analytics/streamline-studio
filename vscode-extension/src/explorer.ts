@@ -4,24 +4,86 @@ import { ColumnItem, ConnectionProfile, ObjectItem, StreamlineRpcClient } from "
 export type ExplorerNode =
   | { kind: "connection"; conn: ConnectionProfile }
   | { kind: "database"; conn: ConnectionProfile; db: string }
-  | { kind: "folder"; conn: ConnectionProfile; db: string; folderKind: "TABLE" | "VIEW" | "ROUTINE"; items: ObjectItem[] }
+  | {
+      kind: "folder";
+      conn: ConnectionProfile;
+      db: string;
+      folderKind: "TABLE" | "VIEW" | "ROUTINE";
+      items: ObjectItem[];
+      totalCount: number;
+    }
   | { kind: "object"; conn: ConnectionProfile; db: string; obj: ObjectItem }
-  | { kind: "column"; col: ColumnItem };
+  | { kind: "column"; conn: ConnectionProfile; db: string; obj: ObjectItem; col: ColumnItem };
 
 export class StreamlineExplorerProvider implements vscode.TreeDataProvider<ExplorerNode> {
   private _onDidChangeTreeData = new vscode.EventEmitter<ExplorerNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
   private connectionsCache: ConnectionProfile[] = [];
+  private objectsCache = new Map<string, ObjectItem[]>();
+  private columnsCache = new Map<string, ColumnItem[]>();
+  private filterText = "";
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
 
-  refresh(): void {
+  refresh(clearCaches = true): void {
+    if (clearCaches) {
+      this.objectsCache.clear();
+      this.columnsCache.clear();
+    }
+    this._onDidChangeTreeData.fire();
+  }
+
+  getFilter(): string {
+    return this.filterText;
+  }
+
+  setFilter(text: string): void {
+    this.filterText = text.trim().toLowerCase();
     this._onDidChangeTreeData.fire();
   }
 
   getCachedConnections(): ConnectionProfile[] {
     return this.connectionsCache;
+  }
+
+  getCachedObjects(connId: string, db: string): ObjectItem[] | undefined {
+    return this.objectsCache.get(`${connId}::${db}`);
+  }
+
+  getCachedColumns(connId: string, db: string, schema: string, table: string): ColumnItem[] | undefined {
+    return this.columnsCache.get(`${connId}::${db}::${schema}.${table}`.toLowerCase());
+  }
+
+  async loadObjectsCached(conn: ConnectionProfile, db: string): Promise<ObjectItem[]> {
+    const key = `${conn.id}::${db}`;
+    const existing = this.objectsCache.get(key);
+    if (existing) return existing;
+    const objs = await this.rpc.call<ObjectItem[]>("list_objects", {
+      profile: conn,
+      database: db,
+    });
+    this.objectsCache.set(key, objs);
+    return objs;
+  }
+
+  async loadColumnsCached(
+    conn: ConnectionProfile,
+    db: string,
+    schema: string,
+    table: string
+  ): Promise<ColumnItem[]> {
+    const key = `${conn.id}::${db}::${schema}.${table}`.toLowerCase();
+    const existing = this.columnsCache.get(key);
+    if (existing) return existing;
+    const cols = await this.rpc.call<ColumnItem[]>("list_columns", {
+      profile: conn,
+      database: db,
+      schema,
+      table,
+    });
+    this.columnsCache.set(key, cols);
+    return cols;
   }
 
   getTreeItem(node: ExplorerNode): vscode.TreeItem {
@@ -32,6 +94,9 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
           vscode.TreeItemCollapsibleState.Collapsed
         );
         item.description = node.conn.engine.toUpperCase();
+        item.tooltip = `${node.conn.name} (${node.conn.engine.toUpperCase()}) — ${
+          node.conn.host || node.conn.file_path || node.conn.database || "local"
+        }`;
         item.contextValue = "connection";
         item.iconPath = new vscode.ThemeIcon("database");
         return item;
@@ -39,6 +104,7 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
       case "database": {
         const item = new vscode.TreeItem(node.db, vscode.TreeItemCollapsibleState.Collapsed);
         item.contextValue = "database";
+        item.tooltip = `Database: ${node.db} on ${node.conn.name}`;
         item.iconPath = new vscode.ThemeIcon("server");
         return item;
       }
@@ -49,9 +115,15 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             : node.folderKind === "VIEW"
             ? "Views"
             : "Programmability";
+        const countLabel =
+          this.filterText && node.items.length !== node.totalCount
+            ? `${node.items.length}/${node.totalCount}`
+            : `${node.items.length}`;
         const item = new vscode.TreeItem(
-          `${label} (${node.items.length})`,
-          vscode.TreeItemCollapsibleState.Collapsed
+          `${label} (${countLabel})`,
+          this.filterText
+            ? vscode.TreeItemCollapsibleState.Expanded
+            : vscode.TreeItemCollapsibleState.Collapsed
         );
         item.iconPath = new vscode.ThemeIcon("folder");
         return item;
@@ -69,6 +141,7 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             : vscode.TreeItemCollapsibleState.Collapsed
         );
         item.contextValue = isRoutine ? "routine" : node.obj.kind.toLowerCase();
+        item.tooltip = `${node.obj.kind}: ${label} (${node.conn.name} / ${node.db})`;
         item.iconPath = new vscode.ThemeIcon(
           node.obj.kind === "VIEW" ? "eye" : isRoutine ? "symbol-method" : "table"
         );
@@ -76,7 +149,10 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
       }
       case "column": {
         const item = new vscode.TreeItem(node.col.name, vscode.TreeItemCollapsibleState.None);
-        item.description = `${node.col.data_type}${node.col.is_primary_key ? " PK" : ""}`;
+        item.description = `${node.col.data_type}${node.col.is_primary_key ? " PK" : ""}${
+          node.col.nullable ? "" : " NOT NULL"
+        }`;
+        item.contextValue = "column";
         item.iconPath = new vscode.ThemeIcon(node.col.is_primary_key ? "key" : "symbol-field");
         return item;
       }
@@ -94,22 +170,49 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         return dbs.map((db) => ({ kind: "database", conn: node.conn, db }));
       }
       if (node.kind === "database") {
-        const objs = await this.rpc.call<ObjectItem[]>("list_objects", {
-          profile: node.conn,
-          database: node.db,
-        });
-        const tables = objs.filter((o) => o.kind === "TABLE");
-        const views = objs.filter((o) => o.kind === "VIEW");
-        const routines = objs.filter((o) => o.kind === "PROCEDURE" || o.kind === "FUNCTION");
+        const objs = await this.loadObjectsCached(node.conn, node.db);
+        const matchesFilter = (o: ObjectItem) => {
+          if (!this.filterText) return true;
+          const fq = `${o.schema}.${o.name}`.toLowerCase();
+          return fq.includes(this.filterText) || o.name.toLowerCase().includes(this.filterText);
+        };
+        const allTables = objs.filter((o) => o.kind === "TABLE");
+        const allViews = objs.filter((o) => o.kind === "VIEW");
+        const allRoutines = objs.filter((o) => o.kind === "PROCEDURE" || o.kind === "FUNCTION");
+        const tables = allTables.filter(matchesFilter);
+        const views = allViews.filter(matchesFilter);
+        const routines = allRoutines.filter(matchesFilter);
+
         const folders: ExplorerNode[] = [];
         if (tables.length > 0) {
-          folders.push({ kind: "folder", conn: node.conn, db: node.db, folderKind: "TABLE", items: tables });
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "TABLE",
+            items: tables,
+            totalCount: allTables.length,
+          });
         }
         if (views.length > 0) {
-          folders.push({ kind: "folder", conn: node.conn, db: node.db, folderKind: "VIEW", items: views });
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "VIEW",
+            items: views,
+            totalCount: allViews.length,
+          });
         }
         if (routines.length > 0) {
-          folders.push({ kind: "folder", conn: node.conn, db: node.db, folderKind: "ROUTINE", items: routines });
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "ROUTINE",
+            items: routines,
+            totalCount: allRoutines.length,
+          });
         }
         return folders;
       }
@@ -117,16 +220,19 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         return node.items.map((obj) => ({ kind: "object", conn: node.conn, db: node.db, obj }));
       }
       if (node.kind === "object") {
-        const cols = await this.rpc.call<ColumnItem[]>("list_columns", {
-          profile: node.conn,
-          database: node.db,
-          schema: node.obj.schema,
-          table: node.obj.name,
-        });
-        return cols.map((col) => ({ kind: "column", col }));
+        const cols = await this.loadColumnsCached(node.conn, node.db, node.obj.schema, node.obj.name);
+        return cols.map((col) => ({
+          kind: "column",
+          conn: node.conn,
+          db: node.db,
+          obj: node.obj,
+          col,
+        }));
       }
     } catch (err) {
-      vscode.window.showErrorMessage(`Streamline Explorer: ${err instanceof Error ? err.message : String(err)}`);
+      vscode.window.showErrorMessage(
+        `Streamline Explorer: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
     return [];
   }

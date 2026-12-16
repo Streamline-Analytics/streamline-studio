@@ -1,11 +1,11 @@
 {
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 12-Engine SQL, Fabric, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB",
-  "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, and AI database tools.",
-  "version": "0.5.1",
+  "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
+  "version": "0.6.0",
   "publisher": "streamline-analytics",
   "license": "MIT",
-  "homepage": "https://github.com/Streamline-Analytics/streamline-studio",
+  "homepage": "https://www.streamlineanalytics.ai/products/streamline-studio",
   "repository": {
     "type": "git",
     "url": "https://github.com/Streamline-Analytics/streamline-studio.git"
@@ -64,7 +64,7 @@
       "streamline-studio": [
         {
           "id": "streamline.explorer",
-          "name": "Object Explorer (12 Engines)"
+          "name": "Object Explorer"
         }
       ]
     },
@@ -90,9 +90,24 @@
         "icon": "$(plug)"
       },
       {
+        "command": "streamline.addConnection",
+        "title": "Streamline: Add Connection",
+        "icon": "$(add)"
+      },
+      {
+        "command": "streamline.testConnection",
+        "title": "Test Connection",
+        "icon": "$(check)"
+      },
+      {
         "command": "streamline.refreshExplorer",
         "title": "Streamline: Refresh Object Explorer",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "streamline.filterExplorer",
+        "title": "Streamline: Filter Tables & Views",
+        "icon": "$(filter)"
       },
       {
         "command": "streamline.newQuery",
@@ -100,46 +115,204 @@
         "icon": "$(new-file)"
       },
       {
+        "command": "streamline.selectTop100",
+        "title": "Select Top 100 Rows",
+        "icon": "$(play)"
+      },
+      {
         "command": "streamline.selectTop1000",
-        "title": "Select Top 1000 Rows"
+        "title": "Select Top 1000 Rows",
+        "icon": "$(table)"
+      },
+      {
+        "command": "streamline.countRows",
+        "title": "Count Rows",
+        "icon": "$(symbol-number)"
       },
       {
         "command": "streamline.viewDefinition",
-        "title": "View Definition (CREATE SQL)"
+        "title": "View Definition (CREATE SQL)",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "streamline.profileTable",
+        "title": "Profile Table (Stats & Null %)",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "streamline.erLineage",
+        "title": "ER & View Lineage Diagram",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "streamline.compareTables",
+        "title": "Compare Table (Schema & Data Diff)",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "streamline.activityMonitor",
+        "title": "Activity Monitor (Running Sessions)",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "streamline.copyQualifiedName",
+        "title": "Copy Qualified Name",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "streamline.copyColumns",
+        "title": "Copy Column List",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "streamline.aiGenerateSql",
+        "title": "Streamline: AI Generate SQL",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "streamline.openHistory",
+        "title": "Streamline: Query History",
+        "icon": "$(history)"
+      },
+      {
+        "command": "streamline.openSnippets",
+        "title": "Streamline: Insert Saved SQL Snippet",
+        "icon": "$(symbol-snippet)"
+      },
+      {
+        "command": "streamline.saveSnippet",
+        "title": "Streamline: Save Selection as SQL Snippet",
+        "icon": "$(bookmark)"
       },
       {
         "command": "streamline.copyMcpConfig",
-        "title": "Streamline: Copy MCP Server Config for AI Agents"
+        "title": "Streamline: Copy MCP Server Config for AI Agents",
+        "icon": "$(plug)"
       }
     ],
     "menus": {
       "view/title": [
         {
-          "command": "streamline.refreshExplorer",
-          "when": "view == streamline.explorer",
-          "group": "navigation"
-        },
-        {
           "command": "streamline.newQuery",
           "when": "view == streamline.explorer",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "streamline.filterExplorer",
+          "when": "view == streamline.explorer",
+          "group": "navigation@2"
+        },
+        {
+          "command": "streamline.addConnection",
+          "when": "view == streamline.explorer",
+          "group": "navigation@3"
+        },
+        {
+          "command": "streamline.refreshExplorer",
+          "when": "view == streamline.explorer",
+          "group": "navigation@4"
+        },
+        {
+          "command": "streamline.openHistory",
+          "when": "view == streamline.explorer",
+          "group": "1_tools@1"
+        },
+        {
+          "command": "streamline.openSnippets",
+          "when": "view == streamline.explorer",
+          "group": "1_tools@2"
+        },
+        {
+          "command": "streamline.compareTables",
+          "when": "view == streamline.explorer",
+          "group": "1_tools@3"
         },
         {
           "command": "streamline.copyMcpConfig",
           "when": "view == streamline.explorer",
-          "group": "navigation"
+          "group": "2_mcp@1"
         }
       ],
       "view/item/context": [
         {
-          "command": "streamline.selectTop1000",
+          "command": "streamline.newQuery",
+          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "group": "inline@1"
+        },
+        {
+          "command": "streamline.newQuery",
+          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "group": "1_query@1"
+        },
+        {
+          "command": "streamline.testConnection",
+          "when": "view == streamline.explorer && viewItem == connection",
+          "group": "2_manage@1"
+        },
+        {
+          "command": "streamline.activityMonitor",
+          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "group": "2_manage@2"
+        },
+        {
+          "command": "streamline.erLineage",
+          "when": "view == streamline.explorer && viewItem == database",
+          "group": "2_manage@3"
+        },
+        {
+          "command": "streamline.selectTop100",
           "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
           "group": "inline@1"
         },
         {
           "command": "streamline.viewDefinition",
           "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine)",
-          "group": "1_actions@2"
+          "group": "inline@2"
+        },
+        {
+          "command": "streamline.selectTop100",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "1_query@1"
+        },
+        {
+          "command": "streamline.selectTop1000",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "1_query@2"
+        },
+        {
+          "command": "streamline.countRows",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "1_query@3"
+        },
+        {
+          "command": "streamline.viewDefinition",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine)",
+          "group": "2_inspect@1"
+        },
+        {
+          "command": "streamline.profileTable",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "2_inspect@2"
+        },
+        {
+          "command": "streamline.erLineage",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "2_inspect@3"
+        },
+        {
+          "command": "streamline.compareTables",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "2_inspect@4"
+        },
+        {
+          "command": "streamline.copyQualifiedName",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == column || viewItem == database)",
+          "group": "3_copy@1"
+        },
+        {
+          "command": "streamline.copyColumns",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "3_copy@2"
         }
       ],
       "editor/title": [
@@ -152,6 +325,43 @@
           "command": "streamline.estimatedPlan",
           "when": "editorLangId == sql",
           "group": "navigation@2"
+        },
+        {
+          "command": "streamline.actualPlan",
+          "when": "editorLangId == sql",
+          "group": "navigation@3"
+        },
+        {
+          "command": "streamline.aiGenerateSql",
+          "when": "editorLangId == sql",
+          "group": "navigation@4"
+        },
+        {
+          "command": "streamline.selectConnection",
+          "when": "editorLangId == sql",
+          "group": "navigation@5"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "streamline.executeQuery",
+          "when": "editorLangId == sql",
+          "group": "1_streamline@1"
+        },
+        {
+          "command": "streamline.estimatedPlan",
+          "when": "editorLangId == sql",
+          "group": "1_streamline@2"
+        },
+        {
+          "command": "streamline.aiGenerateSql",
+          "when": "editorLangId == sql",
+          "group": "1_streamline@3"
+        },
+        {
+          "command": "streamline.saveSnippet",
+          "when": "editorLangId == sql",
+          "group": "1_streamline@4"
         }
       ]
     },
@@ -166,6 +376,11 @@
         "command": "streamline.executeQuery",
         "key": "f5",
         "when": "editorTextFocus && editorLangId == sql"
+      },
+      {
+        "command": "streamline.newQuery",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n"
       }
     ],
     "languageModelTools": [
@@ -242,7 +457,8 @@
         "streamline.binaryPath": {
           "type": "string",
           "default": "",
-          "description": "Optional custom path to the `streamline` native binary (leave blank to use the bundled binary)."
+          "scope": "application",
+          "description": "Optional custom path to the `streamline` native binary (application-scoped; leave blank to use the bundled binary)."
         },
         "streamline.maxRows": {
           "type": "number",

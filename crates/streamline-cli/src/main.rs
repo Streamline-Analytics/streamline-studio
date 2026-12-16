@@ -5,7 +5,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use streamline_core::models::{ConnectionProfile, QueryResultPayload, ResultSetGrid};
+use streamline_core::models::{
+    ConnectionProfile, DiffRequest, QueryResultPayload, ResultSetGrid, SavedSnippet,
+};
 use streamline_core::{ai, dispatcher, io_transfer, power_tools, store};
 
 #[derive(Parser)]
@@ -719,10 +721,7 @@ fn scrub_profile_secrets(mut p: ConnectionProfile) -> ConnectionProfile {
     p
 }
 
-fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
-    let mut p: ConnectionProfile =
-        serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-            .map_err(|e| e.to_string())?;
+fn hydrate_profile_from_store(mut p: ConnectionProfile) -> ConnectionProfile {
     if !p.id.trim().is_empty() {
         if let Some(saved) = store::load_connections().into_iter().find(|c| c.id == p.id) {
             if p.password.is_empty() { p.password = saved.password; }
@@ -733,7 +732,14 @@ fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
             if p.ssh_passphrase.is_empty() { p.ssh_passphrase = saved.ssh_passphrase; }
         }
     }
-    Ok(p)
+    p
+}
+
+fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
+    let p: ConnectionProfile =
+        serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+            .map_err(|e| e.to_string())?;
+    Ok(hydrate_profile_from_store(p))
 }
 
 async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
@@ -849,6 +855,71 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                     .map_err(|e| e.to_string())?;
             let cfg = ai::load_config();
             serde_json::to_value(ai::generate_sql(&cfg, &req).await?).map_err(|e| e.to_string())
+        }
+        "profile_table" => {
+            let p = hydrate_rpc_profile(params)?;
+            let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
+            let schema = params.get("schema").and_then(|v| v.as_str()).unwrap_or("dbo");
+            let table = params.get("table").and_then(|v| v.as_str()).unwrap_or("");
+            let lim = params
+                .get("sampleLimit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000) as usize;
+            let rep = power_tools::profile_table(&p, db, schema, table, lim).await?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "er_lineage" => {
+            let p = hydrate_rpc_profile(params)?;
+            let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
+            let max_objs = params
+                .get("maxObjects")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40) as usize;
+            let focus = params
+                .get("focusObject")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let schema = params
+                .get("schemaFilter")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let g = power_tools::build_er_lineage_scoped(&p, db, max_objs, focus, schema).await?;
+            serde_json::to_value(g).map_err(|e| e.to_string())
+        }
+        "compare_tables" => {
+            let mut req: DiffRequest =
+                serde_json::from_value(params.get("req").cloned().ok_or("missing req")?)
+                    .map_err(|e| e.to_string())?;
+            req.source.profile = hydrate_profile_from_store(req.source.profile);
+            req.target.profile = hydrate_profile_from_store(req.target.profile);
+            let rep = power_tools::compare_tables(&req).await?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "get_snippets" => {
+            serde_json::to_value(store::load_snippets()).map_err(|e| e.to_string())
+        }
+        "save_snippet" => {
+            let mut snip: SavedSnippet =
+                serde_json::from_value(params.get("snippet").cloned().ok_or("missing snippet")?)
+                    .map_err(|e| e.to_string())?;
+            if snip.id.trim().is_empty() {
+                snip.id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut all = store::load_snippets();
+            if let Some(ex) = all.iter_mut().find(|s| s.id == snip.id) {
+                *ex = snip;
+            } else {
+                all.insert(0, snip);
+            }
+            store::save_snippets(&all)?;
+            serde_json::to_value(&all).map_err(|e| e.to_string())
+        }
+        "delete_snippet" => {
+            let id = params.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
+            let mut all = store::load_snippets();
+            all.retain(|s| s.id != id);
+            store::save_snippets(&all)?;
+            serde_json::to_value(&all).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown RPC method '{}'", other)),
     }

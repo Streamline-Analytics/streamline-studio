@@ -61,6 +61,112 @@ export interface QueryResultPayload {
   plan_mode?: string | null;
 }
 
+export interface TopValueItem {
+  value: string;
+  count: number;
+  pct: number;
+}
+
+export interface ColumnProfileStats {
+  name: string;
+  data_type: string;
+  total_rows: number;
+  null_count: number;
+  null_pct: number;
+  distinct_count: number;
+  min_val?: string | null;
+  max_val?: string | null;
+  avg_val?: number | null;
+  min_len: number;
+  max_len: number;
+  top_values: TopValueItem[];
+}
+
+export interface TableProfileReport {
+  title: string;
+  row_count: number;
+  column_count: number;
+  truncated: boolean;
+  columns: ColumnProfileStats[];
+}
+
+export interface ErNode {
+  id: string;
+  schema: string;
+  name: string;
+  kind: string;
+  columns: ColumnItem[];
+}
+
+export interface ErEdge {
+  from_id: string;
+  to_id: string;
+  kind: string;
+  label: string;
+}
+
+export interface ErGraph {
+  database: string;
+  nodes: ErNode[];
+  edges: ErEdge[];
+  mermaid_er: string;
+  mermaid_lineage: string;
+}
+
+export interface SchemaDiffCol {
+  column: string;
+  status: string;
+  source_type?: string | null;
+  target_type?: string | null;
+  source_nullable?: boolean | null;
+  target_nullable?: boolean | null;
+}
+
+export interface DataDiffCell {
+  key: string;
+  column: string;
+  source_val?: string | null;
+  target_val?: string | null;
+}
+
+export interface DiffReport {
+  schema_diffs: SchemaDiffCol[];
+  migration_sql: string;
+  source_row_count: number;
+  target_row_count: number;
+  key_columns_used: string[];
+  only_in_source_keys: string[];
+  only_in_target_keys: string[];
+  changed_cells: DataDiffCell[];
+  matched_rows: number;
+}
+
+export interface ActivitySession {
+  session_id: string;
+  status: string;
+  login_name: string;
+  database: string;
+  elapsed_ms: number;
+  cpu_ms: number;
+  wait_type: string;
+  sql_text: string;
+}
+
+export interface SavedSnippet {
+  id: string;
+  name: string;
+  description: string;
+  engine: string;
+  sql: string;
+  created_at: string;
+}
+
+export interface AiSqlResponse {
+  sql: string;
+  explanation: string;
+  model: string;
+}
+
 export function resolveStreamlineBinary(extensionPath: string): string {
   const custom = vscode.workspace
     .getConfiguration("streamline")
@@ -76,7 +182,6 @@ export function resolveStreamlineBinary(extensionPath: string): string {
     return bundled;
   }
 
-  // Fallback to sibling repo target during local dev or system PATH
   const devRelease = path.join(extensionPath, "..", "target", "release", exeName);
   if (fs.existsSync(devRelease)) {
     return devRelease;
@@ -92,6 +197,7 @@ export class StreamlineRpcClient {
   private proc: cp.ChildProcessWithoutNullStreams | null = null;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private nextId = 1;
+  private stderrTail = "";
 
   constructor(private readonly extensionPath: string) {}
 
@@ -103,6 +209,12 @@ export class StreamlineRpcClient {
     const child = cp.spawn(bin, ["rpc"], {
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
+    });
+    this.stderrTail = "";
+
+    // Drain stderr cleanly so child processes never deadlock on full pipe buffers
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4096);
     });
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -125,8 +237,12 @@ export class StreamlineRpcClient {
     });
 
     child.on("exit", (code) => {
+      const detail = this.stderrTail.trim();
+      const errMsg = detail
+        ? `streamline RPC exited (code ${code}): ${detail.slice(-300)}`
+        : `streamline RPC process exited (code ${code})`;
       for (const [, p] of this.pending) {
-        p.reject(new Error(`streamline RPC process exited (code ${code})`));
+        p.reject(new Error(errMsg));
       }
       this.pending.clear();
       this.proc = null;

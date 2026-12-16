@@ -1,0 +1,163 @@
+import * as vscode from "vscode";
+import { StreamlineExplorerProvider } from "./explorer";
+import { ConnectionProfile } from "./rpcClient";
+
+export interface ActiveContextGetter {
+  (): { conn: ConnectionProfile | null; db: string };
+}
+
+export function registerSqlIntelliSense(
+  explorer: StreamlineExplorerProvider,
+  getActive: ActiveContextGetter
+): vscode.Disposable[] {
+  const completionProvider = vscode.languages.registerCompletionItemProvider(
+    { language: "sql" },
+    {
+      async provideCompletionItems(document, position) {
+        const { conn, db } = getActive();
+        if (!conn) return [];
+        const targetDb = db || conn.database || "";
+        if (!targetDb) return [];
+
+        const objs = explorer.getCachedObjects(conn.id, targetDb);
+        if (!objs || objs.length === 0) return [];
+
+        const linePrefix = document
+          .lineAt(position)
+          .text.slice(0, position.character);
+
+        const items: vscode.CompletionItem[] = [];
+
+        // If user typed `alias.` or `table.`, check matching table/view for column completions
+        const dotMatch = linePrefix.match(/([A-Za-z0-9_\[\]"`]+)\.$/);
+        if (dotMatch) {
+          const ident = dotMatch[1].replace(/[\[\]"`]/g, "").toLowerCase();
+          // Match exact schema.table or table name or alias in document
+          const fullText = document.getText();
+          let resolvedName = ident;
+          const aliasRegex = new RegExp(
+            `(?:FROM|JOIN)\\s+([A-Za-z0-9_\\[\\]"\`\\.]+)\\s+(?:AS\\s+)?${ident}\\b`,
+            "i"
+          );
+          const aliasHit = fullText.match(aliasRegex);
+          if (aliasHit) {
+            resolvedName = aliasHit[1].replace(/[\[\]"`]/g, "").toLowerCase();
+          }
+
+          const matchedObj = objs.find(
+            (o) =>
+              o.name.toLowerCase() === resolvedName ||
+              `${o.schema}.${o.name}`.toLowerCase() === resolvedName
+          );
+          if (matchedObj) {
+            try {
+              const cols = await explorer.loadColumnsCached(
+                conn,
+                targetDb,
+                matchedObj.schema,
+                matchedObj.name
+              );
+              for (const col of cols) {
+                const ci = new vscode.CompletionItem(col.name, vscode.CompletionItemKind.Field);
+                ci.detail = `${col.data_type}${col.is_primary_key ? " (PK)" : ""}${
+                  col.nullable ? "" : " NOT NULL"
+                }`;
+                ci.sortText = `0_${col.name}`;
+                items.push(ci);
+              }
+              return items;
+            } catch {
+              // ignore transient column load error
+            }
+          }
+
+          // Also match schema prefix (e.g. `dim.` -> all objects in schema `dim`)
+          const schemaObjs = objs.filter((o) => o.schema.toLowerCase() === ident);
+          if (schemaObjs.length > 0) {
+            for (const o of schemaObjs) {
+              const ci = new vscode.CompletionItem(
+                o.name,
+                o.kind === "VIEW"
+                  ? vscode.CompletionItemKind.Interface
+                  : vscode.CompletionItemKind.Struct
+              );
+              ci.detail = `${o.kind} · ${o.schema}.${o.name}`;
+              ci.sortText = `0_${o.name}`;
+              items.push(ci);
+            }
+            return items;
+          }
+        }
+
+        // General table / view completions
+        for (const o of objs) {
+          const label = o.schema && o.schema !== targetDb ? `${o.schema}.${o.name}` : o.name;
+          const ci = new vscode.CompletionItem(
+            label,
+            o.kind === "VIEW"
+              ? vscode.CompletionItemKind.Interface
+              : o.kind === "TABLE"
+              ? vscode.CompletionItemKind.Struct
+              : vscode.CompletionItemKind.Function
+          );
+          ci.detail = `${o.kind} (${conn.name} · ${targetDb})`;
+          items.push(ci);
+        }
+
+        return items;
+      },
+    },
+    "."
+  );
+
+  const hoverProvider = vscode.languages.registerHoverProvider(
+    { language: "sql" },
+    {
+      async provideHover(document, position) {
+        const { conn, db } = getActive();
+        if (!conn) return null;
+        const targetDb = db || conn.database || "";
+        if (!targetDb) return null;
+
+        const objs = explorer.getCachedObjects(conn.id, targetDb);
+        if (!objs || objs.length === 0) return null;
+
+        const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z0-9_.\[\]"`]+/);
+        if (!wordRange) return null;
+        const raw = document.getText(wordRange).replace(/[\[\]"`]/g, "").toLowerCase();
+
+        const obj = objs.find(
+          (o) =>
+            o.name.toLowerCase() === raw ||
+            `${o.schema}.${o.name}`.toLowerCase() === raw
+        );
+        if (!obj) return null;
+
+        try {
+          const cols = await explorer.loadColumnsCached(conn, targetDb, obj.schema, obj.name);
+          const md = new vscode.MarkdownString();
+          md.appendMarkdown(
+            `**${obj.kind}** \`${obj.schema}.${obj.name}\` *(${conn.name} · ${targetDb})*\n\n`
+          );
+          const preview = cols.slice(0, 30);
+          md.appendMarkdown("| Column | Type | Null |\n|---|---|---|\n");
+          for (const c of preview) {
+            md.appendMarkdown(
+              `| \`${c.name}\`${c.is_primary_key ? " **PK**" : ""} | \`${c.data_type}\` | ${
+                c.nullable ? "NULL" : "NOT NULL"
+              } |\n`
+            );
+          }
+          if (cols.length > 30) {
+            md.appendMarkdown(`\n*…and ${cols.length - 30} more columns*`);
+          }
+          return new vscode.Hover(md, wordRange);
+        } catch {
+          return null;
+        }
+      },
+    }
+  );
+
+  return [completionProvider, hoverProvider];
+}
