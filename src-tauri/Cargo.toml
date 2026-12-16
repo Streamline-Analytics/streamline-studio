@@ -13,9 +13,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "streamline-studio"
 path = "src/main.rs"
 
-[[bin]]
+[[example]]
 name = "studio-verify"
-path = "src/bin/studio_verify.rs"
+path = "examples/studio_verify.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
