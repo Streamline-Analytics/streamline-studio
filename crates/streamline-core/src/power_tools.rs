@@ -509,10 +509,28 @@ fn sanitize_mermaid_id(s: &str) -> String {
 
 pub fn extract_referenced_tables_from_sql(sql: &str) -> Vec<String> {
     let mut refs = Vec::new();
+    let mut cte_names: HashSet<String> = HashSet::new();
     let tokens: Vec<&str> = sql
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
         .filter(|t| !t.is_empty())
         .collect();
+
+    // Detect CTE names: `<name> AS` after WITH or comma-separated CTE blocks
+    for i in 0..tokens.len().saturating_sub(1) {
+        if tokens[i + 1].eq_ignore_ascii_case("AS") {
+            let prev_is_with_or_close = i > 0
+                && (tokens[i - 1].eq_ignore_ascii_case("WITH")
+                    || tokens[i - 1].eq_ignore_ascii_case("RECURSIVE"));
+            if prev_is_with_or_close {
+                let cname = tokens[i]
+                    .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
+                    .to_ascii_lowercase();
+                if !cname.is_empty() {
+                    cte_names.insert(cname);
+                }
+            }
+        }
+    }
 
     for i in 0..tokens.len() {
         let up = tokens[i].to_ascii_uppercase();
@@ -525,15 +543,28 @@ pub fn extract_referenced_tables_from_sql(sql: &str) -> Vec<String> {
                 if !low.is_empty()
                     && !matches!(low.as_str(), "select" | "lateral" | "unnest" | "values")
                 {
-                    // Take final table segment after any schema/db prefix
-                    let leaf = cleaned
+                    let parts: Vec<String> = cleaned
                         .split('.')
-                        .last()
-                        .unwrap_or(&cleaned)
-                        .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
-                        .to_ascii_lowercase();
-                    if !leaf.is_empty() && !refs.contains(&leaf) {
-                        refs.push(leaf);
+                        .map(|p| {
+                            p.trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
+                                .to_ascii_lowercase()
+                        })
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if let Some(leaf) = parts.last() {
+                        if cte_names.contains(leaf) {
+                            continue;
+                        }
+                        // Record schema.table first when present for cross-schema precision
+                        if parts.len() >= 2 {
+                            let qualified = format!("{}.{}", parts[parts.len() - 2], leaf);
+                            if !refs.contains(&qualified) {
+                                refs.push(qualified);
+                            }
+                        }
+                        if !refs.contains(leaf) {
+                            refs.push(leaf.clone());
+                        }
                     }
                 }
             }
@@ -542,41 +573,243 @@ pub fn extract_referenced_tables_from_sql(sql: &str) -> Vec<String> {
     refs
 }
 
+fn fk_table_guesses(col_name: &str) -> Vec<String> {
+    let clow = col_name.to_ascii_lowercase();
+    let candidate_base = if let Some(b) = clow.strip_suffix("_id") {
+        Some(b.to_string())
+    } else if let Some(b) = clow.strip_suffix("_key") {
+        Some(b.to_string())
+    } else if clow.ends_with("id") && clow.len() > 3 {
+        Some(clow[..clow.len() - 2].to_string())
+    } else {
+        None
+    };
+
+    if let Some(base) = candidate_base {
+        vec![
+            base.clone(),
+            format!("{}s", base),
+            format!("dim_{}", base),
+            format!("tbl_{}", base),
+            format!("vw_{}", base),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 pub async fn build_er_lineage(
     profile: &ConnectionProfile,
     database: &str,
     max_objects: usize,
 ) -> Result<ErGraph, String> {
-    let cap = max_objects.clamp(5, 60);
-    let objects = dispatcher::list_objects(profile, database).await?;
-    let selected: Vec<_> = objects
+    build_er_lineage_scoped(profile, database, max_objects, None, None).await
+}
+
+pub async fn build_er_lineage_scoped(
+    profile: &ConnectionProfile,
+    database: &str,
+    max_objects: usize,
+    focus_object: Option<&str>,
+    schema_filter: Option<&str>,
+) -> Result<ErGraph, String> {
+    let cap = max_objects.clamp(5, 250);
+    let all_objects: Vec<_> = dispatcher::list_objects(profile, database)
+        .await?
         .into_iter()
         .filter(|o| o.kind == "TABLE" || o.kind == "VIEW")
-        .take(cap)
         .collect();
 
-    let mut nodes: Vec<ErNode> = Vec::with_capacity(selected.len());
-    let mut view_ddls: Vec<(String, String)> = Vec::new();
+    // Build lookup indexes across ALL tables & views in the database
+    let mut obj_by_id: HashMap<String, usize> = HashMap::new();
+    let mut obj_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, o) in all_objects.iter().enumerate() {
+        let qid = format!("{}.{}", o.schema, o.name).to_ascii_lowercase();
+        obj_by_id.insert(qid, idx);
+        obj_by_name
+            .entry(o.name.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
 
-    for obj in &selected {
-        let cols = dispatcher::list_columns(profile, database, &obj.schema, &obj.name)
-            .await
-            .unwrap_or_default();
-        let node_id = format!("{}.{}", obj.schema, obj.name);
-        if obj.kind == "VIEW" {
-            if let Ok(ddl) =
-                dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW").await
-            {
-                view_ddls.push((node_id.clone(), ddl));
+    let mut nodes: Vec<ErNode> = Vec::new();
+    let mut view_ddls: Vec<(String, String)> = Vec::new();
+    let mut loaded_idx: HashSet<usize> = HashSet::new();
+
+    let focus_clean = focus_object
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref fkey) = focus_clean {
+        // Locate focused object by schema.name or bare name
+        let focus_idx = obj_by_id
+            .get(fkey)
+            .copied()
+            .or_else(|| obj_by_name.get(fkey).and_then(|v| v.first().copied()));
+
+        if let Some(root_idx) = focus_idx {
+            // BFS up to 3 hops upstream from view DDLs + FK name matches
+            let mut queue: std::collections::VecDeque<(usize, usize)> =
+                std::collections::VecDeque::new();
+            queue.push_back((root_idx, 0));
+            let mut enqueued: HashSet<usize> = HashSet::new();
+            enqueued.insert(root_idx);
+
+            while let Some((idx, depth)) = queue.pop_front() {
+                if loaded_idx.len() >= cap || !loaded_idx.insert(idx) {
+                    continue;
+                }
+                let obj = &all_objects[idx];
+                let cols = dispatcher::list_columns(profile, database, &obj.schema, &obj.name)
+                    .await
+                    .unwrap_or_default();
+                let node_id = format!("{}.{}", obj.schema, obj.name);
+
+                // 1) If this object is a VIEW, parse upstream FROM/JOIN references recursively
+                if obj.kind == "VIEW" && depth < 3 {
+                    if let Ok(ddl) =
+                        dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW")
+                            .await
+                    {
+                        for r in extract_referenced_tables_from_sql(&ddl) {
+                            if let Some(&target_idx) = obj_by_id.get(&r) {
+                                if enqueued.insert(target_idx) {
+                                    queue.push_back((target_idx, depth + 1));
+                                }
+                            } else if let Some(matches) = obj_by_name.get(&r) {
+                                // Prefer same-schema match if multiple schemas share a table name
+                                let best = matches
+                                    .iter()
+                                    .copied()
+                                    .find(|&mi| {
+                                        all_objects[mi]
+                                            .schema
+                                            .eq_ignore_ascii_case(&obj.schema)
+                                    })
+                                    .unwrap_or(matches[0]);
+                                if enqueued.insert(best) {
+                                    queue.push_back((best, depth + 1));
+                                }
+                            }
+                        }
+                        view_ddls.push((node_id.clone(), ddl));
+                    }
+                }
+
+                // 2) For the focused object (depth == 0), also enqueue FK-name-matched tables
+                if depth == 0 {
+                    for col in &cols {
+                        for g in fk_table_guesses(&col.name) {
+                            if let Some(matches) = obj_by_name.get(&g) {
+                                let best = matches
+                                    .iter()
+                                    .copied()
+                                    .find(|&mi| {
+                                        all_objects[mi]
+                                            .schema
+                                            .eq_ignore_ascii_case(&obj.schema)
+                                    })
+                                    .unwrap_or(matches[0]);
+                                if enqueued.insert(best) {
+                                    queue.push_back((best, 1));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                nodes.push(ErNode {
+                    id: node_id,
+                    schema: obj.schema.clone(),
+                    name: obj.name.clone(),
+                    kind: obj.kind.clone(),
+                    columns: cols,
+                });
+            }
+
+            // 3) Check downstream views in the same schema (capped to keep latency crisp)
+            let root_obj = &all_objects[root_idx];
+            let root_name_low = root_obj.name.to_ascii_lowercase();
+            let root_qid_low = format!("{}.{}", root_obj.schema, root_obj.name).to_ascii_lowercase();
+            let candidate_views: Vec<usize> = all_objects
+                .iter()
+                .enumerate()
+                .filter(|(i, o)| {
+                    o.kind == "VIEW"
+                        && !loaded_idx.contains(i)
+                        && (o.schema.eq_ignore_ascii_case(&root_obj.schema)
+                            || o.name.to_ascii_lowercase().contains(&root_name_low))
+                })
+                .map(|(i, _)| i)
+                .take(30)
+                .collect();
+
+            for vidx in candidate_views {
+                if loaded_idx.len() >= cap {
+                    break;
+                }
+                let vobj = &all_objects[vidx];
+                if let Ok(ddl) =
+                    dispatcher::script_object(profile, database, &vobj.schema, &vobj.name, "VIEW")
+                        .await
+                {
+                    let refs = extract_referenced_tables_from_sql(&ddl);
+                    if refs.iter().any(|r| r == &root_qid_low || r == &root_name_low) {
+                        loaded_idx.insert(vidx);
+                        let cols =
+                            dispatcher::list_columns(profile, database, &vobj.schema, &vobj.name)
+                                .await
+                                .unwrap_or_default();
+                        let vid = format!("{}.{}", vobj.schema, vobj.name);
+                        view_ddls.push((vid.clone(), ddl));
+                        nodes.push(ErNode {
+                            id: vid,
+                            schema: vobj.schema.clone(),
+                            name: vobj.name.clone(),
+                            kind: vobj.kind.clone(),
+                            columns: cols,
+                        });
+                    }
+                }
             }
         }
-        nodes.push(ErNode {
-            id: node_id,
-            schema: obj.schema.clone(),
-            name: obj.name.clone(),
-            kind: obj.kind.clone(),
-            columns: cols,
-        });
+    }
+
+    // Standard schema-filtered or whole-database mode (or fallback if focus_object wasn't found)
+    if nodes.is_empty() {
+        let sf = schema_filter
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let selected: Vec<_> = all_objects
+            .into_iter()
+            .filter(|o| match sf {
+                Some(s) => o.schema.eq_ignore_ascii_case(s),
+                None => true,
+            })
+            .take(cap)
+            .collect();
+
+        for obj in &selected {
+            let cols = dispatcher::list_columns(profile, database, &obj.schema, &obj.name)
+                .await
+                .unwrap_or_default();
+            let node_id = format!("{}.{}", obj.schema, obj.name);
+            if obj.kind == "VIEW" {
+                if let Ok(ddl) =
+                    dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW")
+                        .await
+                {
+                    view_ddls.push((node_id.clone(), ddl));
+                }
+            }
+            nodes.push(ErNode {
+                id: node_id,
+                schema: obj.schema.clone(),
+                name: obj.name.clone(),
+                kind: obj.kind.clone(),
+                columns: cols,
+            });
+        }
     }
 
     let mut edges: Vec<ErEdge> = Vec::new();
@@ -585,50 +818,38 @@ pub async fn build_er_lineage(
     // Map lowercase table/view names (both bare & schema-qualified) to node IDs
     let mut name_to_id: HashMap<String, String> = HashMap::new();
     for n in &nodes {
-        name_to_id.insert(n.name.to_ascii_lowercase(), n.id.clone());
+        name_to_id
+            .entry(n.name.to_ascii_lowercase())
+            .or_insert_with(|| n.id.clone());
         name_to_id.insert(n.id.to_ascii_lowercase(), n.id.clone());
     }
 
-    // 1. Infer FK relationships: `<entity>_id` or `<entity>id` matching another table
+    // 1. Infer FK relationships: `<entity>_id`, `<entity>_key`, or `<entity>id` matching another table
     for n in &nodes {
         for col in &n.columns {
-            let clow = col.name.to_ascii_lowercase();
-            let candidate_base = if let Some(b) = clow.strip_suffix("_id") {
-                Some(b.to_string())
-            } else if clow.ends_with("id") && clow.len() > 3 {
-                Some(clow[..clow.len() - 2].to_string())
-            } else {
-                None
-            };
-
-            if let Some(base) = candidate_base {
-                let guesses = [
-                    base.clone(),
-                    format!("{}s", base),
-                    format!("dim_{}", base),
-                    format!("tbl_{}", base),
-                ];
-                for g in guesses {
-                    if let Some(target_id) = name_to_id.get(&g) {
-                        if target_id != &n.id {
-                            let ek = format!("fk:{}->{}", n.id, target_id);
-                            if seen_edges.insert(ek) {
-                                edges.push(ErEdge {
-                                    from_id: n.id.clone(),
-                                    to_id: target_id.clone(),
-                                    kind: "fk".to_string(),
-                                    label: col.name.clone(),
-                                });
-                            }
-                            break;
+            for g in fk_table_guesses(&col.name) {
+                let target_id = name_to_id
+                    .get(&format!("{}.{}", n.schema.to_ascii_lowercase(), g))
+                    .or_else(|| name_to_id.get(&g));
+                if let Some(target_id) = target_id {
+                    if target_id != &n.id {
+                        let ek = format!("fk:{}->{}", n.id, target_id);
+                        if seen_edges.insert(ek) {
+                            edges.push(ErEdge {
+                                from_id: n.id.clone(),
+                                to_id: target_id.clone(),
+                                kind: "fk".to_string(),
+                                label: col.name.clone(),
+                            });
                         }
+                        break;
                     }
                 }
             }
         }
     }
 
-    // 2. View lineage edges from view DDL FROM/JOIN clauses
+    // 2. View lineage edges from view DDL FROM/JOIN clauses (prefer schema-qualified match)
     for (view_id, ddl) in &view_ddls {
         for ref_name in extract_referenced_tables_from_sql(ddl) {
             if let Some(src_id) = name_to_id.get(&ref_name) {
@@ -1048,12 +1269,20 @@ mod tests {
         assert!(diff.only_in_target_keys.contains(&"3".to_string()));
         assert!(diff.changed_cells.iter().any(|c| c.key == "2" && c.column == "name"));
 
-        // 2. ER Diagram & View Lineage on DuckDB
+        // 2. ER Diagram & View Lineage on DuckDB (full + focused on single view)
         let er = build_er_lineage(&duck, "", 20).await.unwrap();
         assert!(er.nodes.len() >= 3);
         assert!(er.edges.iter().any(|e| e.kind == "fk"));
         assert!(er.edges.iter().any(|e| e.kind == "lineage"));
         assert!(er.mermaid_er.contains("erDiagram"));
+
+        let focused = build_er_lineage_scoped(&duck, "", 20, Some("main.vw_order_totals"), None)
+            .await
+            .unwrap();
+        assert_eq!(focused.nodes[0].name, "vw_order_totals");
+        assert!(focused.nodes.iter().any(|n| n.name == "customers"));
+        assert!(focused.nodes.iter().any(|n| n.name == "orders"));
+        assert!(focused.edges.iter().any(|e| e.kind == "lineage"));
 
         // 3. Cross-Engine Federation (JOIN DuckDB orders + SQLite customers tier in one SQL query!)
         let fed = run_federated_query(&FederationRequest {

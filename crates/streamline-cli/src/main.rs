@@ -424,7 +424,9 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
                 "properties": {
                     "connection": { "type": "string" },
                     "database": { "type": "string" },
-                    "max_objects": { "type": "integer", "default": 30 }
+                    "max_objects": { "type": "integer", "default": 30 },
+                    "focus_object": { "type": "string", "description": "Optional schema.table or view name to trace upstream/downstream lineage and FK neighbors" },
+                    "schema_filter": { "type": "string", "description": "Optional schema name to scope the diagram" }
                 },
                 "required": ["connection", "database"]
             }
@@ -548,7 +550,9 @@ async fn handle_mcp_tool(
         "er_lineage" => {
             let p = find_connection(&get_str("connection"))?;
             let max_objs = args.get("max_objects").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
-            let g = power_tools::build_er_lineage(&p, &get_str("database"), max_objs).await?;
+            let focus = args.get("focus_object").and_then(|v| v.as_str());
+            let schema = args.get("schema_filter").and_then(|v| v.as_str());
+            let g = power_tools::build_er_lineage_scoped(&p, &get_str("database"), max_objs, focus, schema).await?;
             serde_json::to_string_pretty(&g).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool '{}'", other)),

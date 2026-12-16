@@ -409,8 +409,17 @@ async fn build_er_lineage(
     profile: ConnectionProfile,
     database: String,
     max_objects: Option<usize>,
+    focus_object: Option<String>,
+    schema_filter: Option<String>,
 ) -> Result<ErGraph, String> {
-    power_tools::build_er_lineage(&profile, &database, max_objects.unwrap_or(35)).await
+    power_tools::build_er_lineage_scoped(
+        &profile,
+        &database,
+        max_objects.unwrap_or(35),
+        focus_object.as_deref(),
+        schema_filter.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]

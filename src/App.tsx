@@ -96,6 +96,11 @@ export const App: React.FC = () => {
   const [showDiffModal, setShowDiffModal] = useState(false);
   const [showFederationModal, setShowFederationModal] = useState(false);
   const [showDiagramModal, setShowDiagramModal] = useState(false);
+  const [diagramTarget, setDiagramTarget] = useState<{
+    profile: ConnectionProfile;
+    database: string;
+    focusObject?: string;
+  } | null>(null);
   const [showSnippetsModal, setShowSnippetsModal] = useState(false);
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
   const [gridEditMode, setGridEditMode] = useState(false);
@@ -1062,7 +1067,13 @@ export const App: React.FC = () => {
                 className="btn btn-ghost"
                 style={{ padding: "0 7px" }}
                 title="ER Diagram & View Lineage"
-                onClick={() => setShowDiagramModal(true)}
+                onClick={() => {
+                  setDiagramTarget({
+                    profile: activeConn,
+                    database: activeTab?.database || activeConn.database || "",
+                  });
+                  setShowDiagramModal(true);
+                }}
               >
                 <Network size={14} />
               </button>
@@ -1162,6 +1173,14 @@ export const App: React.FC = () => {
           onSelectTop1000={handleSelectTop1000}
           onCountRows={handleCountRows}
           onProfileObject={handleProfileObject}
+          onDiagramObject={(conn, db, obj) => {
+            setDiagramTarget({
+              profile: conn,
+              database: db,
+              focusObject: obj.schema ? `${obj.schema}.${obj.name}` : obj.name,
+            });
+            setShowDiagramModal(true);
+          }}
           onScriptObject={handleScriptObject}
           onNewQueryInDb={handleNewQueryInDb}
           onCopyText={(text, label) => {
@@ -1741,12 +1760,16 @@ export const App: React.FC = () => {
         />
       )}
 
-      {showDiagramModal && activeConn && (
+      {showDiagramModal && (diagramTarget?.profile || activeConn) && (
         <DiagramModal
-          profile={activeConn}
-          database={activeTab?.database || activeConn.database || ""}
+          profile={diagramTarget?.profile || activeConn!}
+          database={diagramTarget?.database ?? (activeTab?.database || activeConn?.database || "")}
+          initialFocus={diagramTarget?.focusObject}
           onToast={showToast}
-          onClose={() => setShowDiagramModal(false)}
+          onClose={() => {
+            setShowDiagramModal(false);
+            setDiagramTarget(null);
+          }}
         />
       )}
 

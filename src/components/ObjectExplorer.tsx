@@ -20,6 +20,7 @@ import {
   Hash,
   Copy,
   BarChart3,
+  Network,
 } from "lucide-react";
 import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
 
@@ -34,6 +35,7 @@ interface Props {
   onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onProfileObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
+  onDiagramObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onScriptObject: (conn: ConnectionProfile, db: string, obj: ObjectItem, asAlter?: boolean) => void;
   onNewQueryInDb: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
@@ -62,6 +64,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   onSelectTop1000,
   onCountRows,
   onProfileObject,
+  onDiagramObject,
   onScriptObject,
   onNewQueryInDb,
   onCopyText,
@@ -567,6 +570,17 @@ export const ObjectExplorer: React.FC<Props> = ({
                       }}
                     >
                       <BarChart3 size={13} /> Profile Table (Top 5k)
+                    </button>
+                  )}
+                  {onDiagramObject && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        onDiagramObject(ctxMenu.conn, ctxMenu.db, ctxMenu.obj);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Network size={13} /> ER Diagram &amp; Lineage
                     </button>
                   )}
                 </>
