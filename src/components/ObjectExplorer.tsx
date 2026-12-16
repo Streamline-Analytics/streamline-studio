@@ -1,0 +1,578 @@
+import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  ChevronRight,
+  ChevronDown,
+  Database,
+  Folder,
+  FolderOpen,
+  Table2,
+  Eye,
+  Code2,
+  KeyRound,
+  Columns3,
+  Plus,
+  RefreshCw,
+  Pencil,
+  Trash2,
+  Play,
+  FileCode2,
+  Hash,
+  Copy,
+} from "lucide-react";
+import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
+
+interface Props {
+  width: number;
+  connections: ConnectionProfile[];
+  activeConnectionId: string | null;
+  onSelectConnection: (conn: ConnectionProfile) => void;
+  onNewConnection: () => void;
+  onEditConnection: (conn: ConnectionProfile) => void;
+  onDeleteConnection: (id: string) => void;
+  onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
+  onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
+  onScriptObject: (conn: ConnectionProfile, db: string, obj: ObjectItem, asAlter?: boolean) => void;
+  onNewQueryInDb: (conn: ConnectionProfile, db: string) => void;
+  onCopyText: (text: string, label: string) => void;
+  onSchemaLoaded?: (objects: ObjectItem[]) => void;
+}
+
+type ContextTarget =
+  | { kind: "object"; x: number; y: number; conn: ConnectionProfile; db: string; obj: ObjectItem }
+  | { kind: "database"; x: number; y: number; conn: ConnectionProfile; db: string };
+
+interface FolderGroup {
+  id: string;
+  label: string;
+  color: string;
+  items: ObjectItem[];
+}
+
+export const ObjectExplorer: React.FC<Props> = ({
+  width,
+  connections,
+  activeConnectionId,
+  onSelectConnection,
+  onNewConnection,
+  onEditConnection,
+  onDeleteConnection,
+  onSelectTop1000,
+  onCountRows,
+  onScriptObject,
+  onNewQueryInDb,
+  onCopyText,
+  onSchemaLoaded,
+}) => {
+  const [filter, setFilter] = useState("");
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [loading, setLoading] = useState<Record<string, boolean>>({});
+  const [databases, setDatabases] = useState<Record<string, string[]>>({});
+  const [objects, setObjects] = useState<Record<string, ObjectItem[]>>({});
+  const [columns, setColumns] = useState<Record<string, ColumnItem[]>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [ctxMenu, setCtxMenu] = useState<ContextTarget | null>(null);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
+
+  const toggleKey = (key: string) => {
+    setExpanded((e) => ({ ...e, [key]: !e[key] }));
+  };
+
+  const toggleConn = async (conn: ConnectionProfile, forceReload = false) => {
+    onSelectConnection(conn);
+    const key = `conn:${conn.id}`;
+    const willOpen = forceReload || !expanded[key];
+    setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (willOpen && (forceReload || !databases[conn.id])) {
+      setLoading((l) => ({ ...l, [key]: true }));
+      setErrors((er) => ({ ...er, [key]: "" }));
+      try {
+        const dbs = await invoke<string[]>("list_databases", { profile: conn });
+        setDatabases((d) => ({ ...d, [conn.id]: dbs }));
+        if (conn.database && dbs.includes(conn.database)) {
+          await toggleDb(conn, conn.database, true);
+        }
+      } catch (err) {
+        setErrors((er) => ({ ...er, [key]: String(err) }));
+      } finally {
+        setLoading((l) => ({ ...l, [key]: false }));
+      }
+    }
+  };
+
+  const toggleDb = async (conn: ConnectionProfile, db: string, forceOpen = false) => {
+    const key = `db:${conn.id}:${db}`;
+    const willOpen = forceOpen || !expanded[key];
+    setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (willOpen && (forceOpen || !objects[key])) {
+      setLoading((l) => ({ ...l, [key]: true }));
+      setErrors((er) => ({ ...er, [key]: "" }));
+      try {
+        const objs = await invoke<ObjectItem[]>("list_objects", { profile: conn, database: db });
+        setObjects((o) => ({ ...o, [key]: objs }));
+        onSchemaLoaded?.(objs);
+      } catch (err) {
+        setErrors((er) => ({ ...er, [key]: String(err) }));
+      } finally {
+        setLoading((l) => ({ ...l, [key]: false }));
+      }
+    }
+  };
+
+  const toggleObject = async (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
+    const key = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
+    const willOpen = !expanded[key];
+    setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (willOpen && !columns[key] && (obj.kind === "TABLE" || obj.kind === "VIEW")) {
+      setLoading((l) => ({ ...l, [key]: true }));
+      try {
+        const cols = await invoke<ColumnItem[]>("list_columns", {
+          profile: conn,
+          database: db,
+          schema: obj.schema,
+          table: obj.name,
+        });
+        setColumns((c) => ({ ...c, [key]: cols }));
+      } catch {
+        // ignore column error
+      } finally {
+        setLoading((l) => ({ ...l, [key]: false }));
+      }
+    }
+  };
+
+  const q = filter.trim().toLowerCase();
+
+  return (
+    <aside className="sidebar" style={{ width }}>
+      <div className="sidebar-header">
+        <span>Object Explorer</span>
+        <button
+          className="btn btn-ghost"
+          style={{ height: 22, padding: "0 6px" }}
+          onClick={onNewConnection}
+          title="New Connection"
+        >
+          <Plus size={14} />
+        </button>
+      </div>
+      <div className="sidebar-search">
+        <input
+          className="text-input"
+          placeholder="Filter tables, views, procs..."
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      </div>
+
+      <div className="sidebar-tree">
+        {connections.length === 0 && (
+          <div style={{ padding: 14, color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
+            No connections yet. Click <strong>+</strong> to add Fabric, SQL Server, Athena, Snowflake, or Databricks.
+          </div>
+        )}
+
+        {connections.map((conn) => {
+          const cKey = `conn:${conn.id}`;
+          const cOpen = !!expanded[cKey];
+          const dbs = databases[conn.id] || [];
+          return (
+            <div key={conn.id}>
+              <div
+                className={`tree-row ${activeConnectionId === conn.id ? "active" : ""}`}
+                onClick={() => toggleConn(conn)}
+              >
+                {cOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span className={`badge badge-${conn.engine}`}>
+                  {conn.engine === "sql_server"
+                    ? "SQL"
+                    : conn.engine === "databricks"
+                    ? "DBX"
+                    : conn.engine === "snowflake"
+                    ? "SNOW"
+                    : conn.engine}
+                </span>
+                <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {conn.name}
+                </span>
+                <span className="tree-actions" onClick={(e) => e.stopPropagation()}>
+                  <button className="mini-btn" title="Refresh" onClick={() => toggleConn(conn, true)}>
+                    <RefreshCw size={10} />
+                  </button>
+                  <button className="mini-btn" title="Edit" onClick={() => onEditConnection(conn)}>
+                    <Pencil size={10} />
+                  </button>
+                  <button className="mini-btn" title="Delete" onClick={() => onDeleteConnection(conn.id)}>
+                    <Trash2 size={10} />
+                  </button>
+                </span>
+              </div>
+
+              {loading[cKey] && (
+                <div style={{ padding: "4px 24px", fontSize: 11, color: "var(--text-muted)" }}>
+                  Connecting...
+                </div>
+              )}
+              {errors[cKey] && (
+                <div style={{ padding: "4px 24px", fontSize: 11, color: "var(--accent-red)", wordBreak: "break-word" }}>
+                  <div>{errors[cKey]}</div>
+                  {conn.engine === "athena" &&
+                    conn.auth_mode === "aws_profile" &&
+                    errors[cKey].toLowerCase().includes("sso") && (
+                      <button
+                        className="btn"
+                        style={{
+                          marginTop: 6,
+                          height: 24,
+                          fontSize: 11,
+                          borderColor: "rgba(249, 115, 22, 0.55)",
+                          color: "#fdba74",
+                        }}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          setLoading((l) => ({ ...l, [cKey]: true }));
+                          setErrors((er) => ({ ...er, [cKey]: "" }));
+                          try {
+                            await invoke<string>("aws_sso_login", {
+                              awsProfile: conn.aws_profile || "default",
+                            });
+                            await toggleConn(conn, true);
+                          } catch (err) {
+                            setErrors((er) => ({ ...er, [cKey]: String(err) }));
+                          } finally {
+                            setLoading((l) => ({ ...l, [cKey]: false }));
+                          }
+                        }}
+                      >
+                        Sign in with AWS SSO ({conn.aws_profile || "default"})
+                      </button>
+                    )}
+                </div>
+              )}
+
+              {cOpen &&
+                dbs.map((db) => {
+                  const dbKey = `db:${conn.id}:${db}`;
+                  const dbOpen = !!expanded[dbKey];
+                  const allObjs = (objects[dbKey] || []).filter(
+                    (o) => !q || `${o.schema}.${o.name}`.toLowerCase().includes(q)
+                  );
+
+                  const tableItems = allObjs.filter((o) => o.kind === "TABLE");
+                  const viewItems = allObjs.filter((o) => o.kind === "VIEW");
+                  const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
+                  const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
+
+                  const folders: FolderGroup[] = [
+                    { id: "tables", label: "Tables", color: "#60a5fa", items: tableItems },
+                    { id: "views", label: "Views", color: "#22d3ee", items: viewItems },
+                  ];
+                  if (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks")) {
+                    folders.push({
+                      id: "procs",
+                      label: "Stored Procedures",
+                      color: "#f97316",
+                      items: procItems,
+                    });
+                  }
+                  if (funcItems.length > 0 || conn.engine !== "athena") {
+                    folders.push({
+                      id: "funcs",
+                      label: "Functions",
+                      color: "#a78bfa",
+                      items: funcItems,
+                    });
+                  }
+
+                  return (
+                    <div key={dbKey} style={{ paddingLeft: 12 }}>
+                      <div
+                        className="tree-row"
+                        onClick={() => toggleDb(conn, db)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCtxMenu({ kind: "database", x: e.clientX, y: e.clientY, conn, db });
+                        }}
+                      >
+                        {dbOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <Database size={13} color="#38bdf8" />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{db}</span>
+                        {objects[dbKey] && <span className="tree-meta">{allObjs.length}</span>}
+                      </div>
+
+                      {loading[dbKey] && (
+                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--text-muted)" }}>
+                          Loading objects...
+                        </div>
+                      )}
+                      {errors[dbKey] && (
+                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--accent-red)" }}>
+                          {errors[dbKey]}
+                        </div>
+                      )}
+
+                      {dbOpen &&
+                        objects[dbKey] &&
+                        folders.map((folder) => {
+                          // Hide empty folders while actively filtering
+                          if (q && folder.items.length === 0) return null;
+                          const fKey = `folder:${dbKey}:${folder.id}`;
+                          // Auto-expand matching folders during search
+                          const fOpen = q ? folder.items.length > 0 : !!expanded[fKey];
+
+                          return (
+                            <div key={fKey} style={{ paddingLeft: 14 }}>
+                              <div className="tree-row" onClick={() => toggleKey(fKey)}>
+                                {fOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                {fOpen ? (
+                                  <FolderOpen size={13} color={folder.color} />
+                                ) : (
+                                  <Folder size={13} color={folder.color} />
+                                )}
+                                <span style={{ color: "#cbd5e1", fontWeight: 500 }}>
+                                  {folder.label}
+                                </span>
+                                <span className="tree-meta">{folder.items.length}</span>
+                              </div>
+
+                              {fOpen && folder.items.length === 0 && (
+                                <div
+                                  style={{
+                                    padding: "3px 28px",
+                                    fontSize: 11,
+                                    color: "var(--text-muted)",
+                                    fontStyle: "italic",
+                                  }}
+                                >
+                                  (none)
+                                </div>
+                              )}
+
+                              {fOpen &&
+                                folder.items.map((obj) => {
+                                  const oKey = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
+                                  const oOpen = !!expanded[oKey];
+                                  const cols = columns[oKey] || [];
+                                  const display =
+                                    conn.engine === "athena"
+                                      ? obj.name
+                                      : `${obj.schema}.${obj.name}`;
+                                  return (
+                                    <div key={oKey} style={{ paddingLeft: 14 }}>
+                                      <div
+                                        className="tree-row"
+                                        onClick={() => toggleObject(conn, db, obj)}
+                                        onContextMenu={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setCtxMenu({
+                                            kind: "object",
+                                            x: e.clientX,
+                                            y: e.clientY,
+                                            conn,
+                                            db,
+                                            obj,
+                                          });
+                                        }}
+                                      >
+                                        {obj.kind === "TABLE" || obj.kind === "VIEW" ? (
+                                          oOpen ? (
+                                            <ChevronDown size={12} />
+                                          ) : (
+                                            <ChevronRight size={12} />
+                                          )
+                                        ) : (
+                                          <span style={{ width: 12 }} />
+                                        )}
+                                        {obj.kind === "TABLE" && <Table2 size={13} color="#60a5fa" />}
+                                        {obj.kind === "VIEW" && <Eye size={13} color="#22d3ee" />}
+                                        {(obj.kind === "PROCEDURE" || obj.kind === "FUNCTION") && (
+                                          <Code2 size={13} color="#f97316" />
+                                        )}
+                                        <span
+                                          style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                                          title={display}
+                                        >
+                                          {display}
+                                        </span>
+                                        <span
+                                          className="tree-actions"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          {(obj.kind === "TABLE" || obj.kind === "VIEW") && (
+                                            <button
+                                              className="mini-btn"
+                                              title="Select Top 1000 Rows"
+                                              onClick={() => onSelectTop1000(conn, db, obj)}
+                                            >
+                                              Top
+                                            </button>
+                                          )}
+                                          <button
+                                            className="mini-btn"
+                                            title="Script as CREATE"
+                                            onClick={() => onScriptObject(conn, db, obj)}
+                                          >
+                                            DDL
+                                          </button>
+                                        </span>
+                                      </div>
+
+                                      {oOpen &&
+                                        cols.map((col) => (
+                                          <div
+                                            key={col.name}
+                                            className="tree-row"
+                                            style={{
+                                              paddingLeft: 26,
+                                              fontSize: 11,
+                                              color: "var(--text-secondary)",
+                                            }}
+                                          >
+                                            {col.is_primary_key ? (
+                                              <KeyRound size={11} color="#fbbf24" />
+                                            ) : (
+                                              <Columns3 size={11} color="#64748b" />
+                                            )}
+                                            <span>{col.name}</span>
+                                            <span className="tree-meta">{col.data_type}</span>
+                                          </div>
+                                        ))}
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  );
+                })}
+            </div>
+          );
+        })}
+      </div>
+
+      {ctxMenu && (
+        <div
+          className="ctx-menu"
+          style={{
+            left: Math.min(ctxMenu.x, window.innerWidth - 230),
+            top: Math.min(ctxMenu.y, window.innerHeight - 220),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {ctxMenu.kind === "database" ? (
+            <>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  onNewQueryInDb(ctxMenu.conn, ctxMenu.db);
+                  setCtxMenu(null);
+                }}
+              >
+                <Plus size={13} /> New Query in {ctxMenu.db}
+              </button>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  toggleDb(ctxMenu.conn, ctxMenu.db, true);
+                  setCtxMenu(null);
+                }}
+              >
+                <RefreshCw size={13} /> Refresh Objects
+              </button>
+            </>
+          ) : (
+            <>
+              {(ctxMenu.obj.kind === "TABLE" || ctxMenu.obj.kind === "VIEW") && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onSelectTop1000(ctxMenu.conn, ctxMenu.db, ctxMenu.obj);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Play size={13} /> Select Top 1000 Rows
+                </button>
+              )}
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  onScriptObject(ctxMenu.conn, ctxMenu.db, ctxMenu.obj, false);
+                  setCtxMenu(null);
+                }}
+              >
+                <FileCode2 size={13} />{" "}
+                {ctxMenu.obj.kind === "VIEW"
+                  ? "View Definition (CREATE)"
+                  : ctxMenu.obj.kind === "TABLE"
+                  ? "Script Table as CREATE"
+                  : "Script as CREATE"}
+              </button>
+              {ctxMenu.obj.kind !== "TABLE" &&
+                (ctxMenu.conn.engine === "fabric" || ctxMenu.conn.engine === "sql_server") && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onScriptObject(ctxMenu.conn, ctxMenu.db, ctxMenu.obj, true);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Code2 size={13} /> Script as CREATE OR ALTER
+                </button>
+              )}
+              {(ctxMenu.obj.kind === "TABLE" || ctxMenu.obj.kind === "VIEW") && (
+                <>
+                  <div className="ctx-sep" />
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      onCountRows(ctxMenu.conn, ctxMenu.db, ctxMenu.obj);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <Hash size={13} /> Count Rows
+                  </button>
+                </>
+              )}
+              <div className="ctx-sep" />
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  const qualified =
+                    ctxMenu.conn.engine === "athena"
+                      ? `"${ctxMenu.db}"."${ctxMenu.obj.name}"`
+                      : ctxMenu.conn.engine === "snowflake"
+                      ? `"${ctxMenu.db}"."${ctxMenu.obj.schema}"."${ctxMenu.obj.name}"`
+                      : ctxMenu.conn.engine === "databricks"
+                      ? ctxMenu.conn.catalog
+                        ? `\`${ctxMenu.conn.catalog}\`.\`${ctxMenu.db}\`.\`${ctxMenu.obj.name}\``
+                        : `\`${ctxMenu.db}\`.\`${ctxMenu.obj.name}\``
+                      : `[${ctxMenu.obj.schema}].[${ctxMenu.obj.name}]`;
+                  onCopyText(qualified, "object name");
+                  setCtxMenu(null);
+                }}
+              >
+                <Copy size={13} /> Copy Full Name
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+};

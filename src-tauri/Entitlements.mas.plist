@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Mandatory Mac App Store App Sandbox -->
+  <key>com.apple.security.app-sandbox</key>
+  <true/>
+  <!-- Outbound connections to Fabric, SQL Server, Athena, Snowflake, Databricks, Entra ID, AWS SSO -->
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <!-- Localhost 127.0.0.1 loopback callback for Entra ID PKCE & Snowflake External Browser SSO -->
+  <key>com.apple.security.network.server</key>
+  <true/>
+  <!-- User-selected files via native Open/Save dialogs for CSV / XLSX / Parquet Import & Export -->
+  <key>com.apple.security.files.user-selected.read-write</key>
+  <true/>
+</dict>
+</plist>

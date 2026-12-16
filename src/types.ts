@@ -1,0 +1,141 @@
+export type EngineKind = "fabric" | "sql_server" | "athena" | "snowflake" | "databricks";
+export type AuthMode =
+  | "entra_sso"
+  | "azure_cli"
+  | "sql_auth"
+  | "access_token"
+  | "aws_sso"
+  | "aws_profile"
+  | "aws_keys"
+  | "pat"
+  | "external_browser"
+  | "databricks_cli";
+
+export interface ConnectionProfile {
+  id: string;
+  name: string;
+  engine: EngineKind;
+  auth_mode: AuthMode;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+  access_token: string;
+  trust_server_certificate: boolean;
+  aws_profile: string;
+  aws_region: string;
+  catalog: string;
+  workgroup: string;
+  s3_output_location: string;
+  result_fetcher: string;
+  account: string;
+  warehouse: string;
+  role: string;
+  schema_name: string;
+  http_path: string;
+  tenant_id: string;
+  aws_sso_start_url: string;
+  aws_sso_region: string;
+  aws_sso_account_id: string;
+  aws_sso_role_name: string;
+}
+
+export interface ColumnDef {
+  name: string;
+  data_type: string;
+}
+
+export interface ResultSetGrid {
+  columns: ColumnDef[];
+  rows: (string | null)[][];
+  truncated: boolean;
+  total_rows_read: number;
+}
+
+export interface QueryMessage {
+  level: "info" | "warning" | "error";
+  text: string;
+  line: number | null;
+}
+
+export interface PlanOperator {
+  id: string;
+  physical_op: string;
+  logical_op: string;
+  estimated_cost_pct: number;
+  subtree_cost: number;
+  estimated_rows: number;
+  object_name: string | null;
+  children: PlanOperator[];
+}
+
+export interface QueryResultPayload {
+  result_sets: ResultSetGrid[];
+  messages: QueryMessage[];
+  execution_ms: number;
+  engine_ms: number | null;
+  data_scanned_bytes: number | null;
+  plan_xml: string | null;
+  plan_tree: PlanOperator | null;
+}
+
+export interface ObjectItem {
+  schema: string;
+  name: string;
+  kind: "TABLE" | "VIEW" | "PROCEDURE" | "FUNCTION";
+}
+
+export interface ColumnItem {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+  is_primary_key: boolean;
+}
+
+export interface ImportColumnSpec {
+  name: string;
+  inferred_sql_type: string;
+  nullable: boolean;
+}
+
+export interface ImportPreview {
+  file_path: string;
+  suggested_table: string;
+  columns: ImportColumnSpec[];
+  sample_rows: (string | null)[][];
+  total_rows: number;
+}
+
+export interface QueryTab {
+  id: string;
+  title: string;
+  connectionId: string | null;
+  database: string;
+  sql: string;
+  running: boolean;
+  result: QueryResultPayload | null;
+  error: string | null;
+  activeOutputTab: "results" | "messages" | "plan";
+  activeResultSetIdx: number;
+}
+
+export type ThemeMode = "dark" | "light" | "system";
+
+export interface AppSettings {
+  theme: ThemeMode;
+  editorFontSize: number;
+  maxRows: number;
+  wordWrap: boolean;
+  lineNumbers: boolean;
+  minimap: boolean;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: "dark",
+  editorFontSize: 13,
+  maxRows: 50000,
+  wordWrap: false,
+  lineNumbers: true,
+  minimap: false,
+};

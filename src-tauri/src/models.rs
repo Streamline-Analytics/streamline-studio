@@ -1,0 +1,163 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    Fabric,
+    SqlServer,
+    Athena,
+    Snowflake,
+    Databricks,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    EntraSso,
+    AzureCli,
+    SqlAuth,
+    AccessToken,
+    AwsSso,
+    AwsProfile,
+    AwsKeys,
+    Pat,
+    ExternalBrowser,
+    DatabricksCli,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineKind,
+    pub auth_mode: AuthMode,
+    // SQL Server / Fabric / Databricks / Snowflake host fields
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub database: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub trust_server_certificate: bool,
+    // Amazon Athena fields
+    #[serde(default)]
+    pub aws_profile: String,
+    #[serde(default)]
+    pub aws_region: String,
+    #[serde(default)]
+    pub catalog: String,
+    #[serde(default)]
+    pub workgroup: String,
+    #[serde(default)]
+    pub s3_output_location: String,
+    #[serde(default)]
+    pub result_fetcher: String,
+    // Snowflake & Databricks fields
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub warehouse: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub schema_name: String,
+    #[serde(default)]
+    pub http_path: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    // Native pure-Rust AWS IAM Identity Center (SSO) fields
+    #[serde(default)]
+    pub aws_sso_start_url: String,
+    #[serde(default)]
+    pub aws_sso_region: String,
+    #[serde(default)]
+    pub aws_sso_account_id: String,
+    #[serde(default)]
+    pub aws_sso_role_name: String,
+}
+
+fn default_port() -> u16 {
+    1433
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultSetGrid {
+    pub columns: Vec<ColumnDef>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+    pub total_rows_read: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryMessage {
+    pub level: String, // "info" | "warning" | "error"
+    pub text: String,
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanOperator {
+    pub id: String,
+    pub physical_op: String,
+    pub logical_op: String,
+    pub estimated_cost_pct: f64,
+    pub subtree_cost: f64,
+    pub estimated_rows: f64,
+    pub object_name: Option<String>,
+    pub children: Vec<PlanOperator>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryResultPayload {
+    pub result_sets: Vec<ResultSetGrid>,
+    pub messages: Vec<QueryMessage>,
+    pub execution_ms: u64,
+    pub engine_ms: Option<i64>,
+    pub data_scanned_bytes: Option<i64>,
+    pub plan_xml: Option<String>,
+    pub plan_tree: Option<PlanOperator>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectItem {
+    pub schema: String,
+    pub name: String,
+    pub kind: String, // "TABLE" | "VIEW" | "PROCEDURE" | "FUNCTION"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnItem {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub is_primary_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportColumnSpec {
+    pub name: String,
+    pub inferred_sql_type: String,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPreview {
+    pub file_path: String,
+    pub suggested_table: String,
+    pub columns: Vec<ImportColumnSpec>,
+    pub sample_rows: Vec<Vec<Option<String>>>,
+    pub total_rows: usize,
+}
