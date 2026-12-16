@@ -96,6 +96,13 @@ fn verify_athena_saved() {
         println!("   {}", l);
     }
     assert_eq!(pres.data_scanned_bytes.unwrap_or(0), 0, "EXPLAIN should scan 0 bytes");
+
+    let act = athena::list_activity(&profile).expect("athena list_activity failed");
+    println!(
+        "8. list_activity (Athena ListQueryExecutions + BatchGet): PASS ({} recent executions, latest={:?})",
+        act.len(),
+        act.first().map(|a| (&a.session_id, &a.status, &a.wait_type))
+    );
 }
 
 async fn verify_fabric_plan() {

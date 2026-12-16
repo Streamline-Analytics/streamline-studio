@@ -43,20 +43,31 @@ export const ActivityModal: React.FC<Props> = ({ profile, database, onClose, onT
     return () => clearInterval(t);
   }, [autoRefresh, load]);
 
-  const handleKill = async (spid: string) => {
-    if (!window.confirm(`Terminate session SPID ${spid} on ${profile.name}?`)) return;
+  const isMssql = profile.engine === "sql_server" || profile.engine === "fabric";
+
+  const handleKill = async (id: string) => {
+    const verb = isMssql ? `Terminate session SPID ${id}` : `Cancel query ${id}`;
+    if (!window.confirm(`${verb} on ${profile.name}?`)) return;
     try {
-      const msg = await invoke<string>("kill_session", { profile, sessionId: spid });
+      const msg = await invoke<string>("kill_session", { profile, sessionId: id });
       onToast(msg);
       await load();
     } catch (e) {
-      onToast(`Kill failed: ${e}`);
+      onToast(`Cancel failed: ${e}`);
     }
   };
 
-  const canKill = profile.engine === "sql_server" || profile.engine === "fabric";
+  const canTerminateRow = (s: ActiveSessionItem): boolean => {
+    if (isMssql) return Number(s.session_id) >= 50;
+    const st = s.status.toUpperCase();
+    return st === "RUNNING" || st === "QUEUED" || st === "PENDING" || st === "RESUMING_WAREHOUSE";
+  };
+
   const visible = onlyActive
-    ? sessions.filter((s) => s.status.toLowerCase() !== "sleeping" || s.sql_text.length > 0)
+    ? sessions.filter((s) => {
+        const st = s.status.toLowerCase();
+        return st !== "sleeping" && st !== "succeeded" && st !== "finished" && st !== "success" && st !== "failed" && st !== "cancelled" && st !== "canceled";
+      })
     : sessions;
 
   return (
@@ -116,38 +127,40 @@ export const ActivityModal: React.FC<Props> = ({ profile, database, onClose, onT
             <table className="data-grid">
               <thead>
                 <tr>
-                  <th>ID / SPID</th>
+                  <th>{isMssql ? "SPID" : "Query ID"}</th>
                   <th>Status</th>
-                  <th>Login</th>
-                  <th>Database</th>
-                  <th>Command</th>
-                  <th>Wait</th>
-                  <th>Blocked By</th>
-                  <th>CPU (ms)</th>
+                  <th>{profile.engine === "athena" ? "Workgroup" : "User / Login"}</th>
+                  <th>{profile.engine === "databricks" ? "Warehouse" : "Database"}</th>
+                  <th>Type / Cmd</th>
+                  <th>{isMssql ? "Wait" : "Stats"}</th>
+                  {isMssql && <th>Blocked By</th>}
+                  <th>{isMssql ? "CPU (ms)" : "Engine (ms)"}</th>
                   <th>Elapsed (ms)</th>
                   <th>SQL Text</th>
-                  {canKill && <th>Action</th>}
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {visible.length === 0 ? (
                   <tr>
-                    <td colSpan={canKill ? 11 : 10} style={{ textAlign: "center", padding: 16, color: "var(--text-muted)" }}>
-                      {loading ? "Querying live sessions..." : "No active sessions returned."}
+                    <td colSpan={isMssql ? 11 : 10} style={{ textAlign: "center", padding: 16, color: "var(--text-muted)" }}>
+                      {loading ? "Querying live activity..." : "No matching sessions or queries."}
                     </td>
                   </tr>
                 ) : (
                   visible.map((s, idx) => (
                     <tr key={`${s.session_id}-${idx}`}>
-                      <td style={{ fontWeight: 700 }}>{s.session_id}</td>
+                      <td style={{ fontWeight: 700, maxWidth: 160 }} title={s.session_id}>{s.session_id}</td>
                       <td>
                         <span
                           style={{
                             color:
-                              s.status.toLowerCase() === "running" || s.status.toLowerCase() === "success"
+                              ["running", "succeeded", "finished", "success"].includes(s.status.toLowerCase())
                                 ? "var(--accent-green)"
-                                : s.status.toLowerCase() === "suspended"
+                                : ["suspended", "queued", "pending"].includes(s.status.toLowerCase())
                                 ? "var(--accent-warn)"
+                                : ["failed", "cancelled", "canceled"].includes(s.status.toLowerCase())
+                                ? "var(--accent-red)"
                                 : "var(--text-secondary)",
                             fontWeight: 600,
                           }}
@@ -159,28 +172,30 @@ export const ActivityModal: React.FC<Props> = ({ profile, database, onClose, onT
                       <td>{s.database_name}</td>
                       <td>{s.command}</td>
                       <td>{s.wait_type}</td>
-                      <td style={{ color: s.blocking_session_id ? "var(--accent-red)" : undefined, fontWeight: s.blocking_session_id ? 700 : undefined }}>
-                        {s.blocking_session_id || "-"}
-                      </td>
+                      {isMssql && (
+                        <td style={{ color: s.blocking_session_id ? "var(--accent-red)" : undefined, fontWeight: s.blocking_session_id ? 700 : undefined }}>
+                          {s.blocking_session_id || "-"}
+                        </td>
+                      )}
                       <td>{s.cpu_ms.toLocaleString()}</td>
                       <td>{s.elapsed_ms.toLocaleString()}</td>
                       <td title={s.sql_text} style={{ maxWidth: 280 }}>
                         {s.sql_text || <span className="null-pill">idle</span>}
                       </td>
-                      {canKill && (
-                        <td>
-                          {Number(s.session_id) >= 50 && (
-                            <button
-                              className="mini-btn"
-                              style={{ color: "var(--accent-red)", borderColor: "rgba(248,113,113,0.4)" }}
-                              title={`KILL ${s.session_id}`}
-                              onClick={() => void handleKill(s.session_id)}
-                            >
-                              <Skull size={11} /> Kill
-                            </button>
-                          )}
-                        </td>
-                      )}
+                      <td>
+                        {canTerminateRow(s) ? (
+                          <button
+                            className="mini-btn"
+                            style={{ color: "var(--accent-red)", borderColor: "rgba(248,113,113,0.4)" }}
+                            title={isMssql ? `KILL ${s.session_id}` : `Cancel ${s.session_id}`}
+                            onClick={() => void handleKill(s.session_id)}
+                          >
+                            <Skull size={11} /> {isMssql ? "Kill" : "Cancel"}
+                          </button>
+                        ) : (
+                          <span style={{ color: "var(--text-muted)" }}>—</span>
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}

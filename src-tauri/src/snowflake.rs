@@ -797,8 +797,7 @@ pub async fn execute_query(
     actual_plan: bool,
 ) -> Result<QueryResultPayload, String> {
     let t0 = Instant::now();
-    let want_plan = estimated_plan || actual_plan;
-    let effective_sql = if want_plan {
+    let effective_sql = if estimated_plan {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
             trimmed.to_string()
@@ -809,12 +808,12 @@ pub async fn execute_query(
         sql.to_string()
     };
 
-    let fetch_cap = if want_plan { 100_000 } else { max_rows };
+    let fetch_cap = if estimated_plan { 100_000 } else { max_rows };
     let (columns, rows, truncated, total_read, qid) =
         run_statement(profile, database, &effective_sql, fetch_cap).await?;
     let elapsed = t0.elapsed().as_millis() as u64;
 
-    if want_plan {
+    if estimated_plan {
         let joined: String = rows
             .iter()
             .filter_map(|r| r.first().and_then(|c| c.as_deref()))
@@ -850,6 +849,45 @@ pub async fn execute_query(
         });
     }
 
+    // Actual Execution Plan: query GET_QUERY_OPERATOR_STATS for the just-executed query ID
+    let mut plan_xml: Option<String> = None;
+    let mut plan_tree: Option<PlanOperator> = None;
+    let mut plan_mode: Option<String> = None;
+    if actual_plan && !qid.is_empty() {
+        let stats_sql = format!(
+            "SELECT OPERATOR_ID, PARENT_OPERATORS, OPERATOR_TYPE, OPERATOR_ATTRIBUTES, EXECUTION_TIME_BREAKDOWN, OPERATOR_STATISTICS \
+             FROM TABLE(GET_QUERY_OPERATOR_STATS('{}'))",
+            escape_sql_str(&qid)
+        );
+        if let Ok((_, stat_rows, _, _, _)) = run_statement(profile, database, &stats_sql, 5000).await {
+            if let Some((tree, raw_json)) = parse_snowflake_operator_stats(&stat_rows, elapsed as f64) {
+                plan_tree = Some(tree);
+                plan_xml = Some(raw_json);
+                plan_mode = Some("actual".to_string());
+            }
+        }
+        // Fallback to EXPLAIN USING JSON if GET_QUERY_OPERATOR_STATS is unavailable on the role
+        if plan_tree.is_none() {
+            let trimmed = sql.trim().trim_end_matches(';').trim();
+            if let Ok((_, erows, _, _, _)) =
+                run_statement(profile, database, &format!("EXPLAIN USING JSON {}", trimmed), 100_000).await
+            {
+                let joined: String = erows
+                    .iter()
+                    .filter_map(|r| r.first().and_then(|c| c.as_deref()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let raw = match (joined.find('{'), joined.rfind('}')) {
+                    (Some(s), Some(e)) if e >= s => joined[s..=e].to_string(),
+                    _ => joined,
+                };
+                plan_tree = parse_snowflake_explain_json(&raw);
+                plan_xml = if raw.trim().is_empty() { None } else { Some(raw) };
+                plan_mode = Some("estimated".to_string());
+            }
+        }
+    }
+
     let messages = vec![
         QueryMessage {
             level: "info".to_string(),
@@ -883,11 +921,29 @@ pub async fn execute_query(
         execution_ms: elapsed,
         engine_ms: Some(elapsed as i64),
         data_scanned_bytes: None,
-        plan_xml: None,
-        plan_tree: None,
-        plan_mode: None,
+        plan_xml,
+        plan_tree,
+        plan_mode,
         missing_indexes: Vec::new(),
     })
+}
+
+pub async fn kill_session(profile: &ConnectionProfile, query_id: &str) -> Result<String, String> {
+    let qid = query_id.trim();
+    if qid.is_empty()
+        || qid.len() > 128
+        || !qid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Invalid Snowflake Query ID.".into());
+    }
+    let _ = run_statement(
+        profile,
+        None,
+        &format!("SELECT SYSTEM$CANCEL_QUERY('{}')", qid),
+        10,
+    )
+    .await?;
+    Ok(format!("Cancelled Snowflake query {}", qid))
 }
 
 pub async fn list_activity(profile: &ConnectionProfile) -> Result<Vec<ActiveSessionItem>, String> {
@@ -1035,6 +1091,140 @@ pub fn parse_snowflake_explain_json(raw: &str) -> Option<PlanOperator> {
     build_node(root, &by_id, &children_map, total_bytes, &mut visited)
 }
 
+/// Parse rows returned by Snowflake `TABLE(GET_QUERY_OPERATOR_STATS('<qid>'))` into an actual execution tree.
+pub fn parse_snowflake_operator_stats(
+    rows: &[Vec<Option<String>>],
+    total_elapsed_ms: f64,
+) -> Option<(PlanOperator, String)> {
+    if rows.is_empty() {
+        return None;
+    }
+    struct RawOp {
+        id: i64,
+        op_type: String,
+        object_name: Option<String>,
+        overall_pct: f64,
+        output_rows: Option<f64>,
+    }
+
+    let mut by_id: HashMap<i64, RawOp> = HashMap::new();
+    let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut root_id: Option<i64> = None;
+    let mut raw_records: Vec<Value> = Vec::new();
+
+    for r in rows {
+        let id = r.first().and_then(|c| c.as_deref()).and_then(|s| s.parse::<i64>().ok())?;
+        let parents_raw = r.get(1).and_then(|c| c.as_deref()).unwrap_or("[]");
+        let parents: Vec<i64> = serde_json::from_str::<Vec<i64>>(parents_raw).unwrap_or_default();
+        let op_type = r
+            .get(2)
+            .and_then(|c| c.clone())
+            .unwrap_or_else(|| "Operator".into());
+        let attrs_val: Value = r
+            .get(3)
+            .and_then(|c| c.as_deref())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let time_val: Value = r
+            .get(4)
+            .and_then(|c| c.as_deref())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let stats_val: Value = r
+            .get(5)
+            .and_then(|c| c.as_deref())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+
+        let object_name = attrs_val
+            .get("table_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let overall_pct = time_val
+            .get("overall_percentage")
+            .and_then(|v| v.as_f64())
+            .map(|p| (p * 100.0).clamp(0.0, 100.0))
+            .unwrap_or(0.0);
+        let output_rows = stats_val
+            .pointer("/io/rows_produced")
+            .or_else(|| stats_val.get("output_rows"))
+            .and_then(|v| v.as_f64());
+
+        if parents.is_empty() && root_id.is_none() {
+            root_id = Some(id);
+        }
+        for p in &parents {
+            children_map.entry(*p).or_default().push(id);
+        }
+
+        raw_records.push(json!({
+            "operator_id": id,
+            "parent_operators": parents,
+            "operator_type": op_type,
+            "attributes": attrs_val,
+            "execution_time_breakdown": time_val,
+            "operator_statistics": stats_val,
+        }));
+
+        by_id.insert(
+            id,
+            RawOp {
+                id,
+                op_type,
+                object_name,
+                overall_pct,
+                output_rows,
+            },
+        );
+    }
+
+    let root = root_id.or_else(|| by_id.keys().copied().min())?;
+
+    fn build(
+        id: i64,
+        by_id: &HashMap<i64, RawOp>,
+        children_map: &HashMap<i64, Vec<i64>>,
+        total_elapsed_ms: f64,
+        visited: &mut HashSet<i64>,
+    ) -> Option<PlanOperator> {
+        if !visited.insert(id) {
+            return None;
+        }
+        let op = by_id.get(&id)?;
+        let mut children = Vec::new();
+        if let Some(cids) = children_map.get(&id) {
+            for &cid in cids {
+                if let Some(ch) = build(cid, by_id, children_map, total_elapsed_ms, visited) {
+                    children.push(ch);
+                }
+            }
+        }
+        let est_ms = if total_elapsed_ms > 0.0 && op.overall_pct > 0.0 {
+            Some(total_elapsed_ms * (op.overall_pct / 100.0))
+        } else {
+            None
+        };
+        Some(PlanOperator {
+            id: op.id.to_string(),
+            physical_op: op.op_type.clone(),
+            logical_op: op.op_type.clone(),
+            estimated_cost_pct: op.overall_pct,
+            subtree_cost: op.overall_pct,
+            estimated_rows: op.output_rows.unwrap_or(0.0),
+            actual_rows: op.output_rows,
+            actual_elapsed_ms: est_ms,
+            actual_cpu_ms: None,
+            object_name: op.object_name.clone(),
+            children,
+        })
+    }
+
+    let mut visited = HashSet::new();
+    let tree = build(root, &by_id, &children_map, total_elapsed_ms, &mut visited)?;
+    let raw_json = serde_json::to_string_pretty(&json!({ "operator_stats": raw_records })).ok()?;
+    Some((tree, raw_json))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,6 +1251,36 @@ mod tests {
         assert!((join.children[0].estimated_cost_pct - 80.0).abs() < 0.1);
         assert_eq!(join.children[1].object_name.as_deref(), Some("PROD.SILVER.CUSTOMERS"));
         assert!((join.children[1].estimated_cost_pct - 20.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn parses_snowflake_actual_operator_stats() {
+        let rows = vec![
+            vec![
+                Some("0".into()),
+                Some("[]".into()),
+                Some("Result".into()),
+                Some("{}".into()),
+                Some(r#"{"overall_percentage": 0.1}"#.into()),
+                Some(r#"{"output_rows": 42}"#.into()),
+            ],
+            vec![
+                Some("1".into()),
+                Some("[0]".into()),
+                Some("TableScan".into()),
+                Some(r#"{"table_name": "PROD.SILVER.ORDERS"}"#.into()),
+                Some(r#"{"overall_percentage": 0.9}"#.into()),
+                Some(r#"{"output_rows": 4200}"#.into()),
+            ],
+        ];
+        let (tree, raw) = parse_snowflake_operator_stats(&rows, 500.0).expect("should parse stats");
+        assert_eq!(tree.physical_op, "Result");
+        assert_eq!(tree.actual_rows, Some(42.0));
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].object_name.as_deref(), Some("PROD.SILVER.ORDERS"));
+        assert_eq!(tree.children[0].actual_rows, Some(4200.0));
+        assert!((tree.children[0].estimated_cost_pct - 90.0).abs() < 0.1);
+        assert!(raw.contains("PROD.SILVER.ORDERS"));
     }
 
     #[tokio::test]

@@ -386,12 +386,10 @@ async fn list_activity(
             mssql::list_activity(&profile, database.as_deref()).await
         }
         EngineKind::Snowflake => snowflake::list_activity(&profile).await,
-        EngineKind::Athena => Err(
-            "Activity Monitor supports SQL Server, Microsoft Fabric, and Snowflake. Use AWS Console for Athena query history.".into(),
-        ),
-        EngineKind::Databricks => Err(
-            "Activity Monitor supports SQL Server, Microsoft Fabric, and Snowflake. Use Databricks SQL Query History for warehouse runs.".into(),
-        ),
+        EngineKind::Databricks => databricks::list_activity(&profile).await,
+        EngineKind::Athena => tokio::task::spawn_blocking(move || athena::list_activity(&profile))
+            .await
+            .map_err(|e| format!("Athena activity task panicked: {}", e))?,
     }
 }
 
@@ -399,7 +397,13 @@ async fn list_activity(
 async fn kill_session(profile: ConnectionProfile, session_id: String) -> Result<String, String> {
     match profile.engine {
         EngineKind::Fabric | EngineKind::SqlServer => mssql::kill_session(&profile, &session_id).await,
-        _ => Err("Session termination (KILL SPID) is supported on SQL Server and Microsoft Fabric.".into()),
+        EngineKind::Snowflake => snowflake::kill_session(&profile, &session_id).await,
+        EngineKind::Databricks => databricks::kill_session(&profile, &session_id).await,
+        EngineKind::Athena => {
+            tokio::task::spawn_blocking(move || athena::kill_session(&profile, &session_id))
+                .await
+                .map_err(|e| format!("Athena stop query task panicked: {}", e))?
+        }
     }
 }
 

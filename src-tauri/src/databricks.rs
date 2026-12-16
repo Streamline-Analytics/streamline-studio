@@ -744,6 +744,102 @@ pub fn parse_spark_explain_formatted(raw: &str) -> Option<PlanOperator> {
     build_subtree(&tree_lines, &mut idx, -1)
 }
 
+/// Live Activity Monitor for Databricks SQL Warehouses (`/api/2.0/sql/history/queries`).
+pub async fn list_activity(profile: &ConnectionProfile) -> Result<Vec<ActiveSessionItem>, String> {
+    let base_url = normalize_base_url(&profile.host)?;
+    let token = resolve_bearer_token(profile, &base_url).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let mut url = format!("{}/api/2.0/sql/history/queries?max_results=50", base_url);
+    if let Ok(wh) = extract_warehouse_id(profile) {
+        url.push_str(&format!("&filter_by.warehouse_ids={}", wh));
+    }
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("Databricks Query History request failed: {}", e))?;
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Databricks history JSON (HTTP {}): {}", status, e))?;
+    if !status.is_success() {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Databricks history API error");
+        return Err(format!("Databricks HTTP {}: {}", status.as_u16(), msg));
+    }
+
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("res").and_then(|v| v.as_array()) {
+        for q in arr {
+            let s = |k: &str| {
+                q.get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let dur = q.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+            let rows_prod = q.get("rows_produced").and_then(|v| v.as_i64()).unwrap_or(0);
+            items.push(ActiveSessionItem {
+                session_id: s("query_id"),
+                status: s("status"),
+                login_name: s("user_name"),
+                database_name: s("warehouse_id"),
+                command: s("statement_type"),
+                wait_type: if rows_prod > 0 {
+                    format!("{} rows", rows_prod)
+                } else {
+                    String::new()
+                },
+                blocking_session_id: String::new(),
+                cpu_ms: dur,
+                elapsed_ms: dur,
+                sql_text: s("query_text"),
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// Cancel a running Databricks SQL statement (`POST /api/2.0/sql/statements/{id}/cancel`).
+pub async fn kill_session(profile: &ConnectionProfile, statement_id: &str) -> Result<String, String> {
+    let sid = statement_id.trim();
+    if sid.is_empty()
+        || sid.len() > 128
+        || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Invalid Databricks Statement ID.".into());
+    }
+    let base_url = normalize_base_url(&profile.host)?;
+    let token = resolve_bearer_token(profile, &base_url).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let url = format!("{}/api/2.0/sql/statements/{}/cancel", base_url, sid);
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("Databricks cancel request failed: {}", e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Databricks cancel HTTP {}: {}", status.as_u16(), body));
+    }
+    Ok(format!("Cancelled Databricks statement {}", sid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +953,82 @@ Output [2]: [id#1, total#2]";
         assert_eq!(res.result_sets[0].rows.len(), 2);
         assert_eq!(res.result_sets[0].rows[0][1].as_deref(), Some("AcmeCorp"));
         assert_eq!(res.result_sets[0].rows[1][1].as_deref(), Some("Streamline"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mock_databricks_activity_monitor_and_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = if step == 0 {
+                    json!({
+                        "res": [{
+                            "query_id": "stmt-999",
+                            "status": "RUNNING",
+                            "user_name": "analyst@example.com",
+                            "warehouse_id": "wh12345",
+                            "statement_type": "SELECT",
+                            "duration": 1240,
+                            "rows_produced": 500,
+                            "query_text": "SELECT * FROM main.silver.orders"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let profile = ConnectionProfile {
+            id: "dbx-act".into(),
+            name: "Mock DBX".into(),
+            engine: EngineKind::Databricks,
+            auth_mode: AuthMode::Pat,
+            host: format!("http://{}", addr),
+            port: 443,
+            database: "silver".into(),
+            username: String::new(),
+            password: String::new(),
+            access_token: "dapi-mock".into(),
+            trust_server_certificate: false,
+            aws_profile: String::new(),
+            aws_region: String::new(),
+            catalog: "main".into(),
+            workgroup: String::new(),
+            s3_output_location: String::new(),
+            result_fetcher: String::new(),
+            account: String::new(),
+            warehouse: "wh12345".into(),
+            role: String::new(),
+            schema_name: String::new(),
+            http_path: String::new(),
+            tenant_id: String::new(),
+            aws_sso_start_url: String::new(),
+            aws_sso_region: String::new(),
+            aws_sso_account_id: String::new(),
+            aws_sso_role_name: String::new(),
+        };
+
+        let items = list_activity(&profile).await.expect("list_activity should succeed");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].session_id, "stmt-999");
+        assert_eq!(items[0].status, "RUNNING");
+
+        let msg = kill_session(&profile, "stmt-999").await.expect("cancel should succeed");
+        assert!(msg.contains("stmt-999"));
         server.await.unwrap();
     }
 }

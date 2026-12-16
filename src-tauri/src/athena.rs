@@ -584,6 +584,154 @@ pub fn parse_athena_plan_json(raw: &str) -> Option<PlanOperator> {
     Some(tree)
 }
 
+fn post_athena_rpc(
+    client: &AthenaClient,
+    target: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let host = format!("athena.{}.amazonaws.com", client.config.region);
+    let url = format!("https://{}/", host);
+    let content_type = "application/x-amz-json-1.1";
+    let payload = serde_json::to_vec(body)
+        .map_err(|e| format!("Failed serializing Athena RPC body: {}", e))?;
+
+    let signed = athena_odbc::sigv4::sign_request(
+        &client.creds,
+        "POST",
+        &host,
+        "/",
+        "",
+        &client.config.region,
+        "athena",
+        &[("content-type", content_type), ("x-amz-target", target)],
+        &payload,
+    );
+
+    let mut req = client
+        .http
+        .post(&url)
+        .header("host", &host)
+        .header("content-type", content_type)
+        .header("x-amz-target", target)
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.payload_hash)
+        .header("authorization", &signed.authorization)
+        .body(payload);
+    if let Some(ref tok) = signed.session_token {
+        req = req.header("x-amz-security-token", tok);
+    }
+
+    let resp = req
+        .send()
+        .map_err(|e| format!("Athena RPC {} failed: {}", target, e))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("Invalid JSON from {} (HTTP {}): {}", target, status, e))?;
+    if !status.is_success() {
+        let msg = val
+            .get("Message")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Athena API error");
+        return Err(format!("Athena {} HTTP {}: {}", target, status.as_u16(), msg));
+    }
+    Ok(val)
+}
+
+/// Live Activity Monitor for Amazon Athena (`ListQueryExecutions` + `BatchGetQueryExecution`).
+pub fn list_activity(profile: &ConnectionProfile) -> Result<Vec<ActiveSessionItem>, String> {
+    let cfg = build_config(profile, None)?;
+    let client = AthenaClient::connect(cfg)?;
+
+    let mut list_body = serde_json::json!({ "MaxResults": 30 });
+    if let Some(ref wg) = client.config.workgroup {
+        if !wg.trim().is_empty() {
+            list_body["WorkGroup"] = serde_json::json!(wg.trim());
+        }
+    }
+    let list_val = post_athena_rpc(&client, "AmazonAthena.ListQueryExecutions", &list_body)?;
+    let ids: Vec<String> = list_val
+        .get("QueryExecutionIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let batch_val = post_athena_rpc(
+        &client,
+        "AmazonAthena.BatchGetQueryExecution",
+        &serde_json::json!({ "QueryExecutionIds": ids }),
+    )?;
+
+    let mut items = Vec::new();
+    if let Some(arr) = batch_val.get("QueryExecutions").and_then(|v| v.as_array()) {
+        for qe in arr {
+            let qid = qe.get("QueryExecutionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let state = qe.pointer("/Status/State").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let wg = qe.get("WorkGroup").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let db = qe
+                .pointer("/QueryExecutionContext/Database")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stmt_type = qe.get("StatementType").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let scanned = qe
+                .pointer("/Statistics/DataScannedInBytes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let engine_ms = qe
+                .pointer("/Statistics/EngineExecutionTimeInMillis")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let total_ms = qe
+                .pointer("/Statistics/TotalExecutionTimeInMillis")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(engine_ms);
+            let sql = qe.get("Query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let scanned_label = if scanned > 0 {
+                format!("{:.2} MB scanned", scanned as f64 / (1024.0 * 1024.0))
+            } else {
+                "0 MB scanned".to_string()
+            };
+            items.push(ActiveSessionItem {
+                session_id: qid,
+                status: state,
+                login_name: wg,
+                database_name: db,
+                command: stmt_type,
+                wait_type: scanned_label,
+                blocking_session_id: String::new(),
+                cpu_ms: engine_ms,
+                elapsed_ms: total_ms,
+                sql_text: sql,
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// Stop a running/queued Amazon Athena query execution (`StopQueryExecution`).
+pub fn kill_session(profile: &ConnectionProfile, query_execution_id: &str) -> Result<String, String> {
+    let qid = query_execution_id.trim();
+    if qid.is_empty()
+        || qid.len() > 128
+        || !qid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Invalid Athena QueryExecutionId.".into());
+    }
+    let cfg = build_config(profile, None)?;
+    let client = AthenaClient::connect(cfg)?;
+    client.stop_query_execution(qid)?;
+    Ok(format!("Stopped Athena query {}", qid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

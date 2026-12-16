@@ -719,7 +719,7 @@ export const App: React.FC = () => {
                   : activeConn.engine === "databricks"
                   ? "Cost Execution Plan (EXPLAIN COST)"
                   : activeConn.engine === "snowflake"
-                  ? "Execution Plan (EXPLAIN USING JSON)"
+                  ? "Actual Execution Plan (runs query + GET_QUERY_OPERATOR_STATS)"
                   : "Actual Execution Plan (SET STATISTICS XML ON — real row counts & missing index hints)"
               }
             >
