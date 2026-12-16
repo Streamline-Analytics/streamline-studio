@@ -1335,11 +1335,12 @@ html, body, #root {
 /* Power-User Tools Styles (v0.5.0) */
 .profiler-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 10px;
   max-height: 66vh;
   overflow-y: auto;
-  padding-right: 4px;
+  overflow-x: hidden;
+  padding-right: 8px;
 }
 
 .profiler-card {
@@ -1350,6 +1351,8 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .profiler-card-head {
@@ -1357,6 +1360,15 @@ html, body, #root {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.profiler-card-head > strong,
+.profiler-card-head > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .profiler-type {
@@ -1366,6 +1378,7 @@ html, body, #root {
   background: var(--bg-elevated);
   padding: 1px 5px;
   border-radius: 4px;
+  flex-shrink: 0;
 }
 
 .profiler-bar-wrap {
@@ -1450,6 +1463,8 @@ html, body, #root {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .diff-summary-bar {
@@ -1477,8 +1492,10 @@ html, body, #root {
 
 .er-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 
 .er-card {
@@ -1486,6 +1503,9 @@ html, body, #root {
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   overflow: hidden;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .er-card-view {
@@ -1499,6 +1519,25 @@ html, body, #root {
   padding: 6px 9px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.er-card-head > svg {
+  flex-shrink: 0;
+}
+
+.er-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.er-card-head .tree-meta {
+  flex-shrink: 0;
 }
 
 .er-cols {
@@ -1506,14 +1545,42 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
 }
 
 .er-col-row {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
   font-size: 11px;
   font-family: var(--font-mono);
+  min-width: 0;
+}
+
+.er-col-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.er-col-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.er-col-type {
+  color: var(--text-muted);
+  font-size: 10px;
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .er-edge-pill {

@@ -104,7 +104,7 @@ export const DiagramModal: React.FC<Props> = ({ profile, database, onToast, onCl
         {error && <div className="msg-error" style={{ padding: 12 }}>{error}</div>}
 
         {!loading && graph && mode === "visual" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "62vh", overflow: "auto" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "62vh", overflowY: "auto", overflowX: "hidden", paddingRight: 8 }}>
             {graph.edges.length > 0 && (
               <div className="diff-side-box">
                 <div className="settings-section-title" style={{ marginBottom: 6 }}>
@@ -123,23 +123,23 @@ export const DiagramModal: React.FC<Props> = ({ profile, database, onToast, onCl
             <div className="er-grid">
               {graph.nodes.map((n) => (
                 <div key={n.id} className={`er-card ${n.kind === "VIEW" ? "er-card-view" : ""}`}>
-                  <div className="er-card-head">
+                  <div className="er-card-head" title={`${n.id} (${n.kind})`}>
                     {n.kind === "VIEW" ? (
                       <Eye size={12} color="var(--accent-fabric)" />
                     ) : (
                       <Table2 size={12} color="var(--accent-sql)" />
                     )}
-                    <strong style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{n.id}</strong>
+                    <strong className="er-card-title">{n.id}</strong>
                     <span className="tree-meta">{n.kind}</span>
                   </div>
                   <div className="er-cols">
                     {n.columns.slice(0, 14).map((c) => (
                       <div key={c.name} className="er-col-row">
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          {c.is_primary_key && <KeyRound size={10} color="var(--accent-warn)" />}
-                          {c.name}
+                        <span className="er-col-name" title={c.name}>
+                          {c.is_primary_key && <KeyRound size={10} color="var(--accent-warn)" style={{ flexShrink: 0 }} />}
+                          <span>{c.name}</span>
                         </span>
-                        <span style={{ color: "var(--text-muted)", fontSize: 10 }}>{c.data_type}</span>
+                        <span className="er-col-type" title={c.data_type}>{c.data_type}</span>
                       </div>
                     ))}
                     {n.columns.length > 14 && (
