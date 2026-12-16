@@ -232,10 +232,13 @@ export const DiagramModal: React.FC<Props> = ({
         </div>
 
         {loading && (
-          <div style={{ padding: 24, color: "var(--text-muted)" }}>
-            {focusObject
-              ? `Tracing lineage and relationships for ${focusObject}...`
-              : "Inspecting tables, columns & view definitions..."}
+          <div style={{ padding: 24, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 8 }}>
+            <RefreshCw size={14} className="ai-spin" />
+            <span>
+              {focusObject
+                ? `Tracing lineage and relationships for ${focusObject}...`
+                : "Inspecting tables, columns & view definitions (cloud catalogs may take a few seconds)..."}
+            </span>
           </div>
         )}
         {error && <div className="msg-error" style={{ padding: 12 }}>{error}</div>}

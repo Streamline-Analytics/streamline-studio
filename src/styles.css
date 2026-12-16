@@ -1466,7 +1466,7 @@ html, body, #root {
   border-radius: 8px;
   padding: 10px 12px;
   min-width: 0;
-  overflow: hidden;
+  flex-shrink: 0;
 }
 
 .diff-summary-bar {
@@ -1499,6 +1499,7 @@ html, body, #root {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+  flex-shrink: 0;
 }
 
 .er-card {
