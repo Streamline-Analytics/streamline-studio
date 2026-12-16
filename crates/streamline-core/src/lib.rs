@@ -12,6 +12,7 @@ pub mod io_transfer;
 pub mod models;
 pub mod mssql;
 pub mod mysql;
+pub mod platform;
 pub mod postgres;
 pub mod power_tools;
 pub mod snowflake;

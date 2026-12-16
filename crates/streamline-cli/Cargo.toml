@@ -1,6 +1,6 @@
 [package]
 name = "streamline-cli"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 description = "Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar engine (12 native SQL engines)"
 license = "MIT"

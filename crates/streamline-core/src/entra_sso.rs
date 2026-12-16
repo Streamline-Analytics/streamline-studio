@@ -69,22 +69,7 @@ pub fn generate_pkce_pair() -> (String, String) {
 }
 
 fn open_system_browser(url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|_| "Invalid SSO URL".to_string())?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("login.microsoftonline.com") {
-        return Err("Refusing to open non-Microsoft HTTPS sign-in URL.".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(parsed.as_str()).spawn();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", parsed.as_str()])
-        .spawn();
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let status = std::process::Command::new("xdg-open").arg(parsed.as_str()).spawn();
-
-    status
-        .map(|_| ())
-        .map_err(|e| format!("Failed opening browser for Microsoft sign-in: {}", e))
+    crate::platform::open_https_url(url, Some("login.microsoftonline.com"))
 }
 
 async fn exchange_token_endpoint(

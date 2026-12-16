@@ -187,10 +187,10 @@ fn refresh_azure_token() -> Result<String, String> {
 #[tauri::command]
 async fn azure_cli_login() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
-        let candidates = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az", "/usr/bin/az"];
+        let candidates = platform::cli_candidates("az");
         let mut last_err = String::new();
-        for bin in candidates {
-            match std::process::Command::new(bin).args(["login"]).output() {
+        for bin in &candidates {
+            match platform::run_cli_output(bin, &["login"]) {
                 Ok(out) if out.status.success() => {
                     mssql::clear_azure_token_cache();
                     let _ = mssql::fetch_azure_cli_token();
@@ -254,18 +254,10 @@ async fn aws_sso_login(aws_profile: String) -> Result<String, String> {
         return Err("Invalid AWS profile name.".to_string());
     }
     tokio::task::spawn_blocking(move || {
-        let candidates = [
-            "aws",
-            "/opt/homebrew/bin/aws",
-            "/usr/local/bin/aws",
-            "/usr/bin/aws",
-        ];
+        let candidates = platform::cli_candidates("aws");
         let mut last_err = String::new();
-        for bin in candidates {
-            match std::process::Command::new(bin)
-                .args(["sso", "login", "--profile", &profile])
-                .output()
-            {
+        for bin in &candidates {
+            match platform::run_cli_output(bin, &["sso", "login", "--profile", &profile]) {
                 Ok(out) if out.status.success() => {
                     return Ok(format!("AWS SSO login succeeded for profile '{}'!", profile));
                 }

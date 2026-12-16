@@ -2,7 +2,6 @@
 
 use crate::models::*;
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, TokenRow};
@@ -24,17 +23,13 @@ pub fn fetch_azure_cli_token() -> Result<String, String> {
         }
     }
 
-    // Locate `az` even when launched as a macOS GUI .app (which has minimal PATH)
-    let az_candidates = [
-        "az",
-        "/opt/homebrew/bin/az",
-        "/usr/local/bin/az",
-        "/usr/bin/az",
-    ];
+    // Locate `az` across Windows (`az.cmd` + MSI paths), macOS Homebrew, and Linux
+    let az_candidates = crate::platform::cli_candidates("az");
     let mut last_err = String::new();
-    for bin in az_candidates {
-        match Command::new(bin)
-            .args([
+    for bin in &az_candidates {
+        match crate::platform::run_cli_output(
+            bin,
+            &[
                 "account",
                 "get-access-token",
                 "--resource",
@@ -43,9 +38,8 @@ pub fn fetch_azure_cli_token() -> Result<String, String> {
                 "accessToken",
                 "-o",
                 "tsv",
-            ])
-            .output()
-        {
+            ],
+        ) {
             Ok(out) if out.status.success() => {
                 let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if tok.is_empty() {

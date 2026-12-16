@@ -134,19 +134,7 @@ async fn login_external_browser(
         .to_string();
 
     // Strictly validate ssoUrl is HTTPS before handing off to OS browser
-    let parsed_sso = url::Url::parse(&sso_url)
-        .map_err(|_| "Snowflake returned a malformed SSO URL.".to_string())?;
-    if parsed_sso.scheme() != "https" {
-        return Err("Refusing to open non-HTTPS Snowflake SSO URL.".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(parsed_sso.as_str()).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", parsed_sso.as_str()])
-        .spawn();
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let _ = std::process::Command::new("xdg-open").arg(parsed_sso.as_str()).spawn();
+    crate::platform::open_https_url(&sso_url, None)?;
 
     // Wait up to 120s for the browser redirect to hit 127.0.0.1:<port>/?token=...
     let (mut sock, _) = tokio::time::timeout(Duration::from_secs(120), listener.accept())

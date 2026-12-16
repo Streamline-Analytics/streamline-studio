@@ -337,18 +337,13 @@ pub async fn get_google_sso_token(
 }
 
 pub fn fetch_gcloud_cli_token() -> Result<String, String> {
-    let candidates = [
-        "gcloud",
-        "/opt/homebrew/bin/gcloud",
-        "/usr/local/bin/gcloud",
-        "/usr/bin/gcloud",
-    ];
+    let candidates = crate::platform::cli_candidates("gcloud");
     let mut last_err = String::new();
-    for bin in candidates {
-        match std::process::Command::new(bin)
-            .args(["auth", "application-default", "print-access-token"])
-            .output()
-        {
+    for bin in &candidates {
+        match crate::platform::run_cli_output(
+            bin,
+            &["auth", "application-default", "print-access-token"],
+        ) {
             Ok(out) if out.status.success() => {
                 let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !tok.is_empty() {
@@ -358,9 +353,7 @@ pub fn fetch_gcloud_cli_token() -> Result<String, String> {
             Ok(out) => {
                 last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 // Fallback to user `gcloud auth print-access-token`
-                if let Ok(out2) = std::process::Command::new(bin)
-                    .args(["auth", "print-access-token"])
-                    .output()
+                if let Ok(out2) = crate::platform::run_cli_output(bin, &["auth", "print-access-token"])
                 {
                     if out2.status.success() {
                         let tok = String::from_utf8_lossy(&out2.stdout).trim().to_string();
@@ -381,18 +374,8 @@ pub fn fetch_gcloud_cli_token() -> Result<String, String> {
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .status();
-    #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open").arg(url).status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err(format!("Could not open browser. Visit: {}", url)),
-    }
+    crate::platform::open_https_url(url, None)
+        .map_err(|_| format!("Could not open browser. Visit: {}", url))
 }
 
 #[cfg(test)]

@@ -58,22 +58,7 @@ fn validate_start_url(start_url: &str) -> Result<String, String> {
 }
 
 fn open_verified_browser_url(url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|_| "Malformed AWS SSO verification URL".to_string())?;
-    if parsed.scheme() != "https" {
-        return Err("Refusing to open non-HTTPS AWS SSO verification URL.".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(parsed.as_str()).spawn();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", parsed.as_str()])
-        .spawn();
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let status = std::process::Command::new("xdg-open").arg(parsed.as_str()).spawn();
-
-    status
-        .map(|_| ())
-        .map_err(|e| format!("Failed opening browser for AWS SSO sign-in: {}", e))
+    crate::platform::open_https_url(url, None)
 }
 
 fn fetch_role_credentials_blocking(

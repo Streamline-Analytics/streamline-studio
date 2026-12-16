@@ -40,18 +40,10 @@ pub fn extract_warehouse_id(profile: &ConnectionProfile) -> Result<String, Strin
 }
 
 fn fetch_databricks_cli_token(host: &str) -> Result<String, String> {
-    let candidates = [
-        "databricks",
-        "/opt/homebrew/bin/databricks",
-        "/usr/local/bin/databricks",
-        "/usr/bin/databricks",
-    ];
+    let candidates = crate::platform::cli_candidates("databricks");
     let mut last_err = String::new();
-    for bin in candidates {
-        match std::process::Command::new(bin)
-            .args(["auth", "token", "--host", host])
-            .output()
-        {
+    for bin in &candidates {
+        match crate::platform::run_cli_output(bin, &["auth", "token", "--host", host]) {
             Ok(out) if out.status.success() => {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -78,11 +70,12 @@ fn fetch_databricks_cli_token(host: &str) -> Result<String, String> {
 }
 
 fn fetch_azure_databricks_token() -> Result<String, String> {
-    let candidates = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az", "/usr/bin/az"];
+    let candidates = crate::platform::cli_candidates("az");
     let mut last_err = String::new();
-    for bin in candidates {
-        match std::process::Command::new(bin)
-            .args([
+    for bin in &candidates {
+        match crate::platform::run_cli_output(
+            bin,
+            &[
                 "account",
                 "get-access-token",
                 "--resource",
@@ -91,9 +84,8 @@ fn fetch_azure_databricks_token() -> Result<String, String> {
                 "accessToken",
                 "-o",
                 "tsv",
-            ])
-            .output()
-        {
+            ],
+        ) {
             Ok(out) if out.status.success() => {
                 let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !tok.is_empty() {
