@@ -56,7 +56,7 @@ npx tsc --noEmit
 
 ## Distribution (macOS, Windows, Linux & Mac App Store)
 
-- **GitHub Releases (Universal macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.deb`/`.AppImage`):** Push a `v*` tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml). Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` repository secrets to automatically Developer-ID sign and notarize the macOS `.dmg`.
+- **GitHub Releases (Universal macOS `.dmg`, Windows x64 `.msi`/`.exe` & ARM64 `.exe`, Linux x64 `.deb`/`.AppImage` & ARM64 `.deb`):** Push a `v*` tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml). Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` repository secrets to automatically Developer-ID sign and notarize the macOS `.dmg`.
 - **Mac App Store (App Sandbox):** All 5 engines support 100% pure-Rust browser SSO / token auth with zero CLI dependencies. Use [`src-tauri/Entitlements.mas.plist`](src-tauri/Entitlements.mas.plist) with your Apple Distribution + Installer certificates and upload via Apple Transporter.
 
 ## License
