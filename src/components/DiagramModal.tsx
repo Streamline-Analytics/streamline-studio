@@ -104,7 +104,7 @@ export const DiagramModal: React.FC<Props> = ({ profile, database, onToast, onCl
         {error && <div className="msg-error" style={{ padding: 12 }}>{error}</div>}
 
         {!loading && graph && mode === "visual" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "62vh", overflowY: "auto", overflowX: "hidden", paddingRight: 8 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "62vh", overflowY: "auto", overflowX: "hidden", scrollbarGutter: "stable", paddingRight: 10, boxSizing: "border-box" }}>
             {graph.edges.length > 0 && (
               <div className="diff-side-box">
                 <div className="settings-section-title" style={{ marginBottom: 6 }}>

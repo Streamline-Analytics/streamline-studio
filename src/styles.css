@@ -921,7 +921,7 @@ html, body, #root {
 }
 
 .wide-modal {
-  width: 860px;
+  width: 960px;
   max-width: 94vw;
 }
 
@@ -1335,12 +1335,14 @@ html, body, #root {
 /* Power-User Tools Styles (v0.5.0) */
 .profiler-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
   max-height: 66vh;
   overflow-y: auto;
   overflow-x: hidden;
-  padding-right: 8px;
+  scrollbar-gutter: stable;
+  padding-right: 10px;
+  box-sizing: border-box;
 }
 
 .profiler-card {
@@ -1492,10 +1494,11 @@ html, body, #root {
 
 .er-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
   width: 100%;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .er-card {
