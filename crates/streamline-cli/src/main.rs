@@ -177,19 +177,74 @@ fn read_sql_input(sql: Option<String>, file: Option<PathBuf>) -> Result<String, 
 }
 
 pub fn validate_view_deploy_sql(sql: &str) -> Result<(), String> {
-    let upper = sql.to_ascii_uppercase();
-    let has_create_view = upper.contains("CREATE OR ALTER VIEW")
-        || upper.contains("CREATE OR REPLACE VIEW")
-        || upper.contains("CREATE VIEW");
-    if !has_create_view {
-        return Err("Refusing view deploy: SQL does not contain CREATE [OR ALTER|OR REPLACE] VIEW.".to_string());
+    let stripped = ai::strip_comments_and_strings(sql);
+    // Split on T-SQL standalone GO batch separators; validate every non-empty batch
+    let mut batches: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in stripped.lines() {
+        if line.trim().eq_ignore_ascii_case("GO") {
+            if !current.trim().is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
     }
-    for forbidden in ["DROP TABLE", "TRUNCATE TABLE", "DELETE FROM"] {
-        if upper.contains(forbidden) {
-            return Err(format!(
-                "Refusing view deploy: forbidden statement '{}' detected in view script.",
-                forbidden
-            ));
+    if !current.trim().is_empty() {
+        batches.push(current);
+    }
+
+    if batches.is_empty() {
+        return Err("Refusing view deploy: SQL script is empty.".to_string());
+    }
+
+    const FORBIDDEN_BODY_TOKENS: &[&str] = &[
+        "DROP", "TRUNCATE", "DELETE", "INSERT", "UPDATE", "MERGE", "EXEC", "EXECUTE",
+        "GRANT", "REVOKE", "KILL", "ATTACH", "DETACH", "COPY", "PUT", "CALL", "PRAGMA",
+        "DO", "INTO", "ALTER", "CREATE", "VACUUM", "REINDEX",
+    ];
+
+    for batch in &batches {
+        let trimmed = batch.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains(';') {
+            return Err(
+                "Refusing view deploy: multiple semicolon-separated statements are not allowed in view-deploy mode."
+                    .to_string(),
+            );
+        }
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
+
+        let header_len = if tokens.len() >= 2 && tokens[0] == "CREATE" && tokens[1] == "VIEW" {
+            2
+        } else if tokens.len() >= 4
+            && tokens[0] == "CREATE"
+            && tokens[1] == "OR"
+            && (tokens[2] == "ALTER" || tokens[2] == "REPLACE")
+            && tokens[3] == "VIEW"
+        {
+            4
+        } else {
+            return Err(
+                "Refusing view deploy: statement must begin with CREATE [OR ALTER | OR REPLACE] VIEW."
+                    .to_string(),
+            );
+        };
+
+        for tok in &tokens[header_len..] {
+            if FORBIDDEN_BODY_TOKENS.contains(&tok.as_str()) {
+                return Err(format!(
+                    "Refusing view deploy: forbidden keyword '{}' detected in view script.",
+                    tok
+                ));
+            }
         }
     }
     Ok(())
@@ -246,11 +301,11 @@ fn format_grid_table(grid: &ResultSetGrid) -> String {
     if grid.columns.is_empty() {
         return "(no result rows)".to_string();
     }
-    let mut widths: Vec<usize> = grid.columns.iter().map(|c| c.name.len().min(48)).collect();
+    let mut widths: Vec<usize> = grid.columns.iter().map(|c| c.name.chars().count().min(48)).collect();
     for r in &grid.rows {
         for (i, cell) in r.iter().enumerate() {
             if let Some(w) = widths.get_mut(i) {
-                let len = cell.as_deref().unwrap_or("NULL").len().min(48);
+                let len = cell.as_deref().unwrap_or("NULL").chars().count().min(48);
                 if len > *w {
                     *w = len;
                 }
@@ -269,7 +324,11 @@ fn format_grid_table(grid: &ResultSetGrid) -> String {
     for r in &grid.rows {
         for (i, cell) in r.iter().enumerate() {
             let raw = cell.as_deref().unwrap_or("NULL").replace('\n', " ");
-            let trunc = if raw.len() > 48 { format!("{}…", &raw[..47]) } else { raw };
+            let trunc = if raw.chars().count() > 48 {
+                format!("{}…", raw.chars().take(47).collect::<String>())
+            } else {
+                raw
+            };
             out.push_str(&format!("{:width$}  ", trunc, width = widths[i]));
         }
         out.push('\n');
@@ -650,14 +709,45 @@ async fn run_mcp_server(allow_write: bool, allow_view_deploy: bool) -> Result<()
     Ok(())
 }
 
+fn scrub_profile_secrets(mut p: ConnectionProfile) -> ConnectionProfile {
+    p.password.clear();
+    p.access_token.clear();
+    p.service_account_json.clear();
+    p.google_client_secret.clear();
+    p.ssh_password.clear();
+    p.ssh_passphrase.clear();
+    p
+}
+
+fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
+    let mut p: ConnectionProfile =
+        serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+            .map_err(|e| e.to_string())?;
+    if !p.id.trim().is_empty() {
+        if let Some(saved) = store::load_connections().into_iter().find(|c| c.id == p.id) {
+            if p.password.is_empty() { p.password = saved.password; }
+            if p.access_token.is_empty() { p.access_token = saved.access_token; }
+            if p.service_account_json.is_empty() { p.service_account_json = saved.service_account_json; }
+            if p.google_client_secret.is_empty() { p.google_client_secret = saved.google_client_secret; }
+            if p.ssh_password.is_empty() { p.ssh_password = saved.ssh_password; }
+            if p.ssh_passphrase.is_empty() { p.ssh_passphrase = saved.ssh_passphrase; }
+        }
+    }
+    Ok(p)
+}
+
 async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
-        "get_connections" => Ok(serde_json::to_value(store::load_connections()).map_err(|e| e.to_string())?),
+        "get_connections" => {
+            let scrubbed: Vec<ConnectionProfile> = store::load_connections()
+                .into_iter()
+                .map(scrub_profile_secrets)
+                .collect();
+            serde_json::to_value(scrubbed).map_err(|e| e.to_string())
+        }
         "save_connection" => {
-            let mut p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let mut p = hydrate_rpc_profile(params)?;
             if p.id.trim().is_empty() {
                 p.id = uuid::Uuid::new_v4().to_string();
             }
@@ -668,7 +758,9 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 conns.push(p);
             }
             store::save_connections(&conns)?;
-            serde_json::to_value(&conns).map_err(|e| e.to_string())
+            let scrubbed: Vec<ConnectionProfile> =
+                conns.into_iter().map(scrub_profile_secrets).collect();
+            serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
         }
         "delete_connection" => {
             let id = params.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
@@ -676,31 +768,25 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             conns.retain(|c| c.id != id);
             store::delete_secrets(id);
             store::save_connections(&conns)?;
-            serde_json::to_value(&conns).map_err(|e| e.to_string())
+            let scrubbed: Vec<ConnectionProfile> =
+                conns.into_iter().map(scrub_profile_secrets).collect();
+            serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
         }
         "test_connection" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             Ok(Value::String(dispatcher::test_connection(&p).await?))
         }
         "list_databases" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             serde_json::to_value(dispatcher::list_databases(&p).await?).map_err(|e| e.to_string())
         }
         "list_objects" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             serde_json::to_value(dispatcher::list_objects(&p, db).await?).map_err(|e| e.to_string())
         }
         "list_columns" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             let schema = params.get("schema").and_then(|v| v.as_str()).unwrap_or("dbo");
             let table = params.get("table").and_then(|v| v.as_str()).unwrap_or("");
@@ -708,9 +794,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .map_err(|e| e.to_string())
         }
         "script_object" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             let schema = params.get("schema").and_then(|v| v.as_str()).unwrap_or("dbo");
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -720,29 +804,30 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             ))
         }
         "execute_query" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let sql = params.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            let read_only = params.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            if read_only && !ai::is_read_only_sql(sql) {
+                return Err("Safety gate blocked non-read-only SQL in read-only mode.".to_string());
+            }
             let max_rows = params.get("maxRows").and_then(|v| v.as_u64()).unwrap_or(50_000) as usize;
             let est = params.get("estimatedPlan").and_then(|v| v.as_bool()).unwrap_or(false);
             let act = params.get("actualPlan").and_then(|v| v.as_bool()).unwrap_or(false);
+            if act && read_only && !ai::is_read_only_sql(sql) {
+                return Err("Safety gate blocked actual execution plan on non-read-only SQL.".to_string());
+            }
             let res: QueryResultPayload =
                 dispatcher::execute_query(&p, db, sql, max_rows, est, act).await?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "list_activity" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             serde_json::to_value(dispatcher::list_activity(&p, db).await?).map_err(|e| e.to_string())
         }
         "kill_session" => {
-            let p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let sid = params.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             Ok(Value::String(dispatcher::kill_session(&p, db, sid).await?))
@@ -1022,9 +1107,28 @@ mod tests {
     #[test]
     fn view_deploy_guardrail_enforces_create_view_and_blocks_destructive_sql() {
         assert!(validate_view_deploy_sql("CREATE OR ALTER VIEW dbo.vw_test AS SELECT 1 AS a;").is_ok());
-        assert!(validate_view_deploy_sql("CREATE OR REPLACE VIEW public.vw_test AS SELECT 1;").is_ok());
+        assert!(validate_view_deploy_sql("-- Header comment\nCREATE OR REPLACE VIEW public.vw_test AS SELECT 'DROP TABLE' AS note;\nGO\n").is_ok());
         assert!(validate_view_deploy_sql("SELECT * FROM dbo.users").is_err());
         assert!(validate_view_deploy_sql("CREATE VIEW dbo.v AS SELECT 1; DROP TABLE dbo.users;").is_err());
+        assert!(validate_view_deploy_sql("CREATE VIEW dbo.v AS SELECT 1; DROP  TABLE dbo.users;").is_err());
+        assert!(validate_view_deploy_sql("-- CREATE VIEW fake\nUPDATE dbo.users SET admin = 1;").is_err());
+        assert!(validate_view_deploy_sql("CREATE VIEW dbo.v AS SELECT 1\nGO\nGRANT ALL ON dbo.users TO public;").is_err());
+        assert!(validate_view_deploy_sql("CREATE VIEW dbo.v AS SELECT 1; EXEC sp_executesql N'DROP TABLE x';").is_err());
+    }
+
+    #[test]
+    fn table_formatter_handles_multibyte_utf8_without_panicking() {
+        let grid = ResultSetGrid {
+            columns: vec![streamline_core::models::ColumnDef {
+                name: "msg".into(),
+                data_type: "text".into(),
+            }],
+            rows: vec![vec![Some(format!("🚀 {}", "é—日".repeat(30)))]],
+            truncated: false,
+            total_rows_read: 1,
+        };
+        let out = format_grid_table(&grid);
+        assert!(out.contains("🚀"));
     }
 
     #[test]

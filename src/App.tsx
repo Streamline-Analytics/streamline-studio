@@ -782,6 +782,17 @@ export const App: React.FC = () => {
       byRow.get(r)!.push({ col, val });
     }
 
+    const quoteIdent = (name: string): string => {
+      const eng = activeConn?.engine || "sql_server";
+      if (eng === "fabric" || eng === "sql_server") {
+        return `[${name.replace(/\]/g, "]]")}]`;
+      }
+      if (eng === "mysql" || eng === "clickhouse" || eng === "databricks" || eng === "bigquery") {
+        return `\`${name.replace(/`/g, "``")}\``;
+      }
+      return `"${name.replace(/"/g, '""')}"`;
+    };
+
     const sqlLit = (v: string | null) =>
       v === null ? "NULL" : `'${v.replace(/'/g, "''")}'`;
 
@@ -790,11 +801,12 @@ export const App: React.FC = () => {
       const row = filteredRows[r];
       if (!row) continue;
       const keyVal = row[effectiveKeyIdx];
-      const sets = changes.map((ch) => `${ch.col} = ${sqlLit(ch.val)}`).join(", ");
+      const sets = changes.map((ch) => `${quoteIdent(ch.col)} = ${sqlLit(ch.val)}`).join(", ");
+      const qKey = quoteIdent(effectiveKeyCol);
       const whereClause =
         keyVal === null
-          ? `${effectiveKeyCol} IS NULL`
-          : `${effectiveKeyCol} = ${sqlLit(keyVal)}`;
+          ? `${qKey} IS NULL`
+          : `${qKey} = ${sqlLit(keyVal)}`;
       stmts.push(`UPDATE ${tbl} SET ${sets} WHERE ${whereClause};`);
     }
     return stmts.join("\n");

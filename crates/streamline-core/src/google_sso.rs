@@ -54,12 +54,32 @@ fn default_token_uri() -> String {
     GOOGLE_TOKEN_URL.to_string()
 }
 
+pub fn validate_google_token_uri(uri: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(uri.trim())
+        .map_err(|e| format!("Invalid Google Service Account token_uri: {}", e))?;
+    if parsed.scheme() != "https" {
+        return Err("Service Account token_uri must use HTTPS.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or("Service Account token_uri missing host.")?
+        .to_ascii_lowercase();
+    let allowed = host == "oauth2.googleapis.com"
+        || host == "accounts.google.com"
+        || host.ends_with(".googleapis.com");
+    if !allowed {
+        return Err(format!(
+            "Refusing untrusted Service Account token_uri host '{}': must be a Google OAuth endpoint (*.googleapis.com or accounts.google.com).",
+            host
+        ));
+    }
+    Ok(())
+}
+
 pub fn build_service_account_jwt(sa_json: &str) -> Result<(String, String), String> {
     let sa: ServiceAccountKey = serde_json::from_str(sa_json)
         .map_err(|e| format!("Invalid Google Service Account JSON: {}", e))?;
-    if !sa.token_uri.starts_with("https://") {
-        return Err("Service Account token_uri must use HTTPS.".to_string());
-    }
+    validate_google_token_uri(&sa.token_uri)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -168,11 +188,22 @@ pub fn interactive_google_sso_login(
     open_browser(auth_url.as_str())?;
 
     listener
-        .set_nonblocking(false)
+        .set_nonblocking(true)
         .map_err(|e| e.to_string())?;
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|e| format!("OAuth loopback wait failed: {}", e))?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("Google OAuth sign-in timed out after 3 minutes.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("OAuth loopback wait failed: {}", e)),
+        }
+    };
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
@@ -373,5 +404,15 @@ mod tests {
         let (v, c) = generate_pkce();
         assert_eq!(v.len(), 64);
         assert!(!c.contains('+') && !c.contains('/') && !c.contains('='));
+    }
+
+    #[test]
+    fn token_uri_validator_blocks_ssrf_and_http() {
+        assert!(validate_google_token_uri("https://oauth2.googleapis.com/token").is_ok());
+        assert!(validate_google_token_uri("https://accounts.google.com/o/oauth2/token").is_ok());
+        assert!(validate_google_token_uri("https://sts.googleapis.com/v1/token").is_ok());
+        assert!(validate_google_token_uri("http://oauth2.googleapis.com/token").is_err());
+        assert!(validate_google_token_uri("https://evil.example.com/oauth2.googleapis.com").is_err());
+        assert!(validate_google_token_uri("https://169.254.169.254/latest/meta-data").is_err());
     }
 }

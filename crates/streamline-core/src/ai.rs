@@ -180,44 +180,47 @@ pub fn is_read_only_sql(sql: &str) -> bool {
     const FORBIDDEN: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE",
         "EXEC", "EXECUTE", "KILL", "GRANT", "REVOKE", "COPY", "UNLOAD", "PUT", "CALL",
-        "INTO",
+        "INTO", "ATTACH", "DETACH", "EXPORT", "IMPORT", "LOAD", "INSTALL", "REPLACE",
+        "VACUUM", "REINDEX", "DO", "PRAGMA",
     ];
-    for (i, tok) in tokens.iter().enumerate() {
+    // Block `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE ...)` since ANALYZE executes the query
+    if first == "EXPLAIN" && tokens.iter().any(|t| t == "ANALYZE") {
+        return false;
+    }
+    for tok in &tokens {
         if FORBIDDEN.contains(&tok.as_str()) {
-            // Allow `SELECT ... INTO` check -> `INTO` is forbidden for safety (creates tables in T-SQL)
-            let _ = i;
             return false;
         }
     }
     true
 }
 
-fn strip_comments_and_strings(sql: &str) -> String {
-    let bytes = sql.as_bytes();
+pub fn strip_comments_and_strings(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+    while i < chars.len() {
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
             out.push(' ');
             continue;
         }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            i = (i + 2).min(chars.len());
             out.push(' ');
             continue;
         }
-        if bytes[i] == b'\'' {
+        if chars[i] == '\'' {
             i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
                         i += 2;
                     } else {
                         i += 1;
@@ -230,7 +233,7 @@ fn strip_comments_and_strings(sql: &str) -> String {
             out.push_str(" '' ");
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(chars[i]);
         i += 1;
     }
     out
@@ -619,6 +622,12 @@ mod tests {
         assert!(!is_read_only_sql("SELECT * INTO dbo.backup_tbl FROM dbo.orders"));
         assert!(!is_read_only_sql("UPDATE dbo.orders SET total = 0"));
         assert!(!is_read_only_sql("EXEC sp_who2"));
+        assert!(!is_read_only_sql("EXPLAIN ANALYZE SELECT * FROM orders"));
+        assert!(!is_read_only_sql("EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders"));
+        assert!(!is_read_only_sql("ATTACH '/tmp/evil.db' AS evil"));
+        assert!(!is_read_only_sql("PRAGMA table_info('users')"));
+        assert!(!is_read_only_sql("DO $$ BEGIN DELETE FROM users; END $$"));
+        assert!(is_read_only_sql("SELECT '🎉 café — test' AS label"));
     }
 
     #[test]

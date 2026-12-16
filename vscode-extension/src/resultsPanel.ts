@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { PlanOperator, QueryResultPayload, StreamlineRpcClient } from "./rpcClient";
 
@@ -57,7 +58,11 @@ export class ResultsPanelManager {
       });
       this.panel.webview.onDidReceiveMessage(async (msg) => {
         if (msg.type === "export" && this.lastResult?.result_sets?.[0]) {
-          const fmt: string = msg.format;
+          const fmt = String(msg.format || "").toLowerCase();
+          if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "parquet") {
+            vscode.window.showErrorMessage(`Unsupported export format: ${fmt}`);
+            return;
+          }
           const uri = await vscode.window.showSaveDialog({
             defaultUri: vscode.Uri.file(`query_results.${fmt}`),
             filters: { [fmt.toUpperCase()]: [fmt] },
@@ -115,10 +120,13 @@ export class ResultsPanelManager {
         ? ` · Scanned ${(payload.data_scanned_bytes / (1024 * 1024)).toFixed(2)} MB`
         : "";
 
+    const nonce = crypto.randomBytes(16).toString("hex");
+
     this.panel.webview.html = `<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <style>
   body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; font-size: 12px; }
   .bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--vscode-panel-border); position: sticky; top: 0; background: var(--vscode-editor-background); z-index: 5; }
@@ -151,9 +159,9 @@ export class ResultsPanelManager {
   <div class="bar">
     ${
       grid
-        ? `<button class="btn" onclick="exp('xlsx')">Export XLSX</button>
-           <button class="btn" onclick="exp('csv')">Export CSV</button>
-           <button class="btn" onclick="exp('parquet')">Export Parquet</button>`
+        ? `<button class="btn" data-export="xlsx">Export XLSX</button>
+           <button class="btn" data-export="csv">Export CSV</button>
+           <button class="btn" data-export="parquet">Export Parquet</button>`
         : ""
     }
     <span class="meta">${(payload.execution_ms / 1000).toFixed(2)}s${
@@ -172,9 +180,14 @@ export class ResultsPanelManager {
   }
   <div class="section-title">Messages</div>
   <div class="msgs">${msgsHtml || "Done."}</div>
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
-    function exp(format) { vscode.postMessage({ type: 'export', format }); }
+    document.querySelectorAll('button[data-export]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const format = btn.getAttribute('data-export');
+        if (format) vscode.postMessage({ type: 'export', format });
+      });
+    });
   </script>
 </body>
 </html>`;

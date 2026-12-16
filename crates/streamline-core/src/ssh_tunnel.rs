@@ -3,22 +3,123 @@
 //! PostgreSQL, MySQL, SQL Server, ClickHouse, and Trino servers through a jump host.
 
 use crate::models::{ConnectionProfile, EngineKind};
+use crate::store;
 use russh::client::{self, Config, Handler};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
-use std::sync::Arc;
+use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-struct BastionHandler;
+fn known_hosts_path() -> PathBuf {
+    store::data_dir().join("ssh_known_hosts.json")
+}
+
+/// Verify an SSH bastion host key using `~/.ssh/known_hosts` (if present) and
+/// TOFU (Trust-On-First-Use) SHA-256 fingerprint pinning in `ssh_known_hosts.json`.
+/// Rejects connections immediately if a previously trusted bastion's host key changes.
+pub fn verify_and_pin_host_key(
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    store_file: &std::path::Path,
+) -> Result<(), String> {
+    let host_key = if port == 22 {
+        host.to_ascii_lowercase()
+    } else {
+        format!("[{}]:{}", host.to_ascii_lowercase(), port)
+    };
+
+    let mut pinned: HashMap<String, String> = std::fs::read_to_string(store_file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+
+    if let Some(expected) = pinned.get(&host_key) {
+        if expected == fingerprint {
+            return Ok(());
+        }
+        return Err(format!(
+            "SSH host key mismatch for {}! Expected {}, received {}. Possible MITM attack. If the bastion host key was intentionally rotated, remove '{}' from {}.",
+            host_key,
+            expected,
+            fingerprint,
+            host_key,
+            store_file.display()
+        ));
+    }
+
+    // Cross-check user's standard ~/.ssh/known_hosts if readable (for unhashed host entries)
+    if let Some(home) = dirs::home_dir() {
+        let user_kh = home.join(".ssh").join("known_hosts");
+        if let Ok(content) = std::fs::read_to_string(&user_kh) {
+            let mut matched_host_fps: Vec<String> = Vec::new();
+            for line in content.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with('@') || l.starts_with('|') {
+                    continue;
+                }
+                let mut parts = l.split_whitespace();
+                let Some(hosts_col) = parts.next() else { continue };
+                let Some(key_type) = parts.next() else { continue };
+                let Some(key_b64) = parts.next() else { continue };
+                let host_matches = hosts_col
+                    .split(',')
+                    .any(|h| h.eq_ignore_ascii_case(&host_key) || (port == 22 && h.eq_ignore_ascii_case(host)));
+                if host_matches {
+                    let openssh_line = format!("{} {}", key_type, key_b64);
+                    if let Ok(pk) = PublicKey::from_openssh(&openssh_line) {
+                        matched_host_fps.push(pk.fingerprint(HashAlg::Sha256).to_string());
+                    }
+                }
+            }
+            if !matched_host_fps.is_empty() && !matched_host_fps.iter().any(|fp| fp == fingerprint) {
+                return Err(format!(
+                    "SSH host key for {} does not match ~/.ssh/known_hosts (received {}). Refusing connection to prevent MITM.",
+                    host_key, fingerprint
+                ));
+            }
+        }
+    }
+
+    // First time seeing this bastion: pin via TOFU
+    if let Some(parent) = store_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    pinned.insert(host_key, fingerprint.to_string());
+    if let Ok(json) = serde_json::to_string_pretty(&pinned) {
+        let _ = std::fs::write(store_file, json);
+    }
+    Ok(())
+}
+
+struct BastionHandler {
+    ssh_host: String,
+    ssh_port: u16,
+    rejection_reason: Arc<Mutex<Option<String>>>,
+}
 
 impl Handler for BastionHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let fp = server_public_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        match verify_and_pin_host_key(&self.ssh_host, self.ssh_port, &fp, &known_hosts_path()) {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                if let Ok(mut slot) = self.rejection_reason.lock() {
+                    *slot = Some(reason);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -107,9 +208,22 @@ pub async fn maybe_open_tunnel(
         inactivity_timeout: Some(std::time::Duration::from_secs(120)),
         ..Default::default()
     });
-    let mut handle = client::connect(cfg, (ssh_host.as_str(), ssh_port), BastionHandler)
+    let rejection_reason = Arc::new(Mutex::new(None));
+    let handler = BastionHandler {
+        ssh_host: ssh_host.clone(),
+        ssh_port,
+        rejection_reason: rejection_reason.clone(),
+    };
+    let mut handle = client::connect(cfg, (ssh_host.as_str(), ssh_port), handler)
         .await
-        .map_err(|e| format!("SSH Bastion connect ({}:{}) failed: {}", ssh_host, ssh_port, e))?;
+        .map_err(|e| {
+            if let Ok(slot) = rejection_reason.lock() {
+                if let Some(reason) = slot.as_ref() {
+                    return reason.clone();
+                }
+            }
+            format!("SSH Bastion connect ({}:{}) failed: {}", ssh_host, ssh_port, e)
+        })?;
 
     let authed = if !profile.ssh_key_path.trim().is_empty() {
         let key_path = profile.ssh_key_path.trim();
@@ -198,4 +312,23 @@ pub async fn maybe_open_tunnel(
             session,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tofu_host_key_pins_and_blocks_mitm_change() {
+        let tmp = std::env::temp_dir().join(format!("ssh_kh_{}.json", uuid::Uuid::new_v4()));
+        // 1. First connection pins host key
+        assert!(verify_and_pin_host_key("bastion.example.internal", 22, "SHA256:aaa111", &tmp).is_ok());
+        // 2. Subsequent connection with same key succeeds
+        assert!(verify_and_pin_host_key("bastion.example.internal", 22, "SHA256:aaa111", &tmp).is_ok());
+        // 3. Changed key (MITM) is rejected loudly
+        let err = verify_and_pin_host_key("bastion.example.internal", 22, "SHA256:evil999", &tmp)
+            .expect_err("changed host key must be rejected");
+        assert!(err.contains("mismatch") && err.contains("MITM"));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

@@ -36,17 +36,29 @@ pub fn quote_table_for_engine(
             table.replace('"', "\"\"")
         ),
         EngineKind::Databricks => {
+            let esc = |s: &str| s.replace('`', "``");
             if !profile.catalog.trim().is_empty() {
-                format!("`{}`.`{}`.`{}`", profile.catalog.trim(), database, table)
+                format!(
+                    "`{}`.`{}`.`{}`",
+                    esc(profile.catalog.trim()),
+                    esc(database),
+                    esc(table)
+                )
             } else {
-                format!("`{}`.`{}`", database, table)
+                format!("`{}`.`{}`", esc(database), esc(table))
             }
         }
         EngineKind::Bigquery => {
+            let esc = |s: &str| s.replace('`', "");
             if !profile.project_id.trim().is_empty() {
-                format!("`{}.{}.{}`", profile.project_id.trim(), database, table)
+                format!(
+                    "`{}.{}.{}`",
+                    esc(profile.project_id.trim()),
+                    esc(database),
+                    esc(table)
+                )
             } else {
-                format!("`{}.{}`", database, table)
+                format!("`{}.{}`", esc(database), esc(table))
             }
         }
         EngineKind::Postgres | EngineKind::Duckdb | EngineKind::Trino => {
@@ -139,8 +151,8 @@ pub fn profile_result_grid(title: &str, grid: &ResultSetGrid) -> TableProfileRep
             .into_iter()
             .take(5)
             .map(|(val, cnt)| TopValueItem {
-                value: if val.len() > 80 {
-                    format!("{}…", &val[..79])
+                value: if val.chars().count() > 80 {
+                    format!("{}…", val.chars().take(79).collect::<String>())
                 } else {
                     val.to_string()
                 },
@@ -1313,5 +1325,23 @@ mod tests {
 
         let _ = std::fs::remove_file(&duck_path);
         let _ = std::fs::remove_file(&sq_path);
+    }
+
+    #[test]
+    fn profiler_handles_multibyte_utf8_without_panicking() {
+        let long_emoji = "🎉".repeat(40); // 160 bytes, 40 chars
+        let long_mixed = format!("{}—{}", "café ".repeat(25), "日本語".repeat(15));
+        let grid = ResultSetGrid {
+            columns: vec![ColumnDef {
+                name: "note".into(),
+                data_type: "varchar".into(),
+            }],
+            rows: vec![vec![Some(long_emoji)], vec![Some(long_mixed)]],
+            truncated: false,
+            total_rows_read: 2,
+        };
+        let rep = profile_result_grid("utf8_test", &grid);
+        assert_eq!(rep.columns.len(), 1);
+        assert_eq!(rep.columns[0].top_values.len(), 2);
     }
 }

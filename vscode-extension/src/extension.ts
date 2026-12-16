@@ -337,11 +337,6 @@ export function activate(context: vscode.ExtensionContext): void {
       lmAny.registerTool("streamline_execute_query", {
         invoke: async ({ input }) => {
           const sql = String(input.sql || "");
-          // Read-only guardrail for AI tool calls
-          const stripped = sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
-          if (!/^(SELECT|WITH|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i.test(stripped)) {
-            throw new Error("Safety gate: streamline_execute_query only allows read-only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN queries.");
-          }
           const conn = await findConn(String(input.connection || ""));
           const res = await rpc.call("execute_query", {
             profile: conn,
@@ -350,6 +345,7 @@ export function activate(context: vscode.ExtensionContext): void {
             maxRows: Math.min(Number(input.max_rows || 200), 2000),
             estimatedPlan: false,
             actualPlan: false,
+            readOnly: true,
           });
           return wrapText(JSON.stringify(res, null, 2));
         },
