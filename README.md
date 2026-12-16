@@ -51,9 +51,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 npx tsc --noEmit
 ```
 
-## Distribution (Direct Notarized `.dmg` & Mac App Store)
+## Distribution (macOS, Windows, Linux & Mac App Store)
 
-- **Direct Download (GitHub Releases):** Push a `v*` tag to trigger [`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml). Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` repository secrets to automatically Developer-ID sign and notarize the `.dmg`.
+- **GitHub Releases (Universal macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.deb`/`.AppImage`):** Push a `v*` tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml). Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` repository secrets to automatically Developer-ID sign and notarize the macOS `.dmg`.
 - **Mac App Store (App Sandbox):** All 5 engines support 100% pure-Rust browser SSO / token auth with zero CLI dependencies. Use [`src-tauri/Entitlements.mas.plist`](src-tauri/Entitlements.mas.plist) with your Apple Distribution + Installer certificates and upload via Apple Transporter.
 
 ## License
