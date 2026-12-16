@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  CARGO_BUILD_JOBS: 2
+
 jobs:
   verify:
     strategy:
@@ -22,7 +25,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: . -> target
 
       - name: Install Linux Tauri system dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -36,5 +39,9 @@ jobs:
       - name: TypeScript typecheck & Vite production bundle
         run: npm run build
 
-      - name: Run Rust unit & mock-HTTP tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Build VS Code extension TypeScript
+        working-directory: vscode-extension
+        run: npm install && npm run build
+
+      - name: Run Rust workspace unit & mock-HTTP tests (all 12 engines + CLI/MCP)
+        run: cargo test --workspace

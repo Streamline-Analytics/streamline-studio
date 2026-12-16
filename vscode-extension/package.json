@@ -1,0 +1,264 @@
+{
+  "name": "streamline-studio",
+  "displayName": "Streamline Studio — 12-Engine SQL, Fabric, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB",
+  "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, and AI database tools.",
+  "version": "0.4.0",
+  "publisher": "streamline-analytics",
+  "license": "MIT",
+  "homepage": "https://github.com/Streamline-Analytics/streamline-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Streamline-Analytics/streamline-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Streamline-Analytics/streamline-studio/issues"
+  },
+  "icon": "media/icon.png",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Data Science",
+    "Visualization",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "sql",
+    "ssms",
+    "microsoft-fabric",
+    "sql-server",
+    "azure-sql",
+    "athena",
+    "snowflake",
+    "databricks",
+    "postgresql",
+    "redshift",
+    "bigquery",
+    "duckdb",
+    "mysql",
+    "clickhouse",
+    "trino",
+    "sqlite",
+    "mcp",
+    "database",
+    "execution-plan"
+  ],
+  "activationEvents": [
+    "onLanguage:sql",
+    "onView:streamline.explorer",
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "streamline-studio",
+          "title": "Streamline Studio",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "streamline-studio": [
+        {
+          "id": "streamline.explorer",
+          "name": "Object Explorer (12 Engines)"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "streamline.executeQuery",
+        "title": "Streamline: Execute SQL (Selection or File)",
+        "icon": "$(play)"
+      },
+      {
+        "command": "streamline.estimatedPlan",
+        "title": "Streamline: Show Estimated Execution Plan (Zero-Scan)",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "streamline.actualPlan",
+        "title": "Streamline: Show Actual Execution Plan",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "streamline.selectConnection",
+        "title": "Streamline: Select Active Connection / Database",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "streamline.refreshExplorer",
+        "title": "Streamline: Refresh Object Explorer",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "streamline.newQuery",
+        "title": "Streamline: New SQL Query",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "streamline.selectTop1000",
+        "title": "Select Top 1000 Rows"
+      },
+      {
+        "command": "streamline.viewDefinition",
+        "title": "View Definition (CREATE SQL)"
+      },
+      {
+        "command": "streamline.copyMcpConfig",
+        "title": "Streamline: Copy MCP Server Config for AI Agents"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "streamline.refreshExplorer",
+          "when": "view == streamline.explorer",
+          "group": "navigation"
+        },
+        {
+          "command": "streamline.newQuery",
+          "when": "view == streamline.explorer",
+          "group": "navigation"
+        },
+        {
+          "command": "streamline.copyMcpConfig",
+          "when": "view == streamline.explorer",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "streamline.selectTop1000",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
+          "group": "inline@1"
+        },
+        {
+          "command": "streamline.viewDefinition",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine)",
+          "group": "1_actions@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "streamline.executeQuery",
+          "when": "editorLangId == sql",
+          "group": "navigation@1"
+        },
+        {
+          "command": "streamline.estimatedPlan",
+          "when": "editorLangId == sql",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "streamline.executeQuery",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorTextFocus && editorLangId == sql"
+      },
+      {
+        "command": "streamline.executeQuery",
+        "key": "f5",
+        "when": "editorTextFocus && editorLangId == sql"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "streamline_list_connections",
+        "displayName": "Streamline: List Database Connections",
+        "modelDescription": "List all saved Streamline Studio database connections (Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "streamline_list_objects",
+        "displayName": "Streamline: List Tables & Views",
+        "modelDescription": "List tables, views, procedures, and functions in a Streamline Studio database connection.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Connection name or ID" },
+            "database": { "type": "string", "description": "Database / dataset / schema name" }
+          },
+          "required": ["connection", "database"]
+        }
+      },
+      {
+        "name": "streamline_list_columns",
+        "displayName": "Streamline: List Table Columns",
+        "modelDescription": "Inspect columns, data types, and primary keys for a table or view.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string" },
+            "database": { "type": "string" },
+            "schema": { "type": "string" },
+            "table": { "type": "string" }
+          },
+          "required": ["connection", "database", "table"]
+        }
+      },
+      {
+        "name": "streamline_explain_query",
+        "displayName": "Streamline: Dry-Run / Explain SQL",
+        "modelDescription": "Validate SQL syntax and estimate execution cost with a zero-scan EXPLAIN / SHOWPLAN / BigQuery dryRun.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string" },
+            "database": { "type": "string" },
+            "sql": { "type": "string" }
+          },
+          "required": ["connection", "sql"]
+        }
+      },
+      {
+        "name": "streamline_execute_query",
+        "displayName": "Streamline: Execute Read-Only SQL",
+        "modelDescription": "Execute a read-only SELECT/WITH SQL query against any saved Streamline Studio database connection and return rows as JSON.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string" },
+            "database": { "type": "string" },
+            "sql": { "type": "string" },
+            "max_rows": { "type": "number" }
+          },
+          "required": ["connection", "sql"]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Streamline Studio",
+      "properties": {
+        "streamline.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to the `streamline` native binary (leave blank to use the bundled binary)."
+        },
+        "streamline.maxRows": {
+          "type": "number",
+          "default": 5000,
+          "description": "Maximum rows returned per query in the VS Code results grid."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p ./",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.96.0",
+    "typescript": "^5.7.3"
+  }
+}

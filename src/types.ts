@@ -1,4 +1,16 @@
-export type EngineKind = "fabric" | "sql_server" | "athena" | "snowflake" | "databricks";
+export type EngineKind =
+  | "fabric"
+  | "sql_server"
+  | "athena"
+  | "snowflake"
+  | "databricks"
+  | "postgres"
+  | "bigquery"
+  | "duckdb"
+  | "mysql"
+  | "clickhouse"
+  | "trino"
+  | "sqlite";
 export type AuthMode =
   | "entra_sso"
   | "azure_cli"
@@ -9,7 +21,13 @@ export type AuthMode =
   | "aws_keys"
   | "pat"
   | "external_browser"
-  | "databricks_cli";
+  | "databricks_cli"
+  | "google_sso"
+  | "service_account"
+  | "gcloud_cli"
+  | "local_file"
+  | "mother_duck"
+  | "none";
 
 export interface ConnectionProfile {
   id: string;
@@ -39,6 +57,13 @@ export interface ConnectionProfile {
   aws_sso_region: string;
   aws_sso_account_id: string;
   aws_sso_role_name: string;
+  file_path?: string;
+  project_id?: string;
+  location?: string;
+  service_account_json?: string;
+  google_client_id?: string;
+  google_client_secret?: string;
+  ssl_mode?: string;
 }
 
 export interface ColumnDef {

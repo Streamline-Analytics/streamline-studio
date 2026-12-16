@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/streamline-core",
+    "crates/streamline-cli",
+    "src-tauri",
+]
+
+[profile.release]
+strip = true

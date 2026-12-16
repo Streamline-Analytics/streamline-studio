@@ -943,6 +943,13 @@ Output [2]: [id#1, total#2]";
             aws_sso_region: String::new(),
             aws_sso_account_id: String::new(),
             aws_sso_role_name: String::new(),
+            file_path: String::new(),
+            project_id: String::new(),
+            location: String::new(),
+            service_account_json: String::new(),
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            ssl_mode: String::new(),
         };
 
         assert_eq!(extract_warehouse_id(&profile).unwrap(), "wh12345");
@@ -1020,6 +1027,13 @@ Output [2]: [id#1, total#2]";
             aws_sso_region: String::new(),
             aws_sso_account_id: String::new(),
             aws_sso_role_name: String::new(),
+            file_path: String::new(),
+            project_id: String::new(),
+            location: String::new(),
+            service_account_json: String::new(),
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            ssl_mode: String::new(),
         };
 
         let items = list_activity(&profile).await.expect("list_activity should succeed");

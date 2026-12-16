@@ -88,11 +88,7 @@ pub struct AiSqlResponse {
 }
 
 fn config_path() -> PathBuf {
-    let base = dirs::data_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("com.streamline-analytics.studio")
-        .join("ai_config.json")
+    store::data_dir().join("ai_config.json")
 }
 
 pub fn load_config() -> AiConfig {
@@ -285,6 +281,27 @@ fn dialect_guide(engine: &str) -> &'static str {
         }
         "databricks" => {
             "Databricks Spark SQL. Use LIMIT N, `catalog`.`schema`.`table` backtick identifiers, DATE_SUB/CURRENT_DATE(), and Spark SQL functions."
+        }
+        "postgres" => {
+            "PostgreSQL / Amazon Redshift SQL. Use LIMIT N, \"schema\".\"table\" double-quote identifiers, ILIKE, DATE_TRUNC, and ::type casts."
+        }
+        "bigquery" => {
+            "Google BigQuery Standard SQL. Use LIMIT N, `project.dataset.table` backtick identifiers, SAFE_CAST, DATE_TRUNC, QUALIFY, and STRUCT/ARRAY syntax."
+        }
+        "duckdb" => {
+            "DuckDB SQL. Use LIMIT N, \"schema\".\"table\", QUALIFY, EXCLUDE, COLUMNS(*), and read_parquet()/read_csv() table functions."
+        }
+        "mysql" => {
+            "MySQL / MariaDB SQL. Use LIMIT N, `database`.`table` backtick identifiers, DATE_FORMAT, and IFNULL/COALESCE."
+        }
+        "clickhouse" => {
+            "ClickHouse SQL. Use LIMIT N, `database`.`table` backtick identifiers, toStartOfMonth/toDate, argMax, and MergeTree idioms."
+        }
+        "trino" => {
+            "Trino / Starburst SQL. Use LIMIT N, \"catalog\".\"schema\".\"table\" double-quote identifiers, DATE_TRUNC, and TRY_CAST."
+        }
+        "sqlite" => {
+            "SQLite SQL. Use LIMIT N, \"table\" double-quote identifiers, strftime, and COALESCE."
         }
         _ => "Standard ANSI SQL.",
     }

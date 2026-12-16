@@ -16,6 +16,13 @@
   --accent-athena: #f97316;
   --accent-snowflake: #38bdf8;
   --accent-databricks: #f43f5e;
+  --accent-postgres: #818cf8;
+  --accent-bigquery: #60a5fa;
+  --accent-duckdb: #facc15;
+  --accent-mysql: #2dd4bf;
+  --accent-clickhouse: #fbbf24;
+  --accent-trino: #c084fc;
+  --accent-sqlite: #94a3b8;
   --accent-green: #22c55e;
   --accent-red: #f87171;
   --accent-warn: #fbbf24;
@@ -50,6 +57,13 @@
   --accent-athena: #ea580c;
   --accent-snowflake: #0284c7;
   --accent-databricks: #e11d48;
+  --accent-postgres: #4f46e5;
+  --accent-bigquery: #1d4ed8;
+  --accent-duckdb: #ca8a04;
+  --accent-mysql: #0d9488;
+  --accent-clickhouse: #d97706;
+  --accent-trino: #9333ea;
+  --accent-sqlite: #475569;
   --accent-green: #16a34a;
   --accent-red: #dc2626;
   --accent-warn: #d97706;
@@ -236,6 +250,13 @@ html, body, #root {
 .badge-athena { background: rgba(249, 115, 22, 0.15); color: var(--accent-athena); border: 1px solid rgba(249, 115, 22, 0.38); }
 .badge-snowflake { background: rgba(56, 189, 248, 0.14); color: var(--accent-snowflake); border: 1px solid rgba(56, 189, 248, 0.38); }
 .badge-databricks { background: rgba(244, 63, 94, 0.14); color: var(--accent-databricks); border: 1px solid rgba(244, 63, 94, 0.38); }
+.badge-postgres { background: rgba(99, 102, 241, 0.14); color: var(--accent-postgres); border: 1px solid rgba(99, 102, 241, 0.38); }
+.badge-bigquery { background: rgba(59, 130, 246, 0.14); color: var(--accent-bigquery); border: 1px solid rgba(59, 130, 246, 0.38); }
+.badge-duckdb { background: rgba(234, 179, 8, 0.14); color: var(--accent-duckdb); border: 1px solid rgba(234, 179, 8, 0.42); }
+.badge-mysql { background: rgba(20, 184, 166, 0.14); color: var(--accent-mysql); border: 1px solid rgba(20, 184, 166, 0.38); }
+.badge-clickhouse { background: rgba(245, 158, 11, 0.14); color: var(--accent-clickhouse); border: 1px solid rgba(245, 158, 11, 0.4); }
+.badge-trino { background: rgba(168, 85, 247, 0.14); color: var(--accent-trino); border: 1px solid rgba(168, 85, 247, 0.38); }
+.badge-sqlite { background: rgba(100, 116, 139, 0.14); color: var(--accent-sqlite); border: 1px solid rgba(100, 116, 139, 0.38); }
 
 /* Workspace Split */
 .workspace {

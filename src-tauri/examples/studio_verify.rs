@@ -180,6 +180,13 @@ async fn verify_sqlserver(port: u16, password: String) {
         aws_sso_region: String::new(),
         aws_sso_account_id: String::new(),
         aws_sso_role_name: String::new(),
+        file_path: String::new(),
+        project_id: String::new(),
+        location: String::new(),
+        service_account_json: String::new(),
+        google_client_id: String::new(),
+        google_client_secret: String::new(),
+        ssl_mode: String::new(),
     };
 
     let info = mssql::test_connection(&profile).await.expect("SQL Server test_connection failed");

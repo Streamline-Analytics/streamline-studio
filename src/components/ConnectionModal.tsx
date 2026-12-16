@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { ConnectionProfile, EngineKind, AuthMode } from "../types";
 
 interface Props {
@@ -15,11 +16,37 @@ function defaultAuthForEngine(engine: EngineKind): AuthMode {
     case "athena":
       return "aws_profile";
     case "snowflake":
-      return "pat";
     case "databricks":
       return "pat";
+    case "bigquery":
+      return "gcloud_cli";
+    case "duckdb":
+    case "sqlite":
+      return "local_file";
+    case "trino":
+      return "none";
     default:
       return "sql_auth";
+  }
+}
+
+function defaultPortForEngine(engine: EngineKind): number {
+  switch (engine) {
+    case "postgres":
+      return 5432;
+    case "mysql":
+      return 3306;
+    case "clickhouse":
+      return 8443;
+    case "trino":
+      return 8080;
+    case "bigquery":
+      return 443;
+    case "duckdb":
+    case "sqlite":
+      return 0;
+    default:
+      return 1433;
   }
 }
 
@@ -29,16 +56,30 @@ function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
     name: "",
     engine,
     auth_mode: defaultAuthForEngine(engine),
-    host: "",
-    port: 1433,
-    database: engine === "athena" ? "default" : "",
-    username: "",
+    host: engine === "postgres" || engine === "mysql" || engine === "clickhouse" || engine === "trino" ? "localhost" : "",
+    port: defaultPortForEngine(engine),
+    database:
+      engine === "athena"
+        ? "default"
+        : engine === "postgres"
+        ? "postgres"
+        : engine === "clickhouse"
+        ? "default"
+        : "",
+    username: engine === "postgres" ? "postgres" : engine === "mysql" ? "root" : engine === "clickhouse" ? "default" : "",
     password: "",
     access_token: "",
     trust_server_certificate: engine === "sql_server",
     aws_profile: "default",
     aws_region: "ap-southeast-2",
-    catalog: engine === "athena" ? "AwsDataCatalog" : engine === "databricks" ? "main" : "",
+    catalog:
+      engine === "athena"
+        ? "AwsDataCatalog"
+        : engine === "databricks"
+        ? "main"
+        : engine === "trino"
+        ? "memory"
+        : "",
     workgroup: "primary",
     s3_output_location: "",
     result_fetcher: "Auto",
@@ -52,6 +93,13 @@ function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
     aws_sso_region: "ap-southeast-2",
     aws_sso_account_id: "",
     aws_sso_role_name: "",
+    file_path: engine === "duckdb" || engine === "sqlite" ? ":memory:" : "",
+    project_id: "",
+    location: "",
+    service_account_json: "",
+    google_client_id: "",
+    google_client_secret: "",
+    ssl_mode: "prefer",
   };
 }
 
@@ -64,25 +112,23 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
   const [saving, setSaving] = useState(false);
 
   const setEngine = (engine: EngineKind) => {
+    const fresh = emptyProfile(engine);
     setForm((f) => ({
-      ...f,
-      engine,
-      auth_mode: defaultAuthForEngine(engine),
-      trust_server_certificate: engine === "sql_server",
-      catalog:
-        engine === "athena"
-          ? f.catalog || "AwsDataCatalog"
-          : engine === "databricks"
-          ? f.catalog || "main"
-          : f.catalog,
-      schema_name:
-        engine === "snowflake"
-          ? f.schema_name || "PUBLIC"
-          : engine === "databricks"
-          ? f.schema_name || "default"
-          : f.schema_name,
+      ...fresh,
+      id: f.id,
+      name: f.name,
     }));
     setTestMsg(null);
+  };
+
+  const handleBrowseDbFile = async (ext: string[]) => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Database Files", extensions: ext }],
+    });
+    if (picked && typeof picked === "string") {
+      setForm((f) => ({ ...f, file_path: picked }));
+    }
   };
 
   const handleTest = async () => {
@@ -126,24 +172,37 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
             <label>Connection Name</label>
             <input
               className="text-input"
-              placeholder="e.g. Prod Fabric, Athena Silver, Snowflake Analytics, Databricks SQL"
+              placeholder="e.g. Prod Fabric, Local DuckDB, Analytics Postgres, BigQuery Prod"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
           </div>
 
           <div className="form-field">
-            <label>Engine</label>
+            <label>Engine (12 Native Engines)</label>
             <select
               className="select-input"
               value={form.engine}
               onChange={(e) => setEngine(e.target.value as EngineKind)}
             >
-              <option value="fabric">Microsoft Fabric Lakehouse / DW</option>
-              <option value="sql_server">SQL Server / Azure SQL</option>
-              <option value="athena">Amazon Athena (Rust Arrow/S3)</option>
-              <option value="snowflake">Snowflake (SQL REST + SSO)</option>
-              <option value="databricks">Databricks SQL (Unity Catalog)</option>
+              <optgroup label="Cloud Data Warehouses & Lakehouses">
+                <option value="fabric">Microsoft Fabric Lakehouse / DW</option>
+                <option value="athena">Amazon Athena (Rust Arrow/S3)</option>
+                <option value="snowflake">Snowflake (SQL REST + SSO)</option>
+                <option value="databricks">Databricks SQL (Unity Catalog)</option>
+                <option value="bigquery">Google BigQuery</option>
+                <option value="trino">Trino / Starburst</option>
+                <option value="clickhouse">ClickHouse</option>
+              </optgroup>
+              <optgroup label="Relational Databases">
+                <option value="sql_server">SQL Server / Azure SQL</option>
+                <option value="postgres">PostgreSQL / Redshift / Supabase</option>
+                <option value="mysql">MySQL / MariaDB / Aurora</option>
+              </optgroup>
+              <optgroup label="Embedded / Local Analytics">
+                <option value="duckdb">DuckDB / MotherDuck (Parquet, CSV, .duckdb)</option>
+                <option value="sqlite">SQLite (.sqlite / .db)</option>
+              </optgroup>
             </select>
           </div>
 
@@ -180,6 +239,53 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                 <option value="entra_sso">Microsoft Entra ID — Browser SSO (MFA)</option>
                 <option value="databricks_cli">Databricks CLI OAuth (`databricks auth login`)</option>
                 <option value="azure_cli">Azure CLI (`az login`)</option>
+              </select>
+            ) : form.engine === "bigquery" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="gcloud_cli">Google Cloud CLI (ADC / `gcloud auth`)</option>
+                <option value="service_account">Service Account JSON Key (Keychain)</option>
+                <option value="google_sso">Google OAuth2 Browser SSO (PKCE)</option>
+                <option value="access_token">Raw OAuth Bearer Token</option>
+              </select>
+            ) : form.engine === "duckdb" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="local_file">Local File (.duckdb / :memory: / Parquet)</option>
+                <option value="mother_duck">MotherDuck Cloud (Token)</option>
+              </select>
+            ) : form.engine === "sqlite" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="local_file">Local SQLite File (.sqlite / .db / :memory:)</option>
+              </select>
+            ) : form.engine === "postgres" || form.engine === "mysql" || form.engine === "clickhouse" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="sql_auth">Username &amp; Password (Keychain)</option>
+                <option value="access_token">Token / API Key</option>
+              </select>
+            ) : form.engine === "trino" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="none">No Auth / X-Trino-User (Local / Internal)</option>
+                <option value="sql_auth">Basic Auth (Username &amp; Password)</option>
+                <option value="access_token">OAuth / JWT Bearer Token</option>
               </select>
             ) : (
               <select
@@ -309,7 +415,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, aws_region: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Database / Schema</label>
                 <input
@@ -319,7 +424,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, database: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Workgroup</label>
                 <input
@@ -329,7 +433,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, workgroup: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Result Fetcher</label>
                 <select
@@ -343,7 +446,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   <option value="Api">GetQueryResults API</option>
                 </select>
               </div>
-
               <div className="form-field full">
                 <label>S3 Output Location</label>
                 <input
@@ -353,7 +455,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, s3_output_location: e.target.value })}
                 />
               </div>
-
               {form.auth_mode === "aws_sso" ? (
                 <>
                   <div className="form-field full">
@@ -438,7 +539,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, account: e.target.value, host: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Warehouse</label>
                 <input
@@ -448,7 +548,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, warehouse: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Role</label>
                 <input
@@ -458,7 +557,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, role: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Database</label>
                 <input
@@ -468,7 +566,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, database: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Default Schema</label>
                 <input
@@ -478,7 +575,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, schema_name: e.target.value })}
                 />
               </div>
-
               {(form.auth_mode === "pat" || form.auth_mode === "access_token") && (
                 <div className="form-field full">
                   <label>
@@ -492,7 +588,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   />
                 </div>
               )}
-
               {form.auth_mode === "external_browser" && (
                 <div className="form-field full">
                   <label>Snowflake Username / Email (opens browser SSO)</label>
@@ -504,30 +599,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   />
                 </div>
               )}
-
-              {form.auth_mode === "entra_sso" && (
-                <>
-                  <div className="form-field">
-                    <label>Email / Login Hint (optional)</label>
-                    <input
-                      className="text-input"
-                      placeholder="you@company.com"
-                      value={form.username}
-                      onChange={(e) => setForm({ ...form, username: e.target.value })}
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label>Entra Tenant ID (optional)</label>
-                    <input
-                      className="text-input"
-                      placeholder="organizations (auto) or tenant GUID"
-                      value={form.tenant_id}
-                      onChange={(e) => setForm({ ...form, tenant_id: e.target.value })}
-                    />
-                  </div>
-                </>
-              )}
-
               {form.auth_mode === "sql_auth" && (
                 <>
                   <div className="form-field">
@@ -563,7 +634,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, host: e.target.value })}
                 />
               </div>
-
               <div className="form-field full">
                 <label>SQL Warehouse ID or HTTP Path</label>
                 <input
@@ -573,7 +643,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, http_path: e.target.value, warehouse: "" })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Unity Catalog</label>
                 <input
@@ -583,7 +652,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, catalog: e.target.value })}
                 />
               </div>
-
               <div className="form-field">
                 <label>Default Schema</label>
                 <input
@@ -593,7 +661,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, database: e.target.value, schema_name: e.target.value })}
                 />
               </div>
-
               {form.auth_mode === "pat" && (
                 <div className="form-field full">
                   <label>Personal Access Token (dapi..., stored in Keychain)</label>
@@ -606,7 +673,6 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   />
                 </div>
               )}
-
               {form.auth_mode === "entra_sso" && (
                 <>
                   <div className="form-field">
@@ -627,6 +693,250 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       onChange={(e) => setForm({ ...form, tenant_id: e.target.value })}
                     />
                   </div>
+                </>
+              )}
+            </>
+          )}
+
+          {form.engine === "bigquery" && (
+            <>
+              <div className="form-field">
+                <label>GCP Project ID</label>
+                <input
+                  className="text-input"
+                  placeholder="my-gcp-project-id"
+                  value={form.project_id || ""}
+                  onChange={(e) => setForm({ ...form, project_id: e.target.value })}
+                />
+              </div>
+              <div className="form-field">
+                <label>Location / Region (optional)</label>
+                <input
+                  className="text-input"
+                  placeholder="US, EU, australia-southeast1"
+                  value={form.location || ""}
+                  onChange={(e) => setForm({ ...form, location: e.target.value })}
+                />
+              </div>
+              <div className="form-field full">
+                <label>Default Dataset (optional)</label>
+                <input
+                  className="text-input"
+                  placeholder="analytics"
+                  value={form.database}
+                  onChange={(e) => setForm({ ...form, database: e.target.value })}
+                />
+              </div>
+              {form.auth_mode === "service_account" && (
+                <div className="form-field full">
+                  <label>Service Account JSON Key (stored in OS Keychain)</label>
+                  <textarea
+                    className="ai-textarea"
+                    rows={4}
+                    placeholder='{"type":"service_account","client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----..."}'
+                    value={form.service_account_json || ""}
+                    onChange={(e) => setForm({ ...form, service_account_json: e.target.value })}
+                  />
+                </div>
+              )}
+              {form.auth_mode === "google_sso" && (
+                <>
+                  <div className="form-field full">
+                    <label>Google OAuth Desktop Client ID</label>
+                    <input
+                      className="text-input"
+                      placeholder="xxxx.apps.googleusercontent.com"
+                      value={form.google_client_id || ""}
+                      onChange={(e) => setForm({ ...form, google_client_id: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field full">
+                    <label>Google OAuth Client Secret (optional, Keychain)</label>
+                    <input
+                      className="text-input"
+                      type="password"
+                      value={form.google_client_secret || ""}
+                      onChange={(e) => setForm({ ...form, google_client_secret: e.target.value })}
+                    />
+                  </div>
+                </>
+              )}
+              {form.auth_mode === "access_token" && (
+                <div className="form-field full">
+                  <label>Google OAuth Bearer Access Token</label>
+                  <input
+                    className="text-input"
+                    type="password"
+                    value={form.access_token}
+                    onChange={(e) => setForm({ ...form, access_token: e.target.value })}
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {(form.engine === "duckdb" || form.engine === "sqlite") && (
+            <>
+              {form.engine === "duckdb" && form.auth_mode === "mother_duck" ? (
+                <>
+                  <div className="form-field full">
+                    <label>MotherDuck Database (optional, e.g. my_db)</label>
+                    <input
+                      className="text-input"
+                      placeholder="my_db (or blank for default md:)"
+                      value={form.database}
+                      onChange={(e) => setForm({ ...form, database: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field full">
+                    <label>MotherDuck Token (stored in Keychain)</label>
+                    <input
+                      className="text-input"
+                      type="password"
+                      placeholder="eyJ..."
+                      value={form.access_token}
+                      onChange={(e) => setForm({ ...form, access_token: e.target.value })}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="form-field full">
+                  <label>
+                    Database File Path (or <code>:memory:</code> for scratchpad / Parquet queries)
+                  </label>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="text-input"
+                      style={{ flex: 1 }}
+                      placeholder=":memory: or /path/to/analytics.duckdb"
+                      value={form.file_path || ""}
+                      onChange={(e) => setForm({ ...form, file_path: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        void handleBrowseDbFile(
+                          form.engine === "duckdb" ? ["duckdb", "ddb", "db"] : ["sqlite", "sqlite3", "db"]
+                        )
+                      }
+                    >
+                      Browse...
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {(form.engine === "postgres" ||
+            form.engine === "mysql" ||
+            form.engine === "clickhouse" ||
+            form.engine === "trino") && (
+            <>
+              <div className="form-field">
+                <label>Host / URL</label>
+                <input
+                  className="text-input"
+                  placeholder={
+                    form.engine === "postgres"
+                      ? "localhost or db.xxx.supabase.co"
+                      : form.engine === "mysql"
+                      ? "localhost or mydb.rds.amazonaws.com"
+                      : form.engine === "clickhouse"
+                      ? "localhost or xxx.clickhouse.cloud"
+                      : "localhost or trino.company.com"
+                  }
+                  value={form.host}
+                  onChange={(e) => setForm({ ...form, host: e.target.value })}
+                />
+              </div>
+              <div className="form-field">
+                <label>Port</label>
+                <input
+                  className="text-input"
+                  type="number"
+                  value={form.port}
+                  onChange={(e) => setForm({ ...form, port: Number(e.target.value) || defaultPortForEngine(form.engine) })}
+                />
+              </div>
+
+              {form.engine === "trino" && (
+                <div className="form-field">
+                  <label>Catalog</label>
+                  <input
+                    className="text-input"
+                    placeholder="iceberg / hive / memory"
+                    value={form.catalog}
+                    onChange={(e) => setForm({ ...form, catalog: e.target.value })}
+                  />
+                </div>
+              )}
+
+              <div className="form-field">
+                <label>{form.engine === "trino" ? "Default Schema" : "Database"}</label>
+                <input
+                  className="text-input"
+                  placeholder={form.engine === "postgres" ? "postgres" : "default"}
+                  value={form.database}
+                  onChange={(e) => setForm({ ...form, database: e.target.value })}
+                />
+              </div>
+
+              <div className="form-field">
+                <label>TLS / SSL Mode</label>
+                <select
+                  className="select-input"
+                  value={form.ssl_mode || "prefer"}
+                  onChange={(e) => setForm({ ...form, ssl_mode: e.target.value })}
+                >
+                  <option value="prefer">Prefer TLS (auto)</option>
+                  <option value="require">Require TLS</option>
+                  <option value="disable">Disable (local/dev)</option>
+                </select>
+              </div>
+
+              {form.auth_mode === "access_token" ? (
+                <>
+                  <div className="form-field">
+                    <label>Username (optional)</label>
+                    <input
+                      className="text-input"
+                      value={form.username}
+                      onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>Token / API Key (Keychain)</label>
+                    <input
+                      className="text-input"
+                      type="password"
+                      value={form.access_token}
+                      onChange={(e) => setForm({ ...form, access_token: e.target.value })}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="form-field">
+                    <label>Username</label>
+                    <input
+                      className="text-input"
+                      value={form.username}
+                      onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    />
+                  </div>
+                  {form.auth_mode !== "none" && (
+                    <div className="form-field">
+                      <label>Password (stored in Keychain)</label>
+                      <input
+                        className="text-input"
+                        type="password"
+                        value={form.password}
+                        onChange={(e) => setForm({ ...form, password: e.target.value })}
+                      />
+                    </div>
+                  )}
                 </>
               )}
             </>

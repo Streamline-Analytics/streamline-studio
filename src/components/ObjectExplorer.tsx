@@ -181,7 +181,7 @@ export const ObjectExplorer: React.FC<Props> = ({
       <div className="sidebar-tree">
         {connections.length === 0 && (
           <div style={{ padding: 14, color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
-            No connections yet. Click <strong>+</strong> to add Fabric, SQL Server, Athena, Snowflake, or Databricks.
+            No connections yet. Click <strong>+</strong> to add Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, or SQLite.
           </div>
         )}
 
@@ -203,6 +203,14 @@ export const ObjectExplorer: React.FC<Props> = ({
                     ? "DBX"
                     : conn.engine === "snowflake"
                     ? "SNOW"
+                    : conn.engine === "postgres"
+                    ? "PG"
+                    : conn.engine === "bigquery"
+                    ? "BQ"
+                    : conn.engine === "duckdb"
+                    ? "DUCK"
+                    : conn.engine === "clickhouse"
+                    ? "CH"
                     : conn.engine}
                 </span>
                 <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>

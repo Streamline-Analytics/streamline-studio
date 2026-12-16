@@ -1,0 +1,18 @@
+[package]
+name = "streamline-cli"
+version = "0.4.0"
+edition = "2021"
+description = "Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar engine (12 native SQL engines)"
+license = "MIT"
+
+[[bin]]
+name = "streamline"
+path = "src/main.rs"
+
+[dependencies]
+streamline-core = { path = "../streamline-core" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }

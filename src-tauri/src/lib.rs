@@ -1,22 +1,16 @@
-pub mod ai;
-pub mod athena;
-pub mod aws_sso;
-pub mod databricks;
-pub mod entra_sso;
-pub mod io_transfer;
-pub mod models;
-pub mod mssql;
-pub mod snowflake;
-pub mod store;
+pub use streamline_core::*;
 
-use models::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use streamline_core::models::{
+    ActiveSessionItem, ColumnItem, ConnectionProfile, EngineKind, ImportColumnSpec, ImportPreview,
+    ObjectItem, QueryResultPayload, ResultSetGrid,
+};
 use tauri::State;
 use tokio::task::AbortHandle;
 
-pub struct AppState {
-    pub active_queries: Mutex<HashMap<String, AbortHandle>>,
+struct AppState {
+    active_queries: Mutex<HashMap<String, AbortHandle>>,
 }
 
 #[tauri::command]
@@ -25,68 +19,46 @@ fn get_connections() -> Vec<ConnectionProfile> {
 }
 
 #[tauri::command]
-fn save_connection(mut profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
-    if profile.id.trim().is_empty() {
-        profile.id = uuid::Uuid::new_v4().to_string();
+fn save_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
+    let mut conns = store::load_connections();
+    let mut p = profile;
+    if p.id.trim().is_empty() {
+        p.id = uuid::Uuid::new_v4().to_string();
     }
-    let mut all = store::load_connections();
-    if let Some(existing) = all.iter_mut().find(|c| c.id == profile.id) {
-        *existing = profile;
+    if let Some(existing) = conns.iter_mut().find(|c| c.id == p.id) {
+        *existing = p;
     } else {
-        all.push(profile);
+        conns.push(p);
     }
-    store::save_connections(&all)?;
-    Ok(all)
+    store::save_connections(&conns)?;
+    Ok(conns)
 }
 
 #[tauri::command]
 fn delete_connection(id: String) -> Result<Vec<ConnectionProfile>, String> {
-    entra_sso::clear_cached_token(&id);
-    aws_sso::clear_cached_credentials(&id);
-    snowflake::clear_session_cache(&id);
+    let mut conns = store::load_connections();
+    conns.retain(|c| c.id != id);
     store::delete_secrets(&id);
-    let mut all = store::load_connections();
-    all.retain(|c| c.id != id);
-    store::save_connections(&all)?;
-    Ok(all)
+    store::save_connections(&conns)?;
+    Ok(conns)
 }
 
 #[tauri::command]
 async fn test_connection(profile: ConnectionProfile) -> Result<String, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => mssql::test_connection(&profile).await,
-        EngineKind::Athena => tokio::task::spawn_blocking(move || athena::test_connection(&profile))
-            .await
-            .map_err(|e| format!("Athena task panicked: {}", e))?,
-        EngineKind::Snowflake => snowflake::test_connection(&profile).await,
-        EngineKind::Databricks => databricks::test_connection(&profile).await,
-    }
+    dispatcher::test_connection(&profile).await
 }
 
 #[tauri::command]
 async fn list_databases(profile: ConnectionProfile) -> Result<Vec<String>, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => mssql::list_databases(&profile).await,
-        EngineKind::Athena => tokio::task::spawn_blocking(move || athena::list_databases(&profile))
-            .await
-            .map_err(|e| format!("Athena task panicked: {}", e))?,
-        EngineKind::Snowflake => snowflake::list_databases(&profile).await,
-        EngineKind::Databricks => databricks::list_databases(&profile).await,
-    }
+    dispatcher::list_databases(&profile).await
 }
 
 #[tauri::command]
-async fn list_objects(profile: ConnectionProfile, database: String) -> Result<Vec<ObjectItem>, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => mssql::list_objects(&profile, &database).await,
-        EngineKind::Athena => {
-            tokio::task::spawn_blocking(move || athena::list_objects(&profile, &database))
-                .await
-                .map_err(|e| format!("Athena task panicked: {}", e))?
-        }
-        EngineKind::Snowflake => snowflake::list_objects(&profile, &database).await,
-        EngineKind::Databricks => databricks::list_objects(&profile, &database).await,
-    }
+async fn list_objects(
+    profile: ConnectionProfile,
+    database: String,
+) -> Result<Vec<ObjectItem>, String> {
+    dispatcher::list_objects(&profile, &database).await
 }
 
 #[tauri::command]
@@ -96,18 +68,7 @@ async fn list_columns(
     schema: String,
     table: String,
 ) -> Result<Vec<ColumnItem>, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => {
-            mssql::list_columns(&profile, &database, &schema, &table).await
-        }
-        EngineKind::Athena => {
-            tokio::task::spawn_blocking(move || athena::list_columns(&profile, &database, &table))
-                .await
-                .map_err(|e| format!("Athena task panicked: {}", e))?
-        }
-        EngineKind::Snowflake => snowflake::list_columns(&profile, &database, &schema, &table).await,
-        EngineKind::Databricks => databricks::list_columns(&profile, &database, &table).await,
-    }
+    dispatcher::list_columns(&profile, &database, &schema, &table).await
 }
 
 #[tauri::command]
@@ -118,18 +79,7 @@ async fn script_object(
     name: String,
     kind: String,
 ) -> Result<String, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => {
-            mssql::script_object(&profile, &database, &schema, &name, &kind).await
-        }
-        EngineKind::Athena => {
-            tokio::task::spawn_blocking(move || athena::script_object(&profile, &database, &name, &kind))
-                .await
-                .map_err(|e| format!("Athena task panicked: {}", e))?
-        }
-        EngineKind::Snowflake => snowflake::script_object(&profile, &database, &schema, &name, &kind).await,
-        EngineKind::Databricks => databricks::script_object(&profile, &database, &name, &kind).await,
-    }
+    dispatcher::script_object(&profile, &database, &schema, &name, &kind).await
 }
 
 #[tauri::command]
@@ -143,37 +93,25 @@ async fn execute_query(
     estimated_plan: Option<bool>,
     actual_plan: Option<bool>,
 ) -> Result<QueryResultPayload, String> {
-    let max_r = max_rows.unwrap_or(50_000);
+    let limit = max_rows.unwrap_or(50_000);
     let est_plan = estimated_plan.unwrap_or(false);
     let act_plan = actual_plan.unwrap_or(false);
 
     let handle = tokio::spawn(async move {
-        match profile.engine {
-            EngineKind::Fabric | EngineKind::SqlServer => {
-                mssql::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
-            }
-            EngineKind::Athena => tokio::task::spawn_blocking(move || {
-                athena::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan)
-            })
+        dispatcher::execute_query(&profile, database.as_deref(), &sql, limit, est_plan, act_plan)
             .await
-            .map_err(|e| format!("Athena task panicked: {}", e))?,
-            EngineKind::Snowflake => {
-                snowflake::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
-            }
-            EngineKind::Databricks => {
-                databricks::execute_query(&profile, database.as_deref(), &sql, max_r, est_plan, act_plan).await
-            }
-        }
     });
 
     {
-        let mut map = state.active_queries.lock().unwrap();
-        map.insert(tab_id.clone(), handle.abort_handle());
+        let mut map = state.active_queries.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = map.insert(tab_id.clone(), handle.abort_handle()) {
+            prev.abort();
+        }
     }
 
     let result = handle.await;
-    {
-        let mut map = state.active_queries.lock().unwrap();
+
+    if let Ok(mut map) = state.active_queries.lock() {
         map.remove(&tab_id);
     }
 
@@ -186,28 +124,27 @@ async fn execute_query(
 
 #[tauri::command]
 fn cancel_query(state: State<'_, AppState>, tab_id: String) -> bool {
-    let mut map = state.active_queries.lock().unwrap();
-    if let Some(h) = map.remove(&tab_id) {
-        h.abort();
-        true
-    } else {
-        false
+    if let Ok(mut map) = state.active_queries.lock() {
+        if let Some(handle) = map.remove(&tab_id) {
+            handle.abort();
+            return true;
+        }
     }
+    false
 }
 
 #[tauri::command]
 async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
-    let (scope, tag, label) = match profile.engine {
-        EngineKind::Databricks => (
-            entra_sso::SCOPE_DATABRICKS,
-            entra_sso::TAG_DATABRICKS,
-            "Azure Databricks",
-        ),
-        _ => (
-            entra_sso::SCOPE_SQL,
-            entra_sso::TAG_SQL,
-            "Microsoft Fabric / Azure SQL",
-        ),
+    let is_dbx = profile.engine == EngineKind::Databricks;
+    let scope = if is_dbx {
+        entra_sso::SCOPE_DATABRICKS
+    } else {
+        entra_sso::SCOPE_SQL
+    };
+    let tag = if is_dbx {
+        entra_sso::TAG_DATABRICKS
+    } else {
+        entra_sso::TAG_SQL
     };
     entra_sso::clear_cached_token(&profile.id);
     let _ = entra_sso::interactive_sign_in(
@@ -219,14 +156,31 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
         true,
     )
     .await?;
-    Ok(format!("Microsoft Entra ID SSO sign-in succeeded ({})", label))
+    Ok(format!(
+        "Signed in with Microsoft Entra ID SSO ({}).",
+        if is_dbx { "Databricks" } else { "Fabric / Azure SQL" }
+    ))
+}
+
+#[tauri::command]
+async fn google_sso_login(profile: ConnectionProfile) -> Result<String, String> {
+    let conn_id = profile.id.clone();
+    let cid = profile.google_client_id.clone();
+    let csec = profile.google_client_secret.clone();
+    tokio::task::spawn_blocking(move || {
+        google_sso::clear_cached_token(&conn_id);
+        let _ = google_sso::interactive_google_sso_login(&conn_id, &cid, &csec)?;
+        Ok("Signed in with Google Cloud OAuth2 SSO (BigQuery).".to_string())
+    })
+    .await
+    .map_err(|e| format!("Google SSO task panicked: {}", e))?
 }
 
 #[tauri::command]
 fn refresh_azure_token() -> Result<String, String> {
     mssql::clear_azure_token_cache();
     let _ = mssql::fetch_azure_cli_token()?;
-    Ok("Azure Entra ID token refreshed via Azure CLI.".to_string())
+    Ok("Azure Entra ID access token refreshed!".to_string())
 }
 
 #[tauri::command]
@@ -235,10 +189,7 @@ async fn azure_cli_login() -> Result<String, String> {
         let candidates = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az", "/usr/bin/az"];
         let mut last_err = String::new();
         for bin in candidates {
-            match std::process::Command::new(bin)
-                .args(["login"])
-                .output()
-            {
+            match std::process::Command::new(bin).args(["login"]).output() {
                 Ok(out) if out.status.success() => {
                     mssql::clear_azure_token_cache();
                     let _ = mssql::fetch_azure_cli_token();
@@ -315,7 +266,7 @@ async fn aws_sso_login(aws_profile: String) -> Result<String, String> {
                 .output()
             {
                 Ok(out) if out.status.success() => {
-                    return Ok(format!("AWS SSO login succeeded for profile '{}'", profile));
+                    return Ok(format!("AWS SSO login succeeded for profile '{}'!", profile));
                 }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -326,26 +277,30 @@ async fn aws_sso_login(aws_profile: String) -> Result<String, String> {
                 Err(e) => last_err = e.to_string(),
             }
         }
-        Err(format!("AWS SSO login failed for '{}': {}", profile, last_err))
+        Err(format!(
+            "AWS SSO login failed for profile '{}': {}",
+            profile, last_err
+        ))
     })
     .await
-    .map_err(|e| format!("AWS SSO login task failed: {}", e))?
+    .map_err(|e| format!("AWS SSO task failed: {}", e))?
 }
 
 #[tauri::command]
 async fn databricks_cli_login(host: String) -> Result<String, String> {
-    let h = host.trim().to_string();
-    let candidate = if h.starts_with("http://") || h.starts_with("https://") {
-        h
+    let trimmed = host.trim().trim_end_matches('/');
+    let url = if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("http://") {
+        return Err("Databricks workspace host must use https://.".to_string());
     } else {
-        format!("https://{}", h)
+        format!("https://{}", trimmed)
     };
-    let parsed = url::Url::parse(&candidate)
-        .map_err(|_| "Invalid Databricks workspace host URL.".to_string())?;
-    if parsed.scheme() != "https" {
-        return Err("Databricks CLI login requires an HTTPS workspace host.".to_string());
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid Databricks host URL.".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Invalid Databricks HTTPS workspace URL.".to_string());
     }
-    let url = parsed.as_str().trim_end_matches('/').to_string();
+    let clean_url = parsed.to_string();
     tokio::task::spawn_blocking(move || {
         let candidates = [
             "databricks",
@@ -356,11 +311,11 @@ async fn databricks_cli_login(host: String) -> Result<String, String> {
         let mut last_err = String::new();
         for bin in candidates {
             match std::process::Command::new(bin)
-                .args(["auth", "login", "--host", &url])
+                .args(["auth", "login", "--host", &clean_url])
                 .output()
             {
                 Ok(out) if out.status.success() => {
-                    return Ok(format!("Databricks OAuth login succeeded for {}", url));
+                    return Ok(format!("Databricks OAuth login succeeded for {}!", clean_url));
                 }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -382,44 +337,26 @@ async fn list_activity(
     profile: ConnectionProfile,
     database: Option<String>,
 ) -> Result<Vec<ActiveSessionItem>, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => {
-            mssql::list_activity(&profile, database.as_deref()).await
-        }
-        EngineKind::Snowflake => snowflake::list_activity(&profile).await,
-        EngineKind::Databricks => databricks::list_activity(&profile).await,
-        EngineKind::Athena => tokio::task::spawn_blocking(move || athena::list_activity(&profile))
-            .await
-            .map_err(|e| format!("Athena activity task panicked: {}", e))?,
-    }
+    dispatcher::list_activity(&profile, database.as_deref()).await
 }
 
 #[tauri::command]
-async fn kill_session(profile: ConnectionProfile, session_id: String) -> Result<String, String> {
-    match profile.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => mssql::kill_session(&profile, &session_id).await,
-        EngineKind::Snowflake => snowflake::kill_session(&profile, &session_id).await,
-        EngineKind::Databricks => databricks::kill_session(&profile, &session_id).await,
-        EngineKind::Athena => {
-            tokio::task::spawn_blocking(move || athena::kill_session(&profile, &session_id))
-                .await
-                .map_err(|e| format!("Athena stop query task panicked: {}", e))?
-        }
-    }
+async fn kill_session(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    session_id: String,
+) -> Result<String, String> {
+    dispatcher::kill_session(&profile, database.as_deref(), &session_id).await
 }
 
 #[tauri::command]
 fn read_sql_file(path: String) -> Result<String, String> {
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot read file: {}", e))?;
-    if meta.len() > 20 * 1024 * 1024 {
-        return Err("SQL file exceeds 20 MB limit.".into());
-    }
-    std::fs::read_to_string(&path).map_err(|e| format!("Failed reading file: {}", e))
+    std::fs::read_to_string(&path).map_err(|e| format!("Failed reading {}: {}", path, e))
 }
 
 #[tauri::command]
 fn write_sql_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("Failed saving file: {}", e))
+    std::fs::write(&path, content).map_err(|e| format!("Failed writing {}: {}", path, e))
 }
 
 #[tauri::command]
@@ -445,7 +382,11 @@ async fn ai_generate_sql(req: ai::AiSqlRequest) -> Result<ai::AiSqlResponse, Str
 }
 
 #[tauri::command]
-async fn export_results(grid: ResultSetGrid, path: String, format: String) -> Result<usize, String> {
+async fn export_results(
+    grid: ResultSetGrid,
+    path: String,
+    format: String,
+) -> Result<usize, String> {
     tokio::task::spawn_blocking(move || io_transfer::export_result_set(&grid, &path, &format))
         .await
         .map_err(|e| format!("Export task failed: {}", e))?
@@ -475,7 +416,16 @@ async fn run_import(
         .await
         .map_err(|e| format!("File read failed: {}", e))??;
 
-    mssql::bulk_import_table(&profile, &database, &schema, &table, &columns, &rows, create_table).await
+    mssql::bulk_import_table(
+        &profile,
+        &database,
+        &schema,
+        &table,
+        &columns,
+        &rows,
+        create_table,
+    )
+    .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -497,6 +447,7 @@ pub fn run() {
             execute_query,
             cancel_query,
             entra_sso_login,
+            google_sso_login,
             refresh_azure_token,
             azure_cli_login,
             aws_native_sso_login,

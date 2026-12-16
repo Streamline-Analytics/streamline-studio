@@ -1,0 +1,992 @@
+//! Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar binary.
+//! Shares `streamline-core` (all 12 native SQL engines, OS Keychain SSO, zero ODBC/pyodbc).
+
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use streamline_core::models::{ConnectionProfile, QueryResultPayload, ResultSetGrid};
+use streamline_core::{ai, dispatcher, io_transfer, store};
+
+#[derive(Parser)]
+#[command(
+    name = "streamline",
+    version,
+    about = "Streamline Studio CLI, MCP Server, and VS Code RPC engine (12 native SQL engines, zero ODBC)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, ValueEnum)]
+enum OutputFormat {
+    Json,
+    Csv,
+    Markdown,
+    Table,
+}
+
+#[derive(Clone, ValueEnum)]
+enum DeployMode {
+    View,
+    Ddl,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List saved Streamline Studio connections (secrets scrubbed)
+    ListConnections {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test connectivity to a saved connection
+    Test {
+        #[arg(long)]
+        conn: String,
+    },
+    /// List databases / datasets / schemas
+    Databases {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List tables, views, procedures, and functions
+    Objects {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List columns and primary keys for a table or view
+    Columns {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: String,
+        #[arg(long, default_value = "dbo")]
+        schema: String,
+        #[arg(long)]
+        table: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retrieve CREATE DDL for a table, view, procedure, or function
+    Ddl {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: String,
+        #[arg(long, default_value = "dbo")]
+        schema: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "VIEW")]
+        kind: String,
+    },
+    /// Run a zero-scan Estimated Execution Plan (or Actual Plan with --actual)
+    Explain {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: Option<String>,
+        #[arg(long)]
+        sql: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        actual: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a SQL query (strictly read-only by default; pass --allow-write for DDL/DML)
+    Query {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: Option<String>,
+        #[arg(long)]
+        sql: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+        #[arg(long, default_value_t = 1000)]
+        max_rows: usize,
+        #[arg(long)]
+        allow_write: bool,
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Deploy SQL view or DDL files safely (drop-in replacement for pyodbc deploy scripts)
+    Deploy {
+        #[arg(long)]
+        conn: String,
+        #[arg(long)]
+        db: Option<String>,
+        #[arg(long, value_enum, default_value_t = DeployMode::View)]
+        mode: DeployMode,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Run as a Model Context Protocol (MCP) JSON-RPC stdio server for local AI agents
+    Mcp {
+        /// Allow non-read-only SQL statements in execute_query
+        #[arg(long)]
+        allow_write: bool,
+        /// Expose deploy_view tool (strictly restricted to CREATE [OR ALTER|OR REPLACE] VIEW)
+        #[arg(long)]
+        allow_view_deploy: bool,
+    },
+    /// Run as a JSON-RPC 2.0 stdio sidecar backend for the VS Code / Cursor extension
+    Rpc,
+}
+
+fn find_connection(conn_ref: &str) -> Result<ConnectionProfile, String> {
+    let conns = store::load_connections();
+    let needle = conn_ref.trim();
+    conns
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(needle) || c.name.eq_ignore_ascii_case(needle))
+        .or_else(|| {
+            let low = needle.to_ascii_lowercase();
+            conns.iter().find(|c| c.name.to_ascii_lowercase().contains(&low))
+        })
+        .cloned()
+        .ok_or_else(|| {
+            let names: Vec<String> = conns.iter().map(|c| format!("'{}'", c.name)).collect();
+            format!(
+                "Connection '{}' not found. Available: [{}]",
+                conn_ref,
+                names.join(", ")
+            )
+        })
+}
+
+fn read_sql_input(sql: Option<String>, file: Option<PathBuf>) -> Result<String, String> {
+    match (sql, file) {
+        (Some(s), _) => Ok(s),
+        (None, Some(path)) => {
+            std::fs::read_to_string(&path).map_err(|e| format!("Failed reading {:?}: {}", path, e))
+        }
+        (None, None) => Err("Provide either --sql \"...\" or --file path.sql".to_string()),
+    }
+}
+
+pub fn validate_view_deploy_sql(sql: &str) -> Result<(), String> {
+    let upper = sql.to_ascii_uppercase();
+    let has_create_view = upper.contains("CREATE OR ALTER VIEW")
+        || upper.contains("CREATE OR REPLACE VIEW")
+        || upper.contains("CREATE VIEW");
+    if !has_create_view {
+        return Err("Refusing view deploy: SQL does not contain CREATE [OR ALTER|OR REPLACE] VIEW.".to_string());
+    }
+    for forbidden in ["DROP TABLE", "TRUNCATE TABLE", "DELETE FROM"] {
+        if upper.contains(forbidden) {
+            return Err(format!(
+                "Refusing view deploy: forbidden statement '{}' detected in view script.",
+                forbidden
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_grid_markdown(grid: &ResultSetGrid) -> String {
+    if grid.columns.is_empty() {
+        return "(0 columns)".to_string();
+    }
+    let mut out = String::new();
+    out.push('|');
+    for c in &grid.columns {
+        out.push_str(&format!(" {} |", c.name.replace('|', "\\|")));
+    }
+    out.push('\n');
+    out.push('|');
+    for _ in &grid.columns {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for r in &grid.rows {
+        out.push('|');
+        for cell in r {
+            let v = cell.as_deref().unwrap_or("NULL").replace('|', "\\|").replace('\n', " ");
+            out.push_str(&format!(" {} |", v));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn format_grid_csv(grid: &ResultSetGrid) -> String {
+    let mut lines = Vec::new();
+    let esc = |s: &str| {
+        if s.contains(',') || s.contains('"') || s.contains('\n') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    lines.push(grid.columns.iter().map(|c| esc(&c.name)).collect::<Vec<_>>().join(","));
+    for r in &grid.rows {
+        lines.push(
+            r.iter()
+                .map(|c| c.as_deref().map(esc).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    lines.join("\n")
+}
+
+fn format_grid_table(grid: &ResultSetGrid) -> String {
+    if grid.columns.is_empty() {
+        return "(no result rows)".to_string();
+    }
+    let mut widths: Vec<usize> = grid.columns.iter().map(|c| c.name.len().min(48)).collect();
+    for r in &grid.rows {
+        for (i, cell) in r.iter().enumerate() {
+            if let Some(w) = widths.get_mut(i) {
+                let len = cell.as_deref().unwrap_or("NULL").len().min(48);
+                if len > *w {
+                    *w = len;
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, c) in grid.columns.iter().enumerate() {
+        out.push_str(&format!("{:width$}  ", c.name, width = widths[i]));
+    }
+    out.push('\n');
+    for w in &widths {
+        out.push_str(&format!("{}  ", "-".repeat(*w)));
+    }
+    out.push('\n');
+    for r in &grid.rows {
+        for (i, cell) in r.iter().enumerate() {
+            let raw = cell.as_deref().unwrap_or("NULL").replace('\n', " ");
+            let trunc = if raw.len() > 48 { format!("{}…", &raw[..47]) } else { raw };
+            out.push_str(&format!("{:width$}  ", trunc, width = widths[i]));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn scrubbed_connections_json() -> Value {
+    let conns = store::load_connections();
+    let list: Vec<Value> = conns
+        .into_iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "name": c.name,
+                "engine": c.engine.as_str(),
+                "auth_mode": c.auth_mode,
+                "host": c.host,
+                "database": c.database,
+                "project_id": c.project_id,
+                "file_path": c.file_path,
+                "catalog": c.catalog
+            })
+        })
+        .collect();
+    Value::Array(list)
+}
+
+fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "list_connections",
+            "description": "List all saved Streamline Studio database connections (across Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, and SQLite).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_databases",
+            "description": "List databases, datasets, or schemas for a saved connection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string", "description": "Connection name or ID from list_connections" }
+                },
+                "required": ["connection"]
+            }
+        }),
+        json!({
+            "name": "list_objects",
+            "description": "List tables, views, stored procedures, and functions in a database/schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" }
+                },
+                "required": ["connection", "database"]
+            }
+        }),
+        json!({
+            "name": "list_columns",
+            "description": "List columns, data types, nullability, and primary keys for a table or view.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "schema": { "type": "string", "default": "dbo" },
+                    "table": { "type": "string" }
+                },
+                "required": ["connection", "database", "table"]
+            }
+        }),
+        json!({
+            "name": "script_object",
+            "description": "Return the CREATE SQL definition for a view, table, procedure, or function.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "schema": { "type": "string", "default": "dbo" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "default": "VIEW" }
+                },
+                "required": ["connection", "database", "name"]
+            }
+        }),
+        json!({
+            "name": "explain_query",
+            "description": "Run a zero-scan Estimated Execution Plan (EXPLAIN / SHOWPLAN_XML / BigQuery dryRun) to validate syntax, schema, and cost before executing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "sql": { "type": "string" },
+                    "actual": { "type": "boolean", "default": false }
+                },
+                "required": ["connection", "sql"]
+            }
+        }),
+        json!({
+            "name": "execute_query",
+            "description": if allow_write {
+                "Execute a SQL query against a saved connection (writes enabled via --allow-write)."
+            } else {
+                "Execute a read-only SQL SELECT/WITH/SHOW/DESCRIBE query against a saved connection. Writes/DDL are blocked by safety gate."
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "sql": { "type": "string" },
+                    "max_rows": { "type": "integer", "default": 200 }
+                },
+                "required": ["connection", "sql"]
+            }
+        }),
+        json!({
+            "name": "list_activity",
+            "description": "Inspect currently running queries / active sessions on a connection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" }
+                },
+                "required": ["connection"]
+            }
+        }),
+    ];
+
+    if allow_view_deploy || allow_write {
+        tools.push(json!({
+            "name": "deploy_view",
+            "description": "Deploy a CREATE [OR ALTER|OR REPLACE] VIEW statement safely (refuses DROP TABLE / DELETE / TRUNCATE).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string" },
+                    "sql": { "type": "string" }
+                },
+                "required": ["connection", "sql"]
+            }
+        }));
+    }
+
+    Value::Array(tools)
+}
+
+async fn handle_mcp_tool(
+    name: &str,
+    args: &Value,
+    allow_write: bool,
+    allow_view_deploy: bool,
+) -> Result<String, String> {
+    let get_str = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match name {
+        "list_connections" => {
+            serde_json::to_string_pretty(&scrubbed_connections_json()).map_err(|e| e.to_string())
+        }
+        "list_databases" => {
+            let p = find_connection(&get_str("connection"))?;
+            let dbs = dispatcher::list_databases(&p).await?;
+            serde_json::to_string_pretty(&dbs).map_err(|e| e.to_string())
+        }
+        "list_objects" => {
+            let p = find_connection(&get_str("connection"))?;
+            let objs = dispatcher::list_objects(&p, &get_str("database")).await?;
+            serde_json::to_string_pretty(&objs).map_err(|e| e.to_string())
+        }
+        "list_columns" => {
+            let p = find_connection(&get_str("connection"))?;
+            let schema = {
+                let s = get_str("schema");
+                if s.is_empty() { "dbo".to_string() } else { s }
+            };
+            let cols = dispatcher::list_columns(&p, &get_str("database"), &schema, &get_str("table")).await?;
+            serde_json::to_string_pretty(&cols).map_err(|e| e.to_string())
+        }
+        "script_object" => {
+            let p = find_connection(&get_str("connection"))?;
+            let schema = {
+                let s = get_str("schema");
+                if s.is_empty() { "dbo".to_string() } else { s }
+            };
+            let kind = {
+                let k = get_str("kind");
+                if k.is_empty() { "VIEW".to_string() } else { k }
+            };
+            dispatcher::script_object(&p, &get_str("database"), &schema, &get_str("name"), &kind).await
+        }
+        "explain_query" => {
+            let p = find_connection(&get_str("connection"))?;
+            let db = args.get("database").and_then(|v| v.as_str());
+            let sql = get_str("sql");
+            let actual = args.get("actual").and_then(|v| v.as_bool()).unwrap_or(false);
+            if actual && !allow_write && !ai::is_read_only_sql(&sql) {
+                return Err("Actual plan blocked on non-read-only SQL.".to_string());
+            }
+            let res = dispatcher::execute_query(&p, db, &sql, 100, !actual, actual).await?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "execute_query" => {
+            let p = find_connection(&get_str("connection"))?;
+            let db = args.get("database").and_then(|v| v.as_str());
+            let sql = get_str("sql");
+            if !allow_write && !ai::is_read_only_sql(&sql) {
+                return Err("Safety gate blocked non-read-only SQL. Start `streamline mcp --allow-write` or use `deploy_view` for views.".to_string());
+            }
+            let max_rows = args
+                .get("max_rows")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .min(5000) as usize;
+            let res = dispatcher::execute_query(&p, db, &sql, max_rows, false, false).await?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "deploy_view" => {
+            if !allow_view_deploy && !allow_write {
+                return Err("deploy_view is disabled. Start with `streamline mcp --allow-view-deploy`.".to_string());
+            }
+            let p = find_connection(&get_str("connection"))?;
+            let db = args.get("database").and_then(|v| v.as_str());
+            let sql = get_str("sql");
+            validate_view_deploy_sql(&sql)?;
+            let res = dispatcher::execute_query(&p, db, &sql, 100, false, false).await?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "list_activity" => {
+            let p = find_connection(&get_str("connection"))?;
+            let db = args.get("database").and_then(|v| v.as_str());
+            let items = dispatcher::list_activity(&p, db).await?;
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unknown MCP tool '{}'", other)),
+    }
+}
+
+async fn run_mcp_server(allow_write: bool, allow_view_deploy: bool) -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+                });
+                let _ = writeln!(stdout, "{}", err_resp);
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        // Notifications have no id and expect no response
+        if id.is_none() {
+            continue;
+        }
+        let id = id.unwrap();
+
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "streamline-studio",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": mcp_tools_schema(allow_write, allow_view_deploy) }
+            }),
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
+                match handle_mcp_tool(tool_name, &tool_args, allow_write, allow_view_deploy).await {
+                    Ok(text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }),
+                    Err(err_msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            }),
+        };
+
+        let _ = writeln!(stdout, "{}", resp);
+        let _ = stdout.flush();
+    }
+    Ok(())
+}
+
+async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
+    match method {
+        "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
+        "get_connections" => Ok(serde_json::to_value(store::load_connections()).map_err(|e| e.to_string())?),
+        "save_connection" => {
+            let mut p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            if p.id.trim().is_empty() {
+                p.id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut conns = store::load_connections();
+            if let Some(ex) = conns.iter_mut().find(|c| c.id == p.id) {
+                *ex = p;
+            } else {
+                conns.push(p);
+            }
+            store::save_connections(&conns)?;
+            serde_json::to_value(&conns).map_err(|e| e.to_string())
+        }
+        "delete_connection" => {
+            let id = params.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
+            let mut conns = store::load_connections();
+            conns.retain(|c| c.id != id);
+            store::delete_secrets(id);
+            store::save_connections(&conns)?;
+            serde_json::to_value(&conns).map_err(|e| e.to_string())
+        }
+        "test_connection" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            Ok(Value::String(dispatcher::test_connection(&p).await?))
+        }
+        "list_databases" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            serde_json::to_value(dispatcher::list_databases(&p).await?).map_err(|e| e.to_string())
+        }
+        "list_objects" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
+            serde_json::to_value(dispatcher::list_objects(&p, db).await?).map_err(|e| e.to_string())
+        }
+        "list_columns" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
+            let schema = params.get("schema").and_then(|v| v.as_str()).unwrap_or("dbo");
+            let table = params.get("table").and_then(|v| v.as_str()).unwrap_or("");
+            serde_json::to_value(dispatcher::list_columns(&p, db, schema, table).await?)
+                .map_err(|e| e.to_string())
+        }
+        "script_object" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
+            let schema = params.get("schema").and_then(|v| v.as_str()).unwrap_or("dbo");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = params.get("kind").and_then(|v| v.as_str()).unwrap_or("VIEW");
+            Ok(Value::String(
+                dispatcher::script_object(&p, db, schema, name, kind).await?,
+            ))
+        }
+        "execute_query" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str());
+            let sql = params.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            let max_rows = params.get("maxRows").and_then(|v| v.as_u64()).unwrap_or(50_000) as usize;
+            let est = params.get("estimatedPlan").and_then(|v| v.as_bool()).unwrap_or(false);
+            let act = params.get("actualPlan").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res: QueryResultPayload =
+                dispatcher::execute_query(&p, db, sql, max_rows, est, act).await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "list_activity" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str());
+            serde_json::to_value(dispatcher::list_activity(&p, db).await?).map_err(|e| e.to_string())
+        }
+        "kill_session" => {
+            let p: ConnectionProfile =
+                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
+                    .map_err(|e| e.to_string())?;
+            let db = params.get("database").and_then(|v| v.as_str());
+            let sid = params.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(Value::String(dispatcher::kill_session(&p, db, sid).await?))
+        }
+        "export_results" => {
+            let grid: ResultSetGrid =
+                serde_json::from_value(params.get("grid").cloned().ok_or("missing grid")?)
+                    .map_err(|e| e.to_string())?;
+            let path = params.get("path").and_then(|v| v.as_str()).ok_or("missing path")?.to_string();
+            let format = params.get("format").and_then(|v| v.as_str()).unwrap_or("csv").to_string();
+            let count = tokio::task::spawn_blocking(move || io_transfer::export_result_set(&grid, &path, &format))
+                .await
+                .map_err(|e| e.to_string())??;
+            Ok(json!(count))
+        }
+        "ai_generate_sql" => {
+            let req: ai::AiSqlRequest =
+                serde_json::from_value(params.get("req").cloned().ok_or("missing req")?)
+                    .map_err(|e| e.to_string())?;
+            let cfg = ai::load_config();
+            serde_json::to_value(ai::generate_sql(&cfg, &req).await?).map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unknown RPC method '{}'", other)),
+    }
+}
+
+async fn run_rpc_server() -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })
+                );
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        let resp = match handle_rpc_method(method, &params).await {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
+        };
+        let _ = writeln!(stdout, "{}", resp);
+        let _ = stdout.flush();
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let res: Result<(), String> = match cli.command {
+        Commands::ListConnections { json: as_json } => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&scrubbed_connections_json()).unwrap());
+            } else {
+                for c in store::load_connections() {
+                    println!("[{}] {} (db: {}, id: {})", c.engine.as_str().to_uppercase(), c.name, c.database, c.id);
+                }
+            }
+            Ok(())
+        }
+        Commands::Test { conn } => find_connection(&conn).and_then(|p| {
+            futures_block_free(dispatcher::test_connection(&p))
+        }),
+        Commands::Databases { conn, json: as_json } => match find_connection(&conn) {
+            Ok(p) => match dispatcher::list_databases(&p).await {
+                Ok(dbs) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&dbs).unwrap());
+                    } else {
+                        for d in dbs {
+                            println!("{}", d);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Commands::Objects { conn, db, json: as_json } => match find_connection(&conn) {
+            Ok(p) => match dispatcher::list_objects(&p, &db).await {
+                Ok(objs) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&objs).unwrap());
+                    } else {
+                        for o in objs {
+                            println!("{}\t{}.{}", o.kind, o.schema, o.name);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Commands::Columns { conn, db, schema, table, json: as_json } => match find_connection(&conn) {
+            Ok(p) => match dispatcher::list_columns(&p, &db, &schema, &table).await {
+                Ok(cols) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&cols).unwrap());
+                    } else {
+                        for c in cols {
+                            println!(
+                                "{}\t{}\t{}{}",
+                                c.name,
+                                c.data_type,
+                                if c.nullable { "NULL" } else { "NOT NULL" },
+                                if c.is_primary_key { "\tPK" } else { "" }
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Commands::Ddl { conn, db, schema, name, kind } => match find_connection(&conn) {
+            Ok(p) => match dispatcher::script_object(&p, &db, &schema, &name, &kind).await {
+                Ok(ddl) => {
+                    println!("{}", ddl);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Commands::Explain { conn, db, sql, file, actual, json: as_json } => {
+            match (find_connection(&conn), read_sql_input(sql, file)) {
+                (Ok(p), Ok(q)) => match dispatcher::execute_query(&p, db.as_deref(), &q, 100, !actual, actual).await {
+                    Ok(res) => {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                        } else if let Some(xml) = res.plan_xml {
+                            println!("{}", xml);
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&res.plan_tree).unwrap());
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        Commands::Query { conn, db, sql, file, format, max_rows, allow_write, export } => {
+            match (find_connection(&conn), read_sql_input(sql, file)) {
+                (Ok(p), Ok(q)) => {
+                    if !allow_write && !ai::is_read_only_sql(&q) {
+                        Err("Safety gate blocked non-read-only SQL. Pass --allow-write to execute writes/DDL.".to_string())
+                    } else {
+                        match dispatcher::execute_query(&p, db.as_deref(), &q, max_rows, false, false).await {
+                            Ok(res) => {
+                                if let Some(exp_path) = export {
+                                    if let Some(grid) = res.result_sets.first() {
+                                        let fmt = exp_path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .unwrap_or("csv");
+                                        match io_transfer::export_result_set(
+                                            grid,
+                                            &exp_path.to_string_lossy(),
+                                            fmt,
+                                        ) {
+                                            Ok(cnt) => eprintln!("Exported {} rows to {:?}", cnt, exp_path),
+                                            Err(e) => eprintln!("Export error: {}", e),
+                                        }
+                                    }
+                                }
+                                match format {
+                                    OutputFormat::Json => {
+                                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                                    }
+                                    OutputFormat::Csv => {
+                                        if let Some(g) = res.result_sets.first() {
+                                            println!("{}", format_grid_csv(g));
+                                        }
+                                    }
+                                    OutputFormat::Markdown => {
+                                        if let Some(g) = res.result_sets.first() {
+                                            println!("{}", format_grid_markdown(g));
+                                        }
+                                    }
+                                    OutputFormat::Table => {
+                                        if let Some(g) = res.result_sets.first() {
+                                            println!("{}", format_grid_table(g));
+                                        }
+                                        for m in &res.messages {
+                                            eprintln!("[{}] {}", m.level, m.text);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        Commands::Deploy { conn, db, mode, files } => match find_connection(&conn) {
+            Ok(p) => {
+                let mut outcome = Ok(());
+                for f in files {
+                    let sql = match std::fs::read_to_string(&f) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            outcome = Err(format!("Failed reading {:?}: {}", f, e));
+                            break;
+                        }
+                    };
+                    if matches!(mode, DeployMode::View) {
+                        if let Err(e) = validate_view_deploy_sql(&sql) {
+                            outcome = Err(format!("{:?}: {}", f, e));
+                            break;
+                        }
+                    }
+                    eprintln!("Deploying {:?} ...", f);
+                    match dispatcher::execute_query(&p, db.as_deref(), &sql, 100, false, false).await {
+                        Ok(res) => {
+                            eprintln!("  OK {:?} ({} ms)", f, res.execution_ms);
+                        }
+                        Err(e) => {
+                            outcome = Err(format!("  FAIL {:?}: {}", f, e));
+                            break;
+                        }
+                    }
+                }
+                outcome
+            }
+            Err(e) => Err(e),
+        },
+        Commands::Mcp { allow_write, allow_view_deploy } => {
+            run_mcp_server(allow_write, allow_view_deploy).await
+        }
+        Commands::Rpc => run_rpc_server().await,
+    };
+
+    if let Err(e) = res {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn futures_block_free<F: std::future::Future<Output = Result<String, String>>>(
+    fut: F,
+) -> Result<(), String> {
+    let msg = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))?;
+    println!("{}", msg);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_deploy_guardrail_enforces_create_view_and_blocks_destructive_sql() {
+        assert!(validate_view_deploy_sql("CREATE OR ALTER VIEW dbo.vw_test AS SELECT 1 AS a;").is_ok());
+        assert!(validate_view_deploy_sql("CREATE OR REPLACE VIEW public.vw_test AS SELECT 1;").is_ok());
+        assert!(validate_view_deploy_sql("SELECT * FROM dbo.users").is_err());
+        assert!(validate_view_deploy_sql("CREATE VIEW dbo.v AS SELECT 1; DROP TABLE dbo.users;").is_err());
+    }
+
+    #[test]
+    fn mcp_schema_includes_deploy_view_only_when_enabled() {
+        let ro = mcp_tools_schema(false, false);
+        let arr_ro = ro.as_array().unwrap();
+        assert!(!arr_ro.iter().any(|t| t["name"] == "deploy_view"));
+
+        let vd = mcp_tools_schema(false, true);
+        let arr_vd = vd.as_array().unwrap();
+        assert!(arr_vd.iter().any(|t| t["name"] == "deploy_view"));
+    }
+}

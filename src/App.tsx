@@ -358,6 +358,19 @@ export const App: React.FC = () => {
         return conn.catalog
           ? `\`${conn.catalog}\`.\`${db}\`.\`${obj.name}\``
           : `\`${db}\`.\`${obj.name}\``;
+      case "bigquery":
+        return conn.project_id
+          ? `\`${conn.project_id}.${db}.${obj.name}\``
+          : `\`${db}.${obj.name}\``;
+      case "postgres":
+      case "duckdb":
+      case "trino":
+        return `"${obj.schema}"."${obj.name}"`;
+      case "mysql":
+      case "clickhouse":
+        return `\`${db || obj.schema}\`.\`${obj.name}\``;
+      case "sqlite":
+        return `"${obj.name}"`;
       default:
         return `[${obj.schema}].[${obj.name}]`;
     }
@@ -798,6 +811,28 @@ export const App: React.FC = () => {
         )}
 
         <div className="topbar-right">
+          {activeConn?.engine === "bigquery" && activeConn.auth_mode === "google_sso" && (
+            <button
+              className="btn"
+              style={{ borderColor: "rgba(66, 133, 244, 0.55)", color: "var(--accent-bigquery)" }}
+              disabled={authBusy}
+              title="Sign in via Google Cloud OAuth2 Browser SSO"
+              onClick={async () => {
+                setAuthBusy(true);
+                showToast("Opening browser for Google Cloud SSO...");
+                try {
+                  const m = await invoke<string>("google_sso_login", { profile: activeConn });
+                  showToast(m);
+                } catch (e) {
+                  showToast(String(e));
+                } finally {
+                  setAuthBusy(false);
+                }
+              }}
+            >
+              <LogIn size={13} /> {authBusy ? "Signing in..." : "Google SSO"}
+            </button>
+          )}
           {activeConn?.engine === "athena" && activeConn.auth_mode === "aws_sso" && (
             <button
               className="btn"

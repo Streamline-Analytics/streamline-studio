@@ -8,6 +8,34 @@ pub enum EngineKind {
     Athena,
     Snowflake,
     Databricks,
+    // Tier 1
+    Postgres,
+    Bigquery,
+    Duckdb,
+    // Tier 2
+    Mysql,
+    Clickhouse,
+    Trino,
+    Sqlite,
+}
+
+impl EngineKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EngineKind::Fabric => "fabric",
+            EngineKind::SqlServer => "sql_server",
+            EngineKind::Athena => "athena",
+            EngineKind::Snowflake => "snowflake",
+            EngineKind::Databricks => "databricks",
+            EngineKind::Postgres => "postgres",
+            EngineKind::Bigquery => "bigquery",
+            EngineKind::Duckdb => "duckdb",
+            EngineKind::Mysql => "mysql",
+            EngineKind::Clickhouse => "clickhouse",
+            EngineKind::Trino => "trino",
+            EngineKind::Sqlite => "sqlite",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +51,13 @@ pub enum AuthMode {
     Pat,
     ExternalBrowser,
     DatabricksCli,
+    // New Tier 1 / Tier 2 auth modes
+    GoogleSso,
+    ServiceAccount,
+    GcloudCli,
+    LocalFile,
+    MotherDuck,
+    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,7 +66,7 @@ pub struct ConnectionProfile {
     pub name: String,
     pub engine: EngineKind,
     pub auth_mode: AuthMode,
-    // SQL Server / Fabric / Databricks / Snowflake host fields
+    // Host / Port / DB / User / Password / Token
     #[serde(default)]
     pub host: String,
     #[serde(default = "default_port")]
@@ -81,6 +116,23 @@ pub struct ConnectionProfile {
     pub aws_sso_account_id: String,
     #[serde(default)]
     pub aws_sso_role_name: String,
+    // DuckDB / SQLite local file path (empty or ":memory:" for in-memory)
+    #[serde(default)]
+    pub file_path: String,
+    // Google BigQuery fields
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub service_account_json: String,
+    #[serde(default)]
+    pub google_client_id: String,
+    #[serde(default)]
+    pub google_client_secret: String,
+    // Postgres / MySQL / ClickHouse / Trino TLS flag ("disable" | "prefer" | "require")
+    #[serde(default)]
+    pub ssl_mode: String,
 }
 
 fn default_port() -> u16 {
