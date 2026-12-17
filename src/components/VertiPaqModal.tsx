@@ -372,7 +372,8 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                       : "var(--accent-green)",
                   }}
                 >
-                  {report.diagnostics.length} findings
+                  {report.diagnostics.length}{" "}
+                  {report.diagnostics.length === 1 ? "finding" : "findings"}
                 </div>
               </div>
             </div>

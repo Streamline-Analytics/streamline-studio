@@ -31,6 +31,8 @@ const MAX_XMLA_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 struct ResolvedXmlaConnection {
     endpoint_url: String,
     catalog: String,
+    /// Internal Analysis Services `DatabaseID` (GUID on Power BI/Fabric, needed by `<ClearCache>`).
+    database_id: Option<String>,
     auth_header: String,
     xmla_server: Option<String>,
 }
@@ -41,8 +43,10 @@ pub struct XmlaHttpClient {
     http: reqwest::Client,
     /// Resolved HTTPS XMLA endpoint (e.g., `https://pbip...-australiasoutheast.pbidedicated.windows.net/webapi/xmla`)
     pub endpoint_url: String,
-    /// Active XMLA catalog (dataset GUID on Fabric/Premium, or database name on AAS)
+    /// Active XMLA catalog display name (used in `<Catalog>` for queries & DMVs)
     pub catalog: String,
+    /// Internal Analysis Services `DatabaseID` (GUID on Power BI/Fabric, used in `<ClearCache>`)
+    pub database_id: Option<String>,
     /// Full HTTP `Authorization` header value (`MwcToken <tok>` or `Bearer <tok>`, redacted in Debug)
     auth_header: String,
     /// Logical core Analysis Services server name sent via `x-ms-xmlaserver` header
@@ -56,6 +60,7 @@ impl std::fmt::Debug for XmlaHttpClient {
         f.debug_struct("XmlaHttpClient")
             .field("endpoint_url", &self.endpoint_url)
             .field("catalog", &self.catalog)
+            .field("database_id", &self.database_id)
             .field("auth_header", &"[REDACTED]")
             .field("xmla_server", &self.xmla_server)
             .field("session_id", &self.session_id)
@@ -82,6 +87,7 @@ impl XmlaHttpClient {
             http,
             endpoint_url: resolved.endpoint_url,
             catalog: resolved.catalog,
+            database_id: resolved.database_id,
             auth_header: resolved.auth_header,
             xmla_server: resolved.xmla_server,
             session_id: None,
@@ -306,19 +312,37 @@ impl XmlaHttpClient {
 
     /// Clear the VertiPaq / Formula Engine cache for the active Semantic Model (Catalog).
     /// Used before cold-cache benchmark runs.
+    /// Power BI / Fabric XMLA requires the internal `DatabaseID` GUID (from `getDatabaseName`)
+    /// inside `<ClearCache><Object><DatabaseID>...</DatabaseID></Object></ClearCache>`.
     pub async fn clear_cache(&mut self, database_id_or_name: Option<&str>) -> Result<(), String> {
-        let target = database_id_or_name
+        let primary = database_id_or_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or(self.database_id.as_deref())
             .unwrap_or(self.catalog.as_str());
-        let db = validate_model_object_name(target, "Database")?;
+        let db = validate_model_object_name(primary, "Database")?;
         let db_esc = escape_xml(&db);
 
         let cmd = format!(
             r#"<ClearCache xmlns="{ENGINE_NS}"><Object><DatabaseID>{db_esc}</DatabaseID></Object></ClearCache>"#
         );
-        self.execute_command_xml(&cmd, 0).await?;
-        Ok(())
+        match self.execute_command_xml(&cmd, 0).await {
+            Ok(_) => Ok(()),
+            Err(first_err) => {
+                // Fallback to catalog display name if DatabaseID GUID wasn't accepted (e.g. AAS/SSAS)
+                if db != self.catalog && !self.catalog.is_empty() {
+                    let cat = validate_model_object_name(&self.catalog, "Database")?;
+                    let cat_esc = escape_xml(&cat);
+                    let fallback_cmd = format!(
+                        r#"<ClearCache xmlns="{ENGINE_NS}"><Object><DatabaseID>{cat_esc}</DatabaseID></Object></ClearCache>"#
+                    );
+                    if self.execute_command_xml(&fallback_cmd, 0).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                Err(first_err)
+            }
+        }
     }
 
     /// Execute a write-gated TMSL refresh on the model or specific tables.
@@ -515,6 +539,7 @@ async fn resolve_xmla_connection(
         return Ok(ResolvedXmlaConnection {
             endpoint_url: trimmed.to_string(),
             catalog: catalog.to_string(),
+            database_id: None,
             auth_header: format!("Bearer {}", token),
             xmla_server: None,
         });
@@ -571,6 +596,7 @@ async fn resolve_aas_connection(
                         return Ok(ResolvedXmlaConnection {
                             endpoint_url: ep,
                             catalog: catalog.to_string(),
+                            database_id: None,
                             auth_header: format!("Bearer {}", token),
                             xmla_server: Some(core),
                         });
@@ -586,6 +612,7 @@ async fn resolve_aas_connection(
     Ok(ResolvedXmlaConnection {
         endpoint_url: ep,
         catalog: catalog.to_string(),
+        database_id: None,
         auth_header: format!("Bearer {}", token),
         xmla_server: Some(server.to_string()),
     })
@@ -704,6 +731,7 @@ async fn resolve_powerbi_xmla_connection(
 
     // Step 2: Resolve AS databaseName (GUID) + verify Public XMLA Endpoint is enabled
     let mut as_catalog = catalog.to_string();
+    let mut as_database_id: Option<String> = None;
     let mut resolved_dataset_name: Option<String> = if catalog.is_empty() {
         None
     } else {
@@ -744,7 +772,15 @@ async fn resolve_powerbi_xmla_connection(
                         );
                     }
                     // Power BI / Fabric XMLA expects the friendly dataset display name in `<Catalog>`
-                    // (not the internal `databaseName` GUID returned by `getDatabaseName`).
+                    // (for queries/DMVs), while `<ClearCache><Object><DatabaseID>` expects the
+                    // internal `databaseName` GUID returned by `getDatabaseName`.
+                    if let Some(db_guid) = entry
+                        .get("databaseName")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        as_database_id = Some(db_guid.to_string());
+                    }
                     if let Some(ds_name) = entry
                         .get("datasetName")
                         .and_then(|v| v.as_str())
@@ -848,6 +884,7 @@ async fn resolve_powerbi_xmla_connection(
     Ok(ResolvedXmlaConnection {
         endpoint_url: final_xmla_url,
         catalog: as_catalog,
+        database_id: as_database_id,
         auth_header: format!("MwcToken {}", mwc_token),
         xmla_server: core_server_name,
     })

@@ -164,10 +164,7 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()).eq_ignore_ascii_case(b"Description") {
                                 if let Ok(v) = attr.unescape_value() {
-                                    let s = v.trim().to_string();
-                                    if !s.is_empty() && !fault_parts.contains(&s) {
-                                        fault_parts.push(s);
-                                    }
+                                    push_clean_fault(&mut fault_parts, &v);
                                 }
                             }
                         }
@@ -249,10 +246,7 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()).eq_ignore_ascii_case(b"Description") {
                                 if let Ok(v) = attr.unescape_value() {
-                                    let s = v.trim().to_string();
-                                    if !s.is_empty() && !fault_parts.contains(&s) {
-                                        fault_parts.push(s);
-                                    }
+                                    push_clean_fault(&mut fault_parts, &v);
                                 }
                             }
                         }
@@ -376,18 +370,12 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                     b"Fault" => in_fault = false,
                     b"faultstring" if in_fault_string => {
                         in_fault_string = false;
-                        let s = fault_buf.trim().to_string();
-                        if !s.is_empty() && !fault_parts.contains(&s) {
-                            fault_parts.push(s);
-                        }
+                        push_clean_fault(&mut fault_parts, &fault_buf);
                         fault_buf.clear();
                     }
                     b"Message" if in_detail_message => {
                         in_detail_message = false;
-                        let s = fault_buf.trim().to_string();
-                        if !s.is_empty() && !fault_parts.contains(&s) {
-                            fault_parts.push(s);
-                        }
+                        push_clean_fault(&mut fault_parts, &fault_buf);
                         fault_buf.clear();
                     }
                     b"complexType" if row_complex_depth > 0 => {
@@ -432,6 +420,22 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
         result_sets,
         fault,
     })
+}
+
+/// Strip Microsoft Analysis Services internal telemetry tags (`<oii>`, `<euii>`, `<pii>`)
+/// from XMLA fault strings so identical faultstring / Error descriptions deduplicate cleanly.
+fn push_clean_fault(fault_parts: &mut Vec<String>, raw: &str) {
+    let cleaned = raw
+        .replace("<oii>", "")
+        .replace("</oii>", "")
+        .replace("<euii>", "")
+        .replace("</euii>", "")
+        .replace("<pii>", "")
+        .replace("</pii>", "");
+    let s = cleaned.trim().to_string();
+    if !s.is_empty() && !fault_parts.contains(&s) {
+        fault_parts.push(s);
+    }
 }
 
 fn register_schema_element(
