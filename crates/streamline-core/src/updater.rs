@@ -86,6 +86,7 @@ pub fn sanitize_asset_name(name: &str) -> Result<String, String> {
     let allowed_ext = lower.ends_with(".dmg")
         || lower.ends_with(".exe")
         || lower.ends_with(".msi")
+        || lower.ends_with(".zip")
         || lower.ends_with(".appimage")
         || lower.ends_with(".deb")
         || lower.ends_with(".tar.gz");
@@ -95,10 +96,28 @@ pub fn sanitize_asset_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn select_platform_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
+fn is_portable_mode() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("portable.txt").exists()))
+        .unwrap_or(false)
+}
 
+fn select_platform_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
+    select_platform_asset_for(
+        assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_portable_mode(),
+    )
+}
+
+fn select_platform_asset_for(
+    assets: &[Value],
+    os: &str,
+    arch: &str,
+    portable: bool,
+) -> (Option<String>, Option<String>) {
     let candidates: Vec<(String, String)> = assets
         .iter()
         .filter_map(|a| {
@@ -112,41 +131,83 @@ fn select_platform_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
         })
         .collect();
 
+    let is_arm = arch == "aarch64" || arch == "arm64";
+    let arch_hits: &[&str] = if is_arm {
+        &["aarch64", "arm64"]
+    } else {
+        &["x64", "x86_64", "amd64", "intel"]
+    };
+    let matches_arch = |lower: &str| arch_hits.iter().any(|k| lower.contains(k));
+
     let pick = match os {
-        "macos" => {
-            let arch_hits: &[&str] = if arch == "aarch64" {
-                &["aarch64", "arm64"]
-            } else {
-                &["x64", "x86_64", "intel"]
-            };
-            candidates
-                .iter()
-                .find(|(n, _)| {
-                    let l = n.to_ascii_lowercase();
-                    l.ends_with(".dmg") && arch_hits.iter().any(|k| l.contains(k))
-                })
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|(n, _)| n.to_ascii_lowercase().ends_with(".dmg"))
-                })
-        }
-        "windows" => candidates
+        "macos" => candidates
             .iter()
-            .find(|(n, _)| n.to_ascii_lowercase().ends_with("-setup.exe"))
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .find(|(n, _)| n.to_ascii_lowercase().ends_with(".msi"))
+            .find(|(n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".dmg") && (l.contains("universal") || matches_arch(&l))
             })
             .or_else(|| {
                 candidates
                     .iter()
-                    .find(|(n, _)| n.to_ascii_lowercase().ends_with(".exe"))
+                    .find(|(n, _)| n.to_ascii_lowercase().ends_with(".dmg"))
             }),
+        "windows" => {
+            if portable {
+                candidates
+                    .iter()
+                    .find(|(n, _)| {
+                        let l = n.to_ascii_lowercase();
+                        l.ends_with(".zip") && l.contains("portable") && matches_arch(&l)
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|(n, _)| {
+                            let l = n.to_ascii_lowercase();
+                            l.ends_with(".zip") && l.contains("portable")
+                        })
+                    })
+            } else {
+                candidates
+                    .iter()
+                    .find(|(n, _)| {
+                        let l = n.to_ascii_lowercase();
+                        l.ends_with("-setup.exe") && matches_arch(&l)
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|(n, _)| {
+                            let l = n.to_ascii_lowercase();
+                            l.ends_with(".msi") && matches_arch(&l)
+                        })
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|(n, _)| {
+                            let l = n.to_ascii_lowercase();
+                            l.ends_with(".exe") && matches_arch(&l)
+                        })
+                    })
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|(n, _)| n.to_ascii_lowercase().ends_with("-setup.exe"))
+                    })
+            }
+        }
         _ => candidates
             .iter()
-            .find(|(n, _)| n.to_ascii_lowercase().ends_with(".appimage"))
+            .find(|(n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".appimage") && matches_arch(&l)
+            })
+            .or_else(|| {
+                candidates.iter().find(|(n, _)| {
+                    let l = n.to_ascii_lowercase();
+                    l.ends_with(".deb") && matches_arch(&l)
+                })
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|(n, _)| n.to_ascii_lowercase().ends_with(".appimage"))
+            })
             .or_else(|| {
                 candidates
                     .iter()
@@ -372,9 +433,31 @@ mod tests {
 
     #[test]
     fn sanitizes_installer_asset_names() {
-        assert!(sanitize_asset_name("Streamline_Studio_0.6.6_aarch64.dmg").is_ok());
+        assert!(sanitize_asset_name("Streamline_Studio_0.6.6_universal.dmg").is_ok());
         assert!(sanitize_asset_name("Streamline_Studio_0.6.6_x64-setup.exe").is_ok());
+        assert!(sanitize_asset_name("Streamline-Studio-windows-arm64-portable.zip").is_ok());
         assert!(sanitize_asset_name("../evil.dmg").is_err());
         assert!(sanitize_asset_name("payload.sh").is_err());
+    }
+
+    #[test]
+    fn selects_exact_platform_arch_and_portable_assets() {
+        let assets = vec![
+            serde_json::json!({"name": "Streamline.Studio_0.6.6_universal.dmg", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/Streamline.Studio_0.6.6_universal.dmg"}),
+            serde_json::json!({"name": "Streamline.Studio_0.6.6_x64-setup.exe", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/Streamline.Studio_0.6.6_x64-setup.exe"}),
+            serde_json::json!({"name": "Streamline.Studio_0.6.6_arm64-setup.exe", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/Streamline.Studio_0.6.6_arm64-setup.exe"}),
+            serde_json::json!({"name": "Streamline-Studio-windows-x64-portable.zip", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/Streamline-Studio-windows-x64-portable.zip"}),
+            serde_json::json!({"name": "Streamline-Studio-windows-arm64-portable.zip", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/Streamline-Studio-windows-arm64-portable.zip"}),
+            serde_json::json!({"name": "streamline-studio_0.6.6_amd64.AppImage", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/streamline-studio_0.6.6_amd64.AppImage"}),
+            serde_json::json!({"name": "streamline-studio_0.6.6_aarch64.AppImage", "browser_download_url": "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v0.6.6/streamline-studio_0.6.6_aarch64.AppImage"}),
+        ];
+
+        assert_eq!(select_platform_asset_for(&assets, "macos", "aarch64", false).0.as_deref(), Some("Streamline.Studio_0.6.6_universal.dmg"));
+        assert_eq!(select_platform_asset_for(&assets, "windows", "x86_64", false).0.as_deref(), Some("Streamline.Studio_0.6.6_x64-setup.exe"));
+        assert_eq!(select_platform_asset_for(&assets, "windows", "aarch64", false).0.as_deref(), Some("Streamline.Studio_0.6.6_arm64-setup.exe"));
+        assert_eq!(select_platform_asset_for(&assets, "windows", "x86_64", true).0.as_deref(), Some("Streamline-Studio-windows-x64-portable.zip"));
+        assert_eq!(select_platform_asset_for(&assets, "windows", "aarch64", true).0.as_deref(), Some("Streamline-Studio-windows-arm64-portable.zip"));
+        assert_eq!(select_platform_asset_for(&assets, "linux", "x86_64", false).0.as_deref(), Some("streamline-studio_0.6.6_amd64.AppImage"));
+        assert_eq!(select_platform_asset_for(&assets, "linux", "aarch64", false).0.as_deref(), Some("streamline-studio_0.6.6_aarch64.AppImage"));
     }
 }
