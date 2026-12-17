@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/streamline-core",
+    "crates/streamline-dax",
     "crates/streamline-cli",
     "src-tauri",
 ]

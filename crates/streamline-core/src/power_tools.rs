@@ -77,6 +77,7 @@ pub fn quote_table_for_engine(
             }
         }
         EngineKind::Sqlite => format!("\"{}\"", table.replace('"', "\"\"")),
+        EngineKind::PowerBi => format!("'{}'", table.replace('\'', "''")),
     }
 }
 
@@ -88,7 +89,9 @@ fn select_sample_sql(
     limit: usize,
 ) -> String {
     let target = quote_table_for_engine(profile, database, schema, table);
-    if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
+    if profile.engine == EngineKind::PowerBi {
+        format!("EVALUATE TOPN({}, {})", limit, target)
+    } else if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
         format!("SELECT TOP {} * FROM {}", limit, target)
     } else {
         format!("SELECT * FROM {} LIMIT {}", target, limit)
@@ -1150,6 +1153,8 @@ pub async fn run_federated_query(req: &FederationRequest) -> Result<QueryResultP
             plan_tree: None,
             plan_mode: None,
             missing_indexes: vec![],
+            server_timings: None,
+            dax_plan: None,
         })
     })
     .await

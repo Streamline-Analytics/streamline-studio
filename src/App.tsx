@@ -35,6 +35,7 @@ import {
 import {
   AiConfig,
   AppSettings,
+  BenchmarkReport,
   ColumnItem,
   ConnectionProfile,
   DEFAULT_SETTINGS,
@@ -57,6 +58,8 @@ import { DiffModal } from "./components/DiffModal";
 import { FederationModal } from "./components/FederationModal";
 import { DiagramModal } from "./components/DiagramModal";
 import { SnippetsModal } from "./components/SnippetsModal";
+import { VertiPaqModal } from "./components/VertiPaqModal";
+import { DaxTimingsView } from "./components/DaxTimingsView";
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
@@ -66,12 +69,14 @@ function createTab(conn: ConnectionProfile | null, title?: string, sql = "", db 
   const idx = tabCounter++;
   return {
     id: `tab-${Date.now()}-${idx}`,
-    title: title || `Query ${idx}.sql`,
+    title: title || `Query ${idx}.${conn?.engine === "power_bi" ? "dax" : "sql"}`,
     connectionId: conn?.id ?? null,
     database: db || conn?.database || "",
     sql:
       sql ||
-      (conn?.engine === "athena"
+      (conn?.engine === "power_bi"
+        ? '-- DAX (Power BI / Fabric Semantic Model)\nEVALUATE\nROW("Status", "Connected")'
+        : conn?.engine === "athena"
         ? "-- Amazon Athena (Trino SQL)\nSELECT 1 AS ok, CURRENT_DATE AS today;"
         : "-- T-SQL (SQL Server / Microsoft Fabric)\nSELECT TOP 20 * FROM INFORMATION_SCHEMA.TABLES;"),
     running: false,
@@ -102,6 +107,9 @@ export const App: React.FC = () => {
     focusObject?: string;
   } | null>(null);
   const [showSnippetsModal, setShowSnippetsModal] = useState(false);
+  const [showVertipaqModal, setShowVertipaqModal] = useState(false);
+  const [daxBenchBusy, setDaxBenchBusy] = useState(false);
+  const [daxBenchReport, setDaxBenchReport] = useState<BenchmarkReport | null>(null);
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
   const [gridEditMode, setGridEditMode] = useState(false);
   const [gridEdits, setGridEdits] = useState<Record<string, string | null>>({});
@@ -399,6 +407,8 @@ export const App: React.FC = () => {
         return `\`${db || obj.schema}\`.\`${obj.name}\``;
       case "sqlite":
         return `"${obj.name}"`;
+      case "power_bi":
+        return `'${obj.name.replace(/'/g, "''")}'`;
       default:
         return `[${obj.schema}].[${obj.name}]`;
     }
@@ -407,10 +417,13 @@ export const App: React.FC = () => {
   const handleSelectTop1000 = (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
     const target = quoteObj(conn, db, obj);
     const sql =
-      conn.engine === "fabric" || conn.engine === "sql_server"
+      conn.engine === "power_bi"
+        ? `EVALUATE\nTOPN(1000, ${target})`
+        : conn.engine === "fabric" || conn.engine === "sql_server"
         ? `SELECT TOP 1000 *\nFROM ${target};`
         : `SELECT *\nFROM ${target}\nLIMIT 1000;`;
-    const newTab = createTab(conn, `${obj.name}.sql`, sql, db);
+    const ext = conn.engine === "power_bi" ? "dax" : "sql";
+    const newTab = createTab(conn, `${obj.name}.${ext}`, sql, db);
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
     setTimeout(() => runQuery("none", sql, newTab, conn), 60);
@@ -418,8 +431,12 @@ export const App: React.FC = () => {
 
   const handleCountRows = (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
     const target = quoteObj(conn, db, obj);
-    const sql = `SELECT COUNT(*) AS row_count\nFROM ${target};`;
-    const newTab = createTab(conn, `Count_${obj.name}.sql`, sql, db);
+    const sql =
+      conn.engine === "power_bi"
+        ? `EVALUATE\nROW("RowCount", COUNTROWS(${target}))`
+        : `SELECT COUNT(*) AS row_count\nFROM ${target};`;
+    const ext = conn.engine === "power_bi" ? "dax" : "sql";
+    const newTab = createTab(conn, `Count_${obj.name}.${ext}`, sql, db);
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
     setTimeout(() => runQuery("none", sql, newTab, conn), 60);
@@ -912,6 +929,61 @@ export const App: React.FC = () => {
           </>
         )}
 
+        {activeConn && activeConn.engine === "power_bi" && (
+          <>
+            <div className="toolbar-sep" />
+            <button
+              className="btn"
+              style={{ borderColor: "rgba(234, 179, 8, 0.5)", color: "#eab308" }}
+              onClick={() => setShowVertipaqModal(true)}
+              title="Run pure-Rust VertiPaq Analyzer (Tables, Columns, Cardinality, Diagnostics & .vpax Export)"
+            >
+              <Gauge size={13} /> VertiPaq
+            </button>
+            <button
+              className="btn"
+              disabled={daxBenchBusy || !activeTab}
+              title="ClearCache + Cold/Warm DAX Benchmark with FE/SE Server Timings"
+              onClick={async () => {
+                if (!activeTab) return;
+                setDaxBenchBusy(true);
+                showToast("Running Cold (2x) + Warm (3x) DAX benchmark...");
+                try {
+                  const rep = await invoke<BenchmarkReport>("dax_benchmark", {
+                    profile: activeConn,
+                    database: activeTab.database || activeConn.database,
+                    queryName: activeTab.title,
+                    query: activeTab.sql,
+                    coldRuns: 2,
+                    warmRuns: 3,
+                    collectServerTimings: true,
+                  });
+                  setDaxBenchReport(rep);
+                } catch (e) {
+                  showToast(String(e));
+                } finally {
+                  setDaxBenchBusy(false);
+                }
+              }}
+            >
+              <Sparkles size={13} /> {daxBenchBusy ? "Benchmarking..." : "Benchmark"}
+            </button>
+            <button
+              className="btn"
+              disabled={!activeTab}
+              title="Format DAX offline in pure Rust (zero external network calls)"
+              onClick={async () => {
+                if (!activeTab) return;
+                const formatted = await invoke<string>("dax_format", { query: activeTab.sql });
+                updateTab(activeTab.id, { sql: formatted, dirty: true });
+                showToast("Formatted DAX offline.");
+              }}
+            >
+              Format DAX
+            </button>
+          </>
+        )}
+
         {activeConn && (activeConn.engine === "fabric" || activeConn.engine === "sql_server") && (
           <>
             <div className="toolbar-sep" />
@@ -1344,6 +1416,20 @@ export const App: React.FC = () => {
                 <GitBranch size={13} /> Execution Plan
               </button>
 
+              {(activeConn?.engine === "power_bi" || activeTab?.result?.server_timings) && (
+                <button
+                  className={`output-tab ${activeTab?.activeOutputTab === "timings" ? "active" : ""}`}
+                  onClick={() => activeTab && updateTab(activeTab.id, { activeOutputTab: "timings" })}
+                >
+                  <Gauge size={13} /> Server Timings
+                  {activeTab?.result?.server_timings && (
+                    <span style={{ color: "#eab308", fontSize: 11, marginLeft: 4 }}>
+                      ({activeTab.result.server_timings.total_ms}ms)
+                    </span>
+                  )}
+                </button>
+              )}
+
               {activeTab?.result && activeTab.result.result_sets.length > 1 && (
                 <select
                   className="select-input"
@@ -1575,6 +1661,14 @@ export const App: React.FC = () => {
                   <div style={{ color: "var(--text-muted)" }}>No messages yet.</div>
                 )}
               </div>
+            )}
+
+            {activeTab?.activeOutputTab === "timings" && (
+              <DaxTimingsView
+                timings={activeTab.result?.server_timings}
+                daxPlan={activeTab.result?.dax_plan}
+                onToast={showToast}
+              />
             )}
 
             {activeTab?.activeOutputTab === "plan" && (
@@ -1840,6 +1934,77 @@ export const App: React.FC = () => {
                   Commit Changes
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showVertipaqModal && activeConn && activeConn.engine === "power_bi" && (
+        <VertiPaqModal
+          profile={activeConn}
+          database={activeTab?.database || activeConn.database}
+          onToast={showToast}
+          onClose={() => setShowVertipaqModal(false)}
+        />
+      )}
+
+      {daxBenchReport && (
+        <div className="modal-backdrop" onClick={() => setDaxBenchReport(null)}>
+          <div className="modal" style={{ width: "min(680px, 92vw)" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>DAX Benchmark — {daxBenchReport.query_name}</h3>
+            <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0 }}>
+              Model: <strong>{daxBenchReport.model}</strong> · Cache cleared: {daxBenchReport.cache_cleared ? "Yes" : "No"}
+            </p>
+            <table className="data-grid" style={{ width: "100%", marginBottom: 12 }}>
+              <thead>
+                <tr>
+                  <th>Mode</th>
+                  <th>Runs</th>
+                  <th>Min</th>
+                  <th>Median</th>
+                  <th>P95</th>
+                  <th>Max</th>
+                  <th>Avg FE</th>
+                  <th>Avg SE</th>
+                  <th>CALLBACK</th>
+                </tr>
+              </thead>
+              <tbody>
+                {daxBenchReport.cold_stats && (
+                  <tr>
+                    <td><strong>Cold</strong></td>
+                    <td>{daxBenchReport.cold_stats.count}</td>
+                    <td>{daxBenchReport.cold_stats.min_ms} ms</td>
+                    <td><strong>{daxBenchReport.cold_stats.median_ms.toFixed(1)} ms</strong></td>
+                    <td>{daxBenchReport.cold_stats.p95_ms.toFixed(1)} ms</td>
+                    <td>{daxBenchReport.cold_stats.max_ms} ms</td>
+                    <td>{daxBenchReport.cold_stats.avg_fe_ms != null ? `${daxBenchReport.cold_stats.avg_fe_ms.toFixed(1)} ms` : "—"}</td>
+                    <td>{daxBenchReport.cold_stats.avg_se_ms != null ? `${daxBenchReport.cold_stats.avg_se_ms.toFixed(1)} ms` : "—"}</td>
+                    <td>{daxBenchReport.cold_stats.callback_data_id_runs}</td>
+                  </tr>
+                )}
+                {daxBenchReport.warm_stats && (
+                  <tr>
+                    <td><strong>Warm</strong></td>
+                    <td>{daxBenchReport.warm_stats.count}</td>
+                    <td>{daxBenchReport.warm_stats.min_ms} ms</td>
+                    <td><strong>{daxBenchReport.warm_stats.median_ms.toFixed(1)} ms</strong></td>
+                    <td>{daxBenchReport.warm_stats.p95_ms.toFixed(1)} ms</td>
+                    <td>{daxBenchReport.warm_stats.max_ms} ms</td>
+                    <td>{daxBenchReport.warm_stats.avg_fe_ms != null ? `${daxBenchReport.warm_stats.avg_fe_ms.toFixed(1)} ms` : "—"}</td>
+                    <td>{daxBenchReport.warm_stats.avg_se_ms != null ? `${daxBenchReport.warm_stats.avg_se_ms.toFixed(1)} ms` : "—"}</td>
+                    <td>{daxBenchReport.warm_stats.callback_data_id_runs}</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+            {daxBenchReport.warnings.length > 0 && (
+              <div style={{ fontSize: 12, color: "#f59e0b", marginBottom: 10 }}>
+                {daxBenchReport.warnings.join(" | ")}
+              </div>
+            )}
+            <div className="modal-footer">
+              <button className="btn btn-primary" onClick={() => setDaxBenchReport(null)}>Close</button>
             </div>
           </div>
         </div>

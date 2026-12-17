@@ -19,8 +19,10 @@ const ENTRA_PUBLIC_CLIENT_ID: &str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
 
 pub const SCOPE_SQL: &str = "https://database.windows.net//.default offline_access";
 pub const SCOPE_DATABRICKS: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default offline_access";
+pub const SCOPE_POWERBI: &str = "https://analysis.windows.net/powerbi/api/.default offline_access";
 pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
+pub const TAG_POWERBI: &str = "entra_refresh_powerbi";
 
 static ACCESS_TOKEN_CACHE: Lazy<Mutex<HashMap<(String, String), (String, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));

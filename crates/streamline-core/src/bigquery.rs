@@ -478,7 +478,7 @@ pub async fn execute_query(
             plan_xml: Some(serde_json::to_string_pretty(&job).unwrap_or_default()),
             plan_tree: Some(plan_tree),
             plan_mode: Some("estimated".to_string()),
-            missing_indexes: vec![],
+            missing_indexes: vec![], server_timings: None, dax_plan: None,
         });
     }
 
@@ -613,7 +613,7 @@ pub async fn execute_query(
         plan_xml,
         plan_tree,
         plan_mode,
-        missing_indexes: vec![],
+        missing_indexes: vec![], server_timings: None, dax_plan: None,
     })
 }
 

@@ -348,7 +348,7 @@ pub fn execute_query(
             plan_xml: Some(raw_plan),
             plan_tree: tree,
             plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
-            missing_indexes: vec![],
+            missing_indexes: vec![], server_timings: None, dax_plan: None,
         });
     }
 
@@ -384,7 +384,7 @@ pub fn execute_query(
             plan_xml: None,
             plan_tree: None,
             plan_mode: None,
-            missing_indexes: vec![],
+            missing_indexes: vec![], server_timings: None, dax_plan: None,
         });
     }
 
@@ -452,7 +452,7 @@ pub fn execute_query(
         plan_xml: None,
         plan_tree: None,
         plan_mode: None,
-        missing_indexes: vec![],
+        missing_indexes: vec![], server_timings: None, dax_plan: None,
     })
 }
 

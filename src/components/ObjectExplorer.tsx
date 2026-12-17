@@ -205,6 +205,8 @@ export const ObjectExplorer: React.FC<Props> = ({
                 <span className={`badge badge-${conn.engine}`}>
                   {conn.engine === "sql_server"
                     ? "SQL"
+                    : conn.engine === "power_bi"
+                    ? "DAX"
                     : conn.engine === "databricks"
                     ? "DBX"
                     : conn.engine === "snowflake"

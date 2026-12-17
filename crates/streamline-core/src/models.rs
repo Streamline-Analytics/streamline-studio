@@ -17,6 +17,8 @@ pub enum EngineKind {
     Clickhouse,
     Trino,
     Sqlite,
+    // Semantic Models (DAX / XMLA / VertiPaq / Local PBI Desktop)
+    PowerBi,
 }
 
 impl EngineKind {
@@ -34,6 +36,7 @@ impl EngineKind {
             EngineKind::Clickhouse => "clickhouse",
             EngineKind::Trino => "trino",
             EngineKind::Sqlite => "sqlite",
+            EngineKind::PowerBi => "power_bi",
         }
     }
 }
@@ -57,6 +60,7 @@ pub enum AuthMode {
     GcloudCli,
     LocalFile,
     MotherDuck,
+    LocalDesktop,
     None,
 }
 
@@ -222,6 +226,10 @@ pub struct QueryResultPayload {
     pub plan_mode: Option<String>, // "estimated" | "actual"
     #[serde(default)]
     pub missing_indexes: Vec<MissingIndexHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_timings: Option<streamline_dax::models::ServerTimings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dax_plan: Option<streamline_dax::models::DaxQueryPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

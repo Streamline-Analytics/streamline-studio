@@ -681,6 +681,8 @@ pub async fn execute_query(
         plan_tree,
         plan_mode,
         missing_indexes,
+        server_timings: None,
+        dax_plan: None,
     })
 }
 

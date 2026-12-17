@@ -1,0 +1,18 @@
+[package]
+name = "streamline-dax"
+version = "0.6.4"
+edition = "2021"
+description = "Clean-room pure-Rust XMLA, DAX, VertiPaq Analyzer (.vpax), Server Timings, Query Plan, Benchmark & Local Power BI Desktop engine for Streamline Studio"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

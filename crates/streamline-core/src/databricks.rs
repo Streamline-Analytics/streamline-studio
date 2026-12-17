@@ -605,7 +605,7 @@ pub async fn execute_query(
             },
             plan_tree,
             plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
-            missing_indexes: Vec::new(),
+            missing_indexes: Vec::new(), server_timings: None, dax_plan: None,
         });
     }
 
@@ -645,7 +645,7 @@ pub async fn execute_query(
         plan_xml: None,
         plan_tree: None,
         plan_mode: None,
-        missing_indexes: Vec::new(),
+        missing_indexes: Vec::new(), server_timings: None, dax_plan: None,
     })
 }
 

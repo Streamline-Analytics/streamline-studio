@@ -399,6 +399,12 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   .plan-children { display: flex; flex-direction: column; gap: 10px; padding-left: 14px; border-left: 2px solid var(--vscode-panel-border); }
   .raw-plan { padding: 12px; overflow: auto; font-family: var(--vscode-editor-font-family); font-size: 11px; }
   .empty { padding: 16px; opacity: 0.7; }
+  .timings-bar { padding: 10px 12px; border-bottom: 1px solid var(--vscode-panel-border); display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; align-items: center; }
+  .t-fe { color: #38bdf8; }
+  .t-se { color: #eab308; }
+  .t-dq { color: #a855f7; }
+  .t-warn { color: #f59e0b; font-weight: 700; }
+  .xmsql-pre { margin: 0; white-space: pre-wrap; font-size: 11px; font-family: var(--vscode-editor-font-family); }
 </style>
 </head>
 <body>
@@ -433,6 +439,11 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
           } Plan</button>`
         : ""
     }
+    ${
+      payload.server_timings
+        ? `<button class="tab" data-tab="timings">Server Timings (${payload.server_timings.total_ms}ms · FE ${payload.server_timings.fe_ms}ms / SE ${payload.server_timings.se_ms}ms)</button>`
+        : ""
+    }
     <button class="tab${defaultTab === "messages" ? " active" : ""}" data-tab="messages">Messages (${
       (payload.messages || []).length
     })</button>
@@ -441,6 +452,39 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     <table><thead id="gridHead"></thead><tbody id="gridBody"></tbody></table>
   </div>
   <div id="pane-plan" class="pane${defaultTab === "plan" ? " active" : ""}">${planHtml}</div>
+  ${
+    payload.server_timings
+      ? `<div id="pane-timings" class="pane">
+          <div class="timings-bar">
+            <strong>Total: ${payload.server_timings.total_ms} ms</strong>
+            <span class="t-fe">FE: ${payload.server_timings.fe_ms} ms (${payload.server_timings.fe_pct.toFixed(1)}%)</span>
+            <span class="t-se">SE: ${payload.server_timings.se_ms} ms (${payload.server_timings.se_pct.toFixed(1)}%) · CPU ${payload.server_timings.se_cpu_ms} ms (${payload.server_timings.se_parallelism.toFixed(1)}x)</span>
+            <span>${payload.server_timings.se_queries} SE queries (${payload.server_timings.se_cache_hits} cache hits)</span>
+            ${payload.server_timings.dq_queries > 0 ? `<span class="t-dq">DQ: ${payload.server_timings.dq_ms} ms (${payload.server_timings.dq_queries})</span>` : ""}
+            ${payload.server_timings.callback_data_id_count > 0 ? `<strong class="t-warn">⚠ ${payload.server_timings.callback_data_id_count} CALLBACKDATAID</strong>` : ""}
+          </div>
+          <table>
+            <thead><tr><th>#</th><th>Subclass</th><th>Duration</th><th>CPU</th><th>Par.</th><th>Rows</th><th>Flags</th><th>xmSQL / Query</th></tr></thead>
+            <tbody>
+              ${payload.server_timings.events
+                .map(
+                  (ev) => `<tr>
+                    <td>${ev.line}</td>
+                    <td>${escapeHtml(ev.subclass)}</td>
+                    <td><strong>${ev.duration_ms} ms</strong></td>
+                    <td>${ev.cpu_ms} ms</td>
+                    <td>${ev.parallelism > 0 ? `${ev.parallelism.toFixed(1)}x` : "—"}</td>
+                    <td>${ev.estimated_rows != null ? ev.estimated_rows.toLocaleString() : "—"}</td>
+                    <td>${ev.cache_hit ? "CACHE " : ""}${ev.has_callback_data_id ? "CALLBACKDATAID" : ""}</td>
+                    <td><pre class="xmsql-pre">${escapeHtml(ev.query_text)}</pre></td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : ""
+  }
   <div id="pane-messages" class="pane${defaultTab === "messages" ? " active" : ""}">
     <div class="msgs">${msgsHtml || "Query completed successfully."}</div>
   </div>
@@ -565,6 +609,9 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
           renderGrid();
         } else if (id === "plan") {
           document.getElementById("pane-plan").classList.add("active");
+        } else if (id === "timings") {
+          const tp = document.getElementById("pane-timings");
+          if (tp) tp.classList.add("active");
         } else {
           document.getElementById("pane-messages").classList.add("active");
         }

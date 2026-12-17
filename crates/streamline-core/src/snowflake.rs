@@ -833,7 +833,7 @@ pub async fn execute_query(
             plan_xml: if raw_plan.trim().is_empty() { None } else { Some(raw_plan) },
             plan_tree,
             plan_mode: Some("estimated".to_string()),
-            missing_indexes: Vec::new(),
+            missing_indexes: Vec::new(), server_timings: None, dax_plan: None,
         });
     }
 
@@ -912,7 +912,7 @@ pub async fn execute_query(
         plan_xml,
         plan_tree,
         plan_mode,
-        missing_indexes: Vec::new(),
+        missing_indexes: Vec::new(), server_timings: None, dax_plan: None,
     })
 }
 

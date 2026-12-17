@@ -9,9 +9,11 @@ import { ResultsPanelManager } from "./resultsPanel";
 import {
   AiConfigSummary,
   AiSqlResponse,
+  BenchmarkReport,
   ConnectionProfile,
   DiffReport,
   ErGraph,
+  LocalPbiInstance,
   ObjectItem,
   QueryResultPayload,
   resolveStreamlineBinary,
@@ -20,6 +22,8 @@ import {
   TableProfileReport,
 } from "./rpcClient";
 import {
+  openDaxBenchmarkPanel,
+  openVertiPaqPanel,
   showActivityPanel,
   showDiffPanel,
   showLineagePanel,
@@ -178,6 +182,8 @@ function quoteObject(conn: ConnectionProfile, db: string, obj: ObjectItem): stri
       return `${quoteBacktick(db || obj.schema)}.${quoteBacktick(obj.name)}`;
     case "sqlite":
       return quoteDouble(obj.name);
+    case "power_bi":
+      return `'${obj.name.replace(/'/g, "''")}'`;
     default:
       return obj.schema
         ? `${quoteBracket(obj.schema)}.${quoteBracket(obj.name)}`
@@ -192,6 +198,9 @@ function buildSelectTopSql(
   limit: number
 ): string {
   const target = quoteObject(conn, db, obj);
+  if (conn.engine === "power_bi") {
+    return `EVALUATE\nTOPN(${limit}, ${target})\n`;
+  }
   return conn.engine === "fabric" || conn.engine === "sql_server"
     ? `SELECT TOP ${limit} *\nFROM ${target};\n`
     : `SELECT *\nFROM ${target}\nLIMIT ${limit};\n`;
@@ -516,6 +525,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("streamline.addConnection", async () => {
       const enginePick = await vscode.window.showQuickPick(
         [
+          { label: "Power BI / Fabric Semantic Model (DAX · XMLA · Entra SSO)", engine: "power_bi", auth: "entra_sso", port: 443 },
+          { label: "Local Power BI Desktop (msmdsrv.exe TCP · Windows)", engine: "power_bi", auth: "local_desktop", port: 0 },
           { label: "Microsoft Fabric (Entra Browser SSO)", engine: "fabric", auth: "entra_sso", port: 1433 },
           { label: "SQL Server / Azure SQL", engine: "sql_server", auth: "sql_auth", port: 1433 },
           { label: "AWS Athena (AWS Profile)", engine: "athena", auth: "aws_profile", port: 443 },
@@ -554,7 +565,27 @@ export function activate(context: vscode.ExtensionContext): void {
         trust_server_certificate: false,
       };
 
-      if (enginePick.engine === "duckdb" || enginePick.engine === "sqlite") {
+      if (enginePick.engine === "power_bi" && enginePick.auth === "local_desktop") {
+        const instances = await rpc.call<LocalPbiInstance[]>("dax_discover_local");
+        let chosenPort = "";
+        if (instances.length > 0) {
+          const picked = await vscode.window.showQuickPick(
+            instances.map((i) => ({ label: i.instance_name, port: i.port })),
+            { placeHolder: "Select running local Power BI Desktop instance" }
+          );
+          if (picked) chosenPort = String(picked.port);
+        }
+        const portStr =
+          chosenPort ||
+          (await vscode.window.showInputBox({
+            prompt: "Local Power BI Desktop TCP port (from msmdsrv.port.txt)",
+            placeHolder: "54321",
+          }));
+        if (!portStr?.trim()) return;
+        const portNum = Number(portStr.trim()) || 0;
+        profile.host = `127.0.0.1:${portNum}`;
+        profile.port = portNum;
+      } else if (enginePick.engine === "duckdb" || enginePick.engine === "sqlite") {
         const fp = await vscode.window.showInputBox({
           prompt: "Path to database file (or :memory:)",
           placeHolder: "/path/to/warehouse.duckdb",
@@ -587,7 +618,9 @@ export function activate(context: vscode.ExtensionContext): void {
         const host = await vscode.window.showInputBox({
           prompt: "Host / Server endpoint",
           placeHolder:
-            enginePick.engine === "fabric"
+            enginePick.engine === "power_bi"
+              ? "powerbi://api.powerbi.com/v1.0/myorg/MyWorkspace  or  My Workspace"
+              : enginePick.engine === "fabric"
               ? "xxxx.datawarehouse.fabric.microsoft.com"
               : "localhost",
         });
@@ -657,7 +690,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("streamline.countRows", async (node: ExplorerNode) => {
       if (!node || node.kind !== "object") return;
       const target = quoteObject(node.conn, node.db, node.obj);
-      const sql = `SELECT COUNT(*) AS row_count\nFROM ${target};\n`;
+      const sql =
+        node.conn.engine === "power_bi"
+          ? `EVALUATE\nROW("RowCount", COUNTROWS(${target}))\n`
+          : `SELECT COUNT(*) AS row_count\nFROM ${target};\n`;
       await openBoundSqlEditor(
         sql,
         node.conn,
@@ -1232,6 +1268,112 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("streamline.openScratchFolder", async () => {
       const dir = getScratchQueriesDir();
       await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(dir));
+    }),
+
+    vscode.commands.registerCommand("streamline.daxVertipaq", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      if (!conn || conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Running VertiPaq Analyzer on ${db || conn.database}...` },
+        async () => {
+          try {
+            await openVertiPaqPanel(conn!, db || conn!.database, rpc);
+          } catch (err) {
+            vscode.window.showErrorMessage(`VertiPaq Analyzer failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxBenchmark", async () => {
+      const editor = vscode.window.activeTextEditor;
+      const ctx = getContextForEditor(editor);
+      if (!editor || !ctx.conn || ctx.conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Open a DAX query bound to a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      const query = editor.selection.isEmpty ? editor.document.getText() : editor.document.getText(editor.selection);
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Running Cold (2x) + Warm (3x) DAX Benchmark..." },
+        async () => {
+          try {
+            const rep = await rpc.call<BenchmarkReport>("dax_benchmark", {
+              profile: ctx.conn,
+              database: ctx.db || ctx.conn!.database,
+              queryName: path.basename(editor.document.fileName || "Query.dax"),
+              query,
+              coldRuns: 2,
+              warmRuns: 3,
+              collectServerTimings: true,
+            });
+            openDaxBenchmarkPanel(rep);
+          } catch (err) {
+            vscode.window.showErrorMessage(`DAX Benchmark failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxFormat", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) return;
+      const fullRange = new vscode.Range(
+        editor.document.positionAt(0),
+        editor.document.positionAt(editor.document.getText().length)
+      );
+      try {
+        const formatted = await rpc.call<string>("dax_format", { query: editor.document.getText() });
+        await editor.edit((eb) => eb.replace(fullRange, formatted));
+        vscode.window.setStatusBarMessage("Formatted DAX offline (Streamline DAX)", 2000);
+      } catch (err) {
+        vscode.window.showErrorMessage(`DAX Format failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("streamline.daxDiscoverLocal", async () => {
+      try {
+        const instances = await rpc.call<LocalPbiInstance[]>("dax_discover_local");
+        if (instances.length === 0) {
+          vscode.window.showInformationMessage("No running local Power BI Desktop instances detected.");
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          instances.map((i) => ({ label: i.instance_name, description: `localhost:${i.port}`, port: i.port })),
+          { placeHolder: "Select local Power BI Desktop instance to connect" }
+        );
+        if (!picked) return;
+        await rpc.call("save_connection", {
+          profile: {
+            id: "",
+            name: picked.label,
+            engine: "power_bi",
+            auth_mode: "local_desktop",
+            host: `127.0.0.1:${picked.port}`,
+            port: picked.port,
+            database: "",
+            username: "",
+            password: "",
+            access_token: "",
+            trust_server_certificate: false,
+          },
+        });
+        explorer.refresh(true);
+        vscode.window.showInformationMessage(`Attached to ${picked.label}.`);
+      } catch (err) {
+        vscode.window.showErrorMessage(`Local PBI discovery failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     })
   );
 

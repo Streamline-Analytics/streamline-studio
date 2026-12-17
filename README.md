@@ -1,6 +1,6 @@
 # Streamline Studio
 
-Native cross-platform SQL Management Studio, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **12 cloud & local SQL engines** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, JVM, or Electron bloat.
+Native cross-platform SQL & DAX Management Studio, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **13 cloud & local SQL + DAX engines** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, `.NET`, `AdomdClient`, JVM, or Electron bloat.
 
 Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-studio) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=streamline-analytics.streamline-studio) · [Open VSX (Cursor / Antigravity / Windsurf)](https://open-vsx.org/extension/streamline-analytics/streamline-studio) · [Releases](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
 
@@ -15,10 +15,11 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 ### Focused ER Diagram & View Lineage
 ![Streamline Studio ER Diagram and View Lineage](docs/screenshots/er-diagram-lineage.png)
 
-## Supported Engines (12 Native Engines)
+## Supported Engines (13 Native Engines — SQL + DAX)
 
-| Engine | Protocol (Pure Rust / Embedded) | Authentication | Execution Plans |
+| Engine | Protocol (Pure Rust / Embedded) | Authentication | Execution Plans & Diagnostics |
 | :--- | :--- | :--- | :--- |
+| **Power BI / Fabric Semantic Models (DAX)** | Pure-Rust `[MS-XMLA]` SOAP over HTTPS, Power BI REST `executeQueries` + `INFO.VIEW.*()`, and Local Power BI Desktop `[MS-SSAS-T]` / `[MS-BINXML]` TCP | **Entra ID Browser SSO (MFA)**, Azure CLI (`az login`), Bearer Token, Local PBI Desktop auto-attach | **Server Timings** (FE / SE / DirectQuery / xmSQL / `CALLBACKDATAID`), Logical & Physical **DAX Query Plans**, **VertiPaq Analyzer** (`.vpax` export), Cold/Warm Benchmarks & Offline Rust DAX Formatter |
 | **Microsoft Fabric Lakehouse / DW** | Async TDS 7.4 (`tiberius`) + gateway routing | **Entra ID Browser SSO (MFA)**, Azure CLI (`az login`), Bearer Token | Visual `SHOWPLAN_XML` + Actual Stats + Missing Indexes |
 | **SQL Server / Azure SQL** | Async TDS 7.4 (`tiberius`) | **Entra ID Browser SSO (MFA)**, SQL Auth, Azure CLI, Bearer Token | Visual `SHOWPLAN_XML` + Actual Stats + Missing Indexes |
 | **Amazon Athena** | Native SigV4 + Glue + S3 CSV / Arrow Parquet `UNLOAD` ([`athena-odbc-rs`](https://github.com/Streamline-Analytics/athena-odbc-rs)) | **Native AWS IAM Identity Center Browser SSO**, `~/.aws` profiles, Access Keys | Visual `EXPLAIN (FORMAT JSON)` (zero-scan) + `EXPLAIN ANALYZE` |
@@ -47,7 +48,12 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
    streamline query --conn "Prod Fabric" --db Analytics --sql "SELECT TOP 10 * FROM dbo.orders" --format markdown
    streamline explain --conn "Prod BigQuery" --sql "SELECT * FROM analytics.events"
    streamline deploy --conn "Prod Fabric" --db Analytics --mode view "views/vw_sales.sql"
-   streamline mcp                    # Read-only MCP server for local AI agents
+   streamline dax models --workspace "Sales Analytics"
+   streamline dax vertipaq --workspace "Sales Analytics" --model "Sales Model" --export-vpax sales.vpax
+   streamline dax query --workspace "Sales Analytics" --model "Sales Model" --query "EVALUATE TOPN(10, 'Sales')" --timings --plan
+   streamline dax benchmark --workspace "Sales Analytics" --model "Sales Model" --file query.dax --cold 3 --warm 5
+   streamline dax format --file measure.dax
+   streamline mcp                    # Read-only MCP server (SQL + DAX + VertiPaq tools)
    streamline mcp --allow-view-deploy # Allow safe CREATE [OR ALTER] VIEW deploys
    ```
 

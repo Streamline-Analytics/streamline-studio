@@ -1,6 +1,8 @@
 //! Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar binary.
 //! Shares `streamline-core` (all 12 native SQL engines, OS Keychain SSO, zero ODBC/pyodbc).
 
+mod dax_cmd;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -133,6 +135,11 @@ enum Commands {
         mode: DeployMode,
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Pure-Rust DAX Studio engine: XMLA, VertiPaq Analyzer (.vpax), Server Timings, Query Plans, Benchmarks & Local PBI Desktop
+    Dax {
+        #[command(subcommand)]
+        action: dax_cmd::DaxCommands,
     },
     /// Run as a Model Context Protocol (MCP) JSON-RPC stdio server for local AI agents
     Mcp {
@@ -513,6 +520,8 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
         }));
     }
 
+    tools.extend(dax_cmd::dax_mcp_tools_schema(allow_write));
+
     Value::Array(tools)
 }
 
@@ -563,8 +572,12 @@ async fn handle_mcp_tool(
             let db = args.get("database").and_then(|v| v.as_str());
             let sql = get_str("sql");
             let actual = args.get("actual").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !allow_write && !ai::is_read_only_sql(&sql) {
-                return Err("Safety gate blocked explain_query on non-read-only SQL.".to_string());
+            if !allow_write {
+                if p.engine == streamline_core::models::EngineKind::PowerBi {
+                    streamline_dax::safety::validate_read_only_dax(&sql)?;
+                } else if !ai::is_read_only_sql(&sql) {
+                    return Err("Safety gate blocked explain_query on non-read-only SQL.".to_string());
+                }
             }
             let res = dispatcher::execute_query(&p, db, &sql, 100, !actual, actual).await?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
@@ -573,8 +586,12 @@ async fn handle_mcp_tool(
             let p = find_connection(&get_str("connection"))?;
             let db = args.get("database").and_then(|v| v.as_str());
             let sql = get_str("sql");
-            if !allow_write && !ai::is_read_only_sql(&sql) {
-                return Err("Safety gate blocked non-read-only SQL. Start `streamline mcp --allow-write` or use `deploy_view` for views.".to_string());
+            if !allow_write {
+                if p.engine == streamline_core::models::EngineKind::PowerBi {
+                    streamline_dax::safety::validate_read_only_dax(&sql)?;
+                } else if !ai::is_read_only_sql(&sql) {
+                    return Err("Safety gate blocked non-read-only SQL. Start `streamline mcp --allow-write` or use `deploy_view` for views.".to_string());
+                }
             }
             let max_rows = args
                 .get("max_rows")
@@ -619,7 +636,15 @@ async fn handle_mcp_tool(
             let g = power_tools::build_er_lineage_scoped(&p, &get_str("database"), max_objs, focus, schema).await?;
             serde_json::to_string_pretty(&g).map_err(|e| e.to_string())
         }
-        other => Err(format!("Unknown MCP tool '{}'", other)),
+        other => {
+            if let Some(res) =
+                dax_cmd::try_handle_dax_mcp_tool(other, args, allow_write, find_connection).await
+            {
+                res
+            } else {
+                Err(format!("Unknown MCP tool '{}'", other))
+            }
+        }
     }
 }
 
@@ -989,7 +1014,15 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             store::save_snippets(&all)?;
             serde_json::to_value(&all).map_err(|e| e.to_string())
         }
-        other => Err(format!("Unknown RPC method '{}'", other)),
+        other => {
+            if let Some(res) =
+                dax_cmd::try_handle_dax_rpc(other, params, hydrate_rpc_profile).await
+            {
+                res
+            } else {
+                Err(format!("Unknown RPC method '{}'", other))
+            }
+        }
     }
 }
 
@@ -1115,19 +1148,31 @@ async fn main() {
         },
         Commands::Explain { conn, db, sql, file, actual, json: as_json } => {
             match (find_connection(&conn), read_sql_input(sql, file)) {
-                (Ok(p), Ok(q)) => match dispatcher::execute_query(&p, db.as_deref(), &q, 100, !actual, actual).await {
-                    Ok(res) => {
-                        if as_json {
-                            println!("{}", serde_json::to_string_pretty(&res).unwrap());
-                        } else if let Some(xml) = res.plan_xml {
-                            println!("{}", xml);
-                        } else {
-                            println!("{}", serde_json::to_string_pretty(&res.plan_tree).unwrap());
-                        }
+                (Ok(p), Ok(q)) => {
+                    let ro_check = if p.engine == streamline_core::models::EngineKind::PowerBi {
+                        streamline_dax::safety::validate_read_only_dax(&q)
+                    } else if ai::is_read_only_sql(&q) {
                         Ok(())
+                    } else {
+                        Err("Safety gate blocked explain on non-read-only SQL.".to_string())
+                    };
+                    match ro_check {
+                        Err(e) => Err(e),
+                        Ok(()) => match dispatcher::execute_query(&p, db.as_deref(), &q, 100, !actual, actual).await {
+                            Ok(res) => {
+                                if as_json {
+                                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                                } else if let Some(xml) = res.plan_xml {
+                                    println!("{}", xml);
+                                } else {
+                                    println!("{}", serde_json::to_string_pretty(&res.plan_tree).unwrap());
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
                     }
-                    Err(e) => Err(e),
-                },
+                }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
@@ -1219,6 +1264,7 @@ async fn main() {
             }
             Err(e) => Err(e),
         },
+        Commands::Dax { action } => dax_cmd::run_dax_cli(action, find_connection).await,
         Commands::Mcp { allow_write, allow_view_deploy } => {
             run_mcp_server(allow_write, allow_view_deploy).await
         }

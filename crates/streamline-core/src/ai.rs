@@ -199,7 +199,7 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         };
         if !matches!(
             first.as_str(),
-            "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC"
+            "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC" | "EVALUATE" | "DEFINE"
         ) {
             return false;
         }
@@ -266,6 +266,7 @@ pub fn extract_sql_block(text: &str) -> (String, Option<String>) {
     let start_marker = lower
         .find("```sql")
         .or_else(|| lower.find("```tsql"))
+        .or_else(|| lower.find("```dax"))
         .or_else(|| text.find("```"));
 
     let Some(start) = start_marker else {
@@ -296,6 +297,9 @@ fn dialect_guide(engine: &str) -> &'static str {
     match engine {
         "fabric" | "sql_server" => {
             "T-SQL (Microsoft SQL Server / Microsoft Fabric). Use TOP N (not LIMIT), [schema].[table] quoting, GETDATE()/DATEADD, and ISNULL/COALESCE."
+        }
+        "power_bi" => {
+            "DAX (Power BI / Microsoft Fabric Semantic Models). Always return a valid EVALUATE query (with optional DEFINE MEASURE / VAR blocks), use 'Table'[Column] and [Measure] syntax, SUMMARIZECOLUMNS/TOPN/CALCULATE, and avoid unnecessary CALLBACKDATAID patterns."
         }
         "athena" => {
             "Trino / Presto SQL (Amazon Athena). Use LIMIT N (not TOP), \"database\".\"table\" double-quote identifiers, DATE_ADD/CURRENT_DATE, and Trino functions."

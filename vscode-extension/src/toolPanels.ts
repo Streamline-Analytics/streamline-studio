@@ -2,11 +2,13 @@ import * as crypto from "crypto";
 import * as vscode from "vscode";
 import {
   ActivitySession,
+  BenchmarkReport,
   ConnectionProfile,
   DiffReport,
   ErGraph,
   StreamlineRpcClient,
   TableProfileReport,
+  VertiPaqReport,
 } from "./rpcClient";
 
 function escapeHtml(val: unknown): string {
@@ -383,4 +385,171 @@ export async function showActivityPanel(
   });
 
   await render();
+}
+
+function fmtBytesMb(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function safeTsvCell(v: unknown): string {
+  const s = String(v ?? "").replace(/[\t\r\n]+/g, " ");
+  return /^[=+\-@]/.test(s) ? `'${s}` : s;
+}
+
+export async function openVertiPaqPanel(
+  conn: ConnectionProfile,
+  database: string,
+  rpc: StreamlineRpcClient
+): Promise<void> {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.vertipaq",
+    `VertiPaq Analyzer: ${database || conn.database || conn.name}`,
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+  );
+
+  let lastReport: VertiPaqReport | null = null;
+  let disposed = false;
+  panel.onDidDispose(() => {
+    disposed = true;
+  });
+
+  const render = async (withDataStats = false, exportPath?: string) => {
+    const rep = await rpc.call<VertiPaqReport>("dax_vertipaq", {
+      profile: conn,
+      database: database || conn.database || "",
+      withDataStats,
+      exportVpaxPath: exportPath || "",
+    });
+    if (disposed) return;
+    lastReport = rep;
+    const nonce = crypto.randomBytes(16).toString("base64");
+
+    const tableRows = rep.tables
+      .map(
+        (t) =>
+          `<tr><td><strong>${escapeHtml(t.table_name)}</strong></td><td>${t.row_count.toLocaleString()}</td><td>${t.columns_count}</td><td>${fmtBytesMb(t.data_size_bytes)}</td><td>${fmtBytesMb(t.dictionary_size_bytes)}</td><td>${fmtBytesMb(t.hierarchy_size_bytes)}</td><td><strong>${fmtBytesMb(t.total_size_bytes)}</strong></td><td>${t.pct_of_model.toFixed(1)}%</td></tr>`
+      )
+      .join("");
+
+    const colRows = rep.columns
+      .slice(0, 300)
+      .map(
+        (c) =>
+          `<tr><td>${escapeHtml(c.table_name)}</td><td><strong>${escapeHtml(c.column_name)}</strong></td><td>${escapeHtml(c.data_type)}</td><td>${escapeHtml(c.encoding)}</td><td>${c.cardinality.toLocaleString()}</td><td><strong>${fmtBytesMb(c.total_size_bytes)}</strong></td><td>${c.pct_of_model.toFixed(1)}%</td></tr>`
+      )
+      .join("");
+
+    const diagRows = rep.diagnostics
+      .map(
+        (d) =>
+          `<div class="diag-card"><strong>[${escapeHtml(d.severity.toUpperCase())}] ${escapeHtml(d.category)}: ${escapeHtml(d.object)}</strong><div class="diag-msg">${escapeHtml(d.message)}</div><div class="muted diag-msg">Fix: ${escapeHtml(d.recommendation)}</div></div>`
+      )
+      .join("");
+
+    const extraCss = `
+      .diag-card { padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; margin-bottom: 6px; }
+      .diag-msg { margin-top: 3px; }
+      .sec-gap { margin-top: 16px; }
+      .mb-12 { margin-bottom: 12px; }
+    `;
+
+    panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+      ${baseStyle(nonce, extraCss)}
+    </head><body>
+      <div class="hdr">
+        <h2>VertiPaq Analyzer: ${escapeHtml(rep.summary.model_name)}</h2>
+        <span class="pill">${fmtBytesMb(rep.summary.total_size_bytes)}</span>
+        <span class="pill">${rep.summary.table_count} tables · ${rep.summary.column_count} cols · ${rep.summary.measure_count} measures</span>
+        <span class="pill">${rep.summary.collection_ms} ms</span>
+        <span class="spacer"></span>
+        <button class="btn" id="copyTsvBtn">Copy TSV</button>
+        <button class="btn" id="exportVpaxBtn">Export .vpax</button>
+        <button class="btn" id="refreshBtn">Refresh</button>
+      </div>
+      <h3>Diagnostics (${rep.diagnostics.length})</h3>
+      ${diagRows || `<div class="muted mb-12">No major VertiPaq bloat warnings detected.</div>`}
+      <h3>Tables (${rep.tables.length})</h3>
+      <table><thead><tr><th>Table</th><th>Rows</th><th>Cols</th><th>Data</th><th>Dict</th><th>Hier</th><th>Total</th><th>% Model</th></tr></thead><tbody>${tableRows}</tbody></table>
+      <h3 class="sec-gap">Top Columns (${Math.min(rep.columns.length, 300)} / ${rep.columns.length})</h3>
+      <table><thead><tr><th>Table</th><th>Column</th><th>Type</th><th>Encoding</th><th>Cardinality</th><th>Total</th><th>% Model</th></tr></thead><tbody>${colRows}</tbody></table>
+      <script nonce="${nonce}">
+        const vscode = acquireVsCodeApi();
+        document.getElementById("refreshBtn").addEventListener("click", () => vscode.postMessage({ type: "refresh" }));
+        document.getElementById("copyTsvBtn").addEventListener("click", () => vscode.postMessage({ type: "copyTsv" }));
+        document.getElementById("exportVpaxBtn").addEventListener("click", () => vscode.postMessage({ type: "exportVpax" }));
+      </script>
+    </body></html>`;
+  };
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object" || disposed) return;
+    try {
+      if (msg.type === "refresh") {
+        await render(false);
+      } else if (msg.type === "copyTsv" && lastReport) {
+        const lines = [
+          "Table\tColumn\tType\tEncoding\tCardinality\tTotalBytes\t%Model",
+          ...lastReport.columns.map(
+            (c) =>
+              `${safeTsvCell(c.table_name)}\t${safeTsvCell(c.column_name)}\t${safeTsvCell(c.data_type)}\t${safeTsvCell(c.encoding)}\t${c.cardinality}\t${c.total_size_bytes}\t${c.pct_of_model}%`
+          ),
+        ];
+        await vscode.env.clipboard.writeText(lines.join("\n"));
+        vscode.window.showInformationMessage(`Copied ${lastReport.columns.length} columns to clipboard (TSV).`);
+      } else if (msg.type === "exportVpax") {
+        const safeName = (database || conn.database || "model").replace(/[^a-zA-Z0-9._-]/g, "_");
+        const uri = await vscode.window.showSaveDialog({
+          defaultUri: vscode.Uri.file(`${safeName}.vpax`),
+          filters: { "VertiPaq Analyzer Archive": ["vpax"] },
+        });
+        if (uri) {
+          await render(false, uri.fsPath);
+          vscode.window.showInformationMessage(`Exported .vpax archive to ${uri.fsPath}`);
+        }
+      }
+    } catch (err) {
+      vscode.window.showErrorMessage(
+        `VertiPaq action failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  });
+
+  await render(false);
+}
+
+export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.daxBenchmark",
+    `DAX Benchmark: ${rep.query_name}`,
+    vscode.ViewColumn.Beside,
+    { enableScripts: false, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("base64");
+  const renderRow = (label: string, s: BenchmarkReport["cold_stats"]) =>
+    s
+      ? `<tr><td><strong>${label}</strong></td><td>${s.count}</td><td>${s.min_ms} ms</td><td><strong>${s.median_ms.toFixed(1)} ms</strong></td><td>${s.p95_ms.toFixed(1)} ms</td><td>${s.max_ms} ms</td><td>${s.avg_fe_ms != null ? `${s.avg_fe_ms.toFixed(1)} ms` : "—"}</td><td>${s.avg_se_ms != null ? `${s.avg_se_ms.toFixed(1)} ms` : "—"}</td><td>${s.avg_dq_ms != null ? `${s.avg_dq_ms.toFixed(1)} ms` : "—"}</td><td>${s.callback_data_id_runs}</td></tr>`
+      : "";
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
+    ${baseStyle(nonce, ".warn-gap { margin-top: 12px; }")}
+  </head><body>
+    <div class="hdr">
+      <h2>DAX Benchmark: ${escapeHtml(rep.query_name)}</h2>
+      <span class="pill">Model: ${escapeHtml(rep.model)}</span>
+      <span class="pill">ClearCache: ${rep.cache_cleared ? "Yes" : "No"}</span>
+    </div>
+    <table>
+      <thead><tr><th>Cache</th><th>Runs</th><th>Min</th><th>Median</th><th>P95</th><th>Max</th><th>Avg FE</th><th>Avg SE</th><th>Avg DQ</th><th>CALLBACKDATAID</th></tr></thead>
+      <tbody>
+        ${renderRow("Cold", rep.cold_stats)}
+        ${renderRow("Warm", rep.warm_stats)}
+      </tbody>
+    </table>
+    ${rep.warnings.length > 0 ? `<div class="muted warn-gap">${escapeHtml(rep.warnings.join(" | "))}</div>` : ""}
+  </body></html>`;
 }

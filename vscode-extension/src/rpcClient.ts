@@ -51,6 +51,132 @@ export interface ResultSetGrid {
   total_rows_read: number;
 }
 
+export interface StorageEngineEvent {
+  line: number;
+  subclass: string;
+  duration_ms: number;
+  cpu_ms: number;
+  parallelism: number;
+  estimated_rows?: number | null;
+  estimated_kb?: number | null;
+  cache_hit: boolean;
+  has_callback_data_id: boolean;
+  query_text: string;
+}
+
+export interface ServerTimings {
+  total_ms: number;
+  fe_ms: number;
+  fe_pct: number;
+  se_ms: number;
+  se_pct: number;
+  se_cpu_ms: number;
+  se_parallelism: number;
+  se_queries: number;
+  se_cache_hits: number;
+  dq_ms: number;
+  dq_queries: number;
+  callback_data_id_count: number;
+  events: StorageEngineEvent[];
+}
+
+export interface VertiPaqReport {
+  summary: {
+    model_name: string;
+    collected_at_utc: string;
+    total_size_bytes: number;
+    table_count: number;
+    column_count: number;
+    measure_count: number;
+    relationship_count: number;
+    max_table_rows: number;
+    dmv_only: boolean;
+    collection_ms: number;
+  };
+  tables: {
+    table_name: string;
+    row_count: number;
+    columns_count: number;
+    data_size_bytes: number;
+    dictionary_size_bytes: number;
+    hierarchy_size_bytes: number;
+    total_size_bytes: number;
+    pct_of_model: number;
+    ri_violations: number;
+  }[];
+  columns: {
+    table_name: string;
+    column_name: string;
+    data_type: string;
+    encoding: string;
+    cardinality: number;
+    data_size_bytes: number;
+    dictionary_size_bytes: number;
+    hierarchy_size_bytes: number;
+    total_size_bytes: number;
+    pct_of_table: number;
+    pct_of_model: number;
+    is_available_in_mdx: boolean;
+  }[];
+  relationships: {
+    name: string;
+    from_table: string;
+    from_column: string;
+    to_table: string;
+    to_column: string;
+    is_active: boolean;
+    cross_filtering: string;
+    from_cardinality: number;
+    to_cardinality: number;
+    missing_keys: number;
+  }[];
+  diagnostics: {
+    severity: string;
+    category: string;
+    object: string;
+    message: string;
+    recommendation: string;
+  }[];
+}
+
+export interface BenchmarkReport {
+  query_name: string;
+  model: string;
+  cache_cleared: boolean;
+  cold_stats?: {
+    count: number;
+    min_ms: number;
+    median_ms: number;
+    avg_ms: number;
+    p95_ms: number;
+    max_ms: number;
+    avg_fe_ms?: number | null;
+    avg_se_ms?: number | null;
+    avg_dq_ms?: number | null;
+    callback_data_id_runs: number;
+  } | null;
+  warm_stats?: {
+    count: number;
+    min_ms: number;
+    median_ms: number;
+    avg_ms: number;
+    p95_ms: number;
+    max_ms: number;
+    avg_fe_ms?: number | null;
+    avg_se_ms?: number | null;
+    avg_dq_ms?: number | null;
+    callback_data_id_runs: number;
+  } | null;
+  warnings: string[];
+}
+
+export interface LocalPbiInstance {
+  port: number;
+  workspace_dir: string;
+  instance_name: string;
+  pid?: number | null;
+}
+
 export interface QueryResultPayload {
   result_sets: ResultSetGrid[];
   messages: { level: string; text: string }[];
@@ -59,6 +185,7 @@ export interface QueryResultPayload {
   plan_xml?: string | null;
   plan_tree?: PlanOperator | null;
   plan_mode?: string | null;
+  server_timings?: ServerTimings | null;
 }
 
 export interface TopValueItem {

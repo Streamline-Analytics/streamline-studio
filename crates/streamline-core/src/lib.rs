@@ -15,6 +15,7 @@ pub mod mysql;
 pub mod platform;
 pub mod postgres;
 pub mod power_tools;
+pub mod powerbi;
 pub mod snowflake;
 pub mod sqlite;
 pub mod ssh_tunnel;

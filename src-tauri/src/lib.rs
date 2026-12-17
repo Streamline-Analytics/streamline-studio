@@ -136,16 +136,22 @@ fn cancel_query(state: State<'_, AppState>, tab_id: String) -> bool {
 
 #[tauri::command]
 async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
-    let is_dbx = profile.engine == EngineKind::Databricks;
-    let scope = if is_dbx {
-        entra_sso::SCOPE_DATABRICKS
-    } else {
-        entra_sso::SCOPE_SQL
-    };
-    let tag = if is_dbx {
-        entra_sso::TAG_DATABRICKS
-    } else {
-        entra_sso::TAG_SQL
+    let (scope, tag, label) = match profile.engine {
+        EngineKind::Databricks => (
+            entra_sso::SCOPE_DATABRICKS,
+            entra_sso::TAG_DATABRICKS,
+            "Databricks",
+        ),
+        EngineKind::PowerBi => (
+            entra_sso::SCOPE_POWERBI,
+            entra_sso::TAG_POWERBI,
+            "Power BI / Fabric Semantic Models",
+        ),
+        _ => (
+            entra_sso::SCOPE_SQL,
+            entra_sso::TAG_SQL,
+            "Fabric / Azure SQL",
+        ),
     };
     entra_sso::clear_cached_token(&profile.id);
     let _ = entra_sso::interactive_sign_in(
@@ -157,10 +163,7 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
         true,
     )
     .await?;
-    Ok(format!(
-        "Signed in with Microsoft Entra ID SSO ({}).",
-        if is_dbx { "Databricks" } else { "Fabric / Azure SQL" }
-    ))
+    Ok(format!("Signed in with Microsoft Entra ID SSO ({}).", label))
 }
 
 #[tauri::command]
@@ -477,6 +480,85 @@ async fn run_import(
     .await
 }
 
+#[tauri::command]
+async fn dax_vertipaq(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    with_data_stats: Option<bool>,
+    export_vpax_path: Option<String>,
+) -> Result<streamline_dax::models::VertiPaqReport, String> {
+    let opts = streamline_dax::models::VertiPaqOptions {
+        read_stats_from_data: with_data_stats.unwrap_or(false),
+        stats_column_batch_size: 25,
+        sample_referential_integrity_violations: 5,
+    };
+    let path = export_vpax_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    powerbi::analyze_vertipaq(&profile, database.as_deref(), &opts, path.as_deref()).await
+}
+
+#[tauri::command]
+async fn dax_benchmark(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    query_name: Option<String>,
+    query: String,
+    cold_runs: Option<usize>,
+    warm_runs: Option<usize>,
+    collect_server_timings: Option<bool>,
+) -> Result<streamline_dax::models::BenchmarkReport, String> {
+    let cfg = streamline_dax::models::BenchmarkConfig {
+        cold_runs: cold_runs.unwrap_or(2).min(20),
+        warm_runs: warm_runs.unwrap_or(3).min(20),
+        collect_server_timings: collect_server_timings.unwrap_or(true),
+        max_rows: 10_000,
+    };
+    powerbi::benchmark_query(
+        &profile,
+        database.as_deref(),
+        query_name.as_deref().unwrap_or("Query"),
+        &query,
+        &cfg,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn dax_schema(
+    profile: ConnectionProfile,
+    database: String,
+) -> Result<streamline_dax::models::ModelSchema, String> {
+    powerbi::load_schema(&profile, &database).await
+}
+
+#[tauri::command]
+fn dax_format(query: String) -> String {
+    powerbi::format_dax(&query)
+}
+
+#[tauri::command]
+fn dax_discover_local() -> Vec<streamline_dax::models::LocalPbiInstance> {
+    powerbi::discover_local_desktop()
+}
+
+#[tauri::command]
+async fn dax_refresh(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    refresh_type: Option<String>,
+    tables: Option<Vec<String>>,
+) -> Result<String, String> {
+    powerbi::refresh_model(
+        &profile,
+        database.as_deref(),
+        refresh_type.as_deref().unwrap_or("automatic"),
+        tables.as_deref().unwrap_or(&[]),
+    )
+    .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -520,6 +602,12 @@ pub fn run() {
             export_results,
             preview_import,
             run_import,
+            dax_vertipaq,
+            dax_benchmark,
+            dax_schema,
+            dax_format,
+            dax_discover_local,
+            dax_refresh,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Streamline Studio");

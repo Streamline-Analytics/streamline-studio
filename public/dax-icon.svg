@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="daxGold" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    <linearGradient id="daxBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#daxBg)" />
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="url(#daxGold)" stroke-opacity="0.45" stroke-width="1.5" />
+  <!-- Semantic Model Cube -->
+  <path d="M32 10L51 20.5V41.5L32 52L13 41.5V20.5L32 10Z" stroke="url(#daxGold)" stroke-width="2.5" stroke-linejoin="round" fill="#F59E0B" fill-opacity="0.08" />
+  <path d="M32 10V31M32 31L51 20.5M32 31L13 20.5" stroke="url(#daxGold)" stroke-width="2" stroke-opacity="0.6" stroke-linejoin="round" />
+  <!-- Performance Bolt / VertiPaq Spark -->
+  <path d="M34.5 18L23 33.5H31.5L29.5 46L41 30.5H32.5L34.5 18Z" fill="url(#daxGold)" />
+</svg>

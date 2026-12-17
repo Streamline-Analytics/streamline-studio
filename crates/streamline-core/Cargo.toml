@@ -6,6 +6,7 @@ description = "Pure-Rust 12-engine SQL core, native Browser SSO, Execution Plan 
 license = "MIT"
 
 [dependencies]
+streamline-dax = { path = "../streamline-dax" }
 athena-odbc = { git = "https://github.com/Streamline-Analytics/athena-odbc-rs", tag = "v0.2.1" }
 arrow-array = "60"
 arrow-cast = "60"

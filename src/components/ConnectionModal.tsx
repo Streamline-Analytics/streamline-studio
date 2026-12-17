@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ConnectionProfile, EngineKind, AuthMode } from "../types";
+import { ConnectionProfile, EngineKind, AuthMode, LocalPbiInstance } from "../types";
 
 interface Props {
   initial?: ConnectionProfile | null;
@@ -12,6 +12,7 @@ interface Props {
 function defaultAuthForEngine(engine: EngineKind): AuthMode {
   switch (engine) {
     case "fabric":
+    case "power_bi":
       return "entra_sso";
     case "athena":
       return "aws_profile";
@@ -41,6 +42,7 @@ function defaultPortForEngine(engine: EngineKind): number {
     case "trino":
       return 8080;
     case "bigquery":
+    case "power_bi":
       return 443;
     case "duckdb":
     case "sqlite":
@@ -117,6 +119,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [localInstances, setLocalInstances] = useState<LocalPbiInstance[]>([]);
 
   const setEngine = (engine: EngineKind) => {
     const fresh = emptyProfile(engine);
@@ -186,12 +189,15 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
           </div>
 
           <div className="form-field">
-            <label>Engine (12 Native Engines)</label>
+            <label>Engine (13 Native Engines — SQL + DAX)</label>
             <select
               className="select-input"
               value={form.engine}
               onChange={(e) => setEngine(e.target.value as EngineKind)}
             >
+              <optgroup label="Semantic Models &amp; DAX">
+                <option value="power_bi">Power BI / Fabric Semantic Model (DAX · XMLA · VertiPaq)</option>
+              </optgroup>
               <optgroup label="Cloud Data Warehouses & Lakehouses">
                 <option value="fabric">Microsoft Fabric Lakehouse / DW</option>
                 <option value="athena">Amazon Athena (Rust Arrow/S3)</option>
@@ -294,6 +300,17 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                 <option value="sql_auth">Basic Auth (Username &amp; Password)</option>
                 <option value="access_token">OAuth / JWT Bearer Token</option>
               </select>
+            ) : form.engine === "power_bi" ? (
+              <select
+                className="select-input"
+                value={form.auth_mode}
+                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+              >
+                <option value="entra_sso">Microsoft Entra ID — Browser SSO (MFA)</option>
+                <option value="azure_cli">Azure CLI (`az login`)</option>
+                <option value="access_token">Raw Power BI / XMLA Bearer Token</option>
+                <option value="local_desktop">Local Power BI Desktop (`msmdsrv.exe` TCP)</option>
+              </select>
             ) : (
               <select
                 className="select-input"
@@ -307,6 +324,136 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
               </select>
             )}
           </div>
+
+          {form.engine === "power_bi" && (
+            <>
+              {form.auth_mode === "local_desktop" ? (
+                <>
+                  <div className="form-field full">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <label>Local Power BI Desktop Host &amp; Port</label>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 24, fontSize: 11 }}
+                        onClick={async () => {
+                          try {
+                            const found = await invoke<LocalPbiInstance[]>("dax_discover_local");
+                            setLocalInstances(found);
+                            if (found.length > 0) {
+                              setForm((f) => ({
+                                ...f,
+                                host: `127.0.0.1:${found[0].port}`,
+                                port: found[0].port,
+                              }));
+                              setTestMsg({
+                                ok: true,
+                                text: `Detected ${found.length} running local Power BI Desktop instance(s).`,
+                              });
+                            } else {
+                              setTestMsg({
+                                ok: false,
+                                text: "No local Power BI Desktop instances detected. Open a .pbix/.pbip first or enter localhost:<port>.",
+                              });
+                            }
+                          } catch (e) {
+                            setTestMsg({ ok: false, text: String(e) });
+                          }
+                        }}
+                      >
+                        Detect Local PBI Desktop
+                      </button>
+                    </div>
+                    <input
+                      className="text-input"
+                      placeholder="127.0.0.1:54321"
+                      value={form.host}
+                      onChange={(e) => setForm({ ...form, host: e.target.value })}
+                    />
+                    {localInstances.length > 1 && (
+                      <select
+                        className="select-input"
+                        style={{ marginTop: 6 }}
+                        onChange={(e) => {
+                          const p = Number(e.target.value);
+                          if (p > 0) setForm((f) => ({ ...f, host: `127.0.0.1:${p}`, port: p }));
+                        }}
+                      >
+                        {localInstances.map((inst) => (
+                          <option key={inst.port} value={inst.port}>
+                            {inst.instance_name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="form-field full">
+                    <label>Workspace Name, GUID, or XMLA Endpoint (`powerbi://...` / `asazure://...`)</label>
+                    <input
+                      className="text-input"
+                      placeholder="powerbi://api.powerbi.com/v1.0/myorg/MyWorkspace  or  My Workspace"
+                      value={form.host}
+                      onChange={(e) => setForm({ ...form, host: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>Semantic Model (Dataset Name)</label>
+                    <input
+                      className="text-input"
+                      placeholder="Sales Semantic Model"
+                      value={form.database}
+                      onChange={(e) => setForm({ ...form, database: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>Dataset GUID (optional — disambiguates duplicates)</label>
+                    <input
+                      className="text-input"
+                      placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                      value={form.catalog}
+                      onChange={(e) => setForm({ ...form, catalog: e.target.value })}
+                    />
+                  </div>
+                  {form.auth_mode === "entra_sso" && (
+                    <>
+                      <div className="form-field">
+                        <label>Work Email / Login Hint (optional)</label>
+                        <input
+                          className="text-input"
+                          placeholder="you@company.com"
+                          value={form.username}
+                          onChange={(e) => setForm({ ...form, username: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label>Entra Tenant ID (optional)</label>
+                        <input
+                          className="text-input"
+                          placeholder="organizations (auto) or tenant GUID"
+                          value={form.tenant_id}
+                          onChange={(e) => setForm({ ...form, tenant_id: e.target.value })}
+                        />
+                      </div>
+                    </>
+                  )}
+                  {form.auth_mode === "access_token" && (
+                    <div className="form-field full">
+                      <label>Power BI / XMLA Bearer Token</label>
+                      <input
+                        className="text-input"
+                        type="password"
+                        value={form.access_token}
+                        onChange={(e) => setForm({ ...form, access_token: e.target.value })}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
 
           {isMssql && (
             <>

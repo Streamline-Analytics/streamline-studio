@@ -5,8 +5,8 @@ use crate::models::{
     ActiveSessionItem, ColumnItem, ConnectionProfile, EngineKind, ObjectItem, QueryResultPayload,
 };
 use crate::{
-    athena, bigquery, clickhouse, databricks, duckdb_engine, mssql, mysql, postgres, snowflake,
-    sqlite, ssh_tunnel, trino,
+    athena, bigquery, clickhouse, databricks, duckdb_engine, mssql, mysql, postgres, powerbi,
+    snowflake, sqlite, ssh_tunnel, trino,
 };
 
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
@@ -29,6 +29,7 @@ pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, Stri
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::test_connection(&p))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::test_connection(&p).await,
     }
 }
 
@@ -52,6 +53,7 @@ pub async fn list_databases(profile: &ConnectionProfile) -> Result<Vec<String>, 
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::list_databases(&p))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::list_databases(&p).await,
     }
 }
 
@@ -81,6 +83,7 @@ pub async fn list_objects(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::list_objects(&p, &db))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::list_objects(&p, &db).await,
     }
 }
 
@@ -118,6 +121,7 @@ pub async fn list_columns(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::list_columns(&p, &tbl))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::list_columns(&p, &db, &sch, &tbl).await,
     }
 }
 
@@ -157,6 +161,7 @@ pub async fn script_object(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::script_object(&p, &nm))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::script_object(&p, &db, &sch, &nm, &kd).await,
     }
 }
 
@@ -212,6 +217,17 @@ pub async fn execute_query(
         })
         .await
         .map_err(|e| format!("SQLite execution task failed: {}", e))?,
+        EngineKind::PowerBi => {
+            powerbi::execute_query(
+                &p,
+                db_owned.as_deref(),
+                &sql_owned,
+                max_rows,
+                estimated_plan,
+                actual_plan,
+            )
+            .await
+        }
     }
 }
 
@@ -238,6 +254,7 @@ pub async fn list_activity(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::list_activity(&p))
             .await
             .map_err(|e| format!("SQLite activity task failed: {}", e))?,
+        EngineKind::PowerBi => powerbi::list_activity(&p, database).await,
     }
 }
 
@@ -262,5 +279,6 @@ pub async fn kill_session(
         EngineKind::Clickhouse => clickhouse::kill_session(&p, &sid).await,
         EngineKind::Trino => trino::kill_session(&p, &sid).await,
         EngineKind::Sqlite => Err("Embedded SQLite sessions cannot be killed remotely.".to_string()),
+        EngineKind::PowerBi => powerbi::kill_session(&p, database, &sid).await,
     }
 }
