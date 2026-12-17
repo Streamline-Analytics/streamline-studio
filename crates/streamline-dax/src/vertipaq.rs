@@ -356,9 +356,20 @@ pub fn build_vertipaq_report(
         }
     }
 
-    // Sort biggest first (what DAX performance engineers always look at first!)
-    tables.sort_by_key(|a| std::cmp::Reverse(a.total_size_bytes));
-    columns.sort_by_key(|a| std::cmp::Reverse(a.total_size_bytes));
+    // Sort biggest first (size -> row count -> column count so REST mode still surfaces fact tables first!)
+    tables.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(a.total_size_bytes),
+            std::cmp::Reverse(a.row_count),
+            std::cmp::Reverse(a.columns_count),
+        )
+    });
+    columns.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(a.total_size_bytes),
+            std::cmp::Reverse(a.cardinality),
+        )
+    });
 
     // 6. Relationship Metrics
     let col_card_lookup: HashMap<(String, String), u64> = columns
@@ -501,8 +512,15 @@ fn generate_diagnostics(
     }
 
     // Bidirectional relationships
+    let mut seen_bidir: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for r in relationships {
         if r.cross_filtering.eq_ignore_ascii_case("BothDirections") {
+            let a = format!("{}.{}", r.from_table.to_ascii_lowercase(), r.from_column.to_ascii_lowercase());
+            let b = format!("{}.{}", r.to_table.to_ascii_lowercase(), r.to_column.to_ascii_lowercase());
+            let pair = if a <= b { (a, b) } else { (b, a) };
+            if !seen_bidir.insert(pair) {
+                continue;
+            }
             diags.push(VertiPaqDiagnostic {
                 severity: "medium".to_string(),
                 category: "Relationship".to_string(),

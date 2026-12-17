@@ -165,20 +165,21 @@ export const AiPanel: React.FC<Props> = ({
       text: trimmed,
     };
 
+    const engine = activeConn?.engine || "sql_server";
+    const isDax = engine === "power_bi";
+    const db = activeDatabase || activeConn?.database || "";
+
     const history: AiChatTurn[] = messages
       .filter((m) => m.role === "user" || m.role === "assistant")
       .slice(-8)
       .map((m) => ({
         role: m.role === "user" ? "user" : "assistant",
-        content: m.sql ? `${m.text}\n\`\`\`sql\n${m.sql}\n\`\`\`` : m.text,
+        content: m.sql ? `${m.text}\n\`\`\`${isDax ? "dax" : "sql"}\n${m.sql}\n\`\`\`` : m.text,
       }));
 
     setMessages((prev) => [...prev, userCard]);
     setInput("");
     setBusy(true);
-
-    const engine = activeConn?.engine || "sql_server";
-    const db = activeDatabase || activeConn?.database || "";
 
     try {
       const res = await invoke<AiSqlResponse>("ai_generate_sql", {
@@ -203,7 +204,12 @@ export const AiPanel: React.FC<Props> = ({
             detail: "Write / DDL query detected — dry-run & auto-run disabled. Review and click Approve to run.",
           }
         : aiConfig.auto_dry_run && activeConn
-        ? { status: "checking", detail: "Validating via Est. Plan (0 bytes scanned)..." }
+        ? {
+            status: "checking",
+            detail: isDax
+              ? "Validating DAX against Semantic Model..."
+              : "Validating via Est. Plan (0 bytes scanned)...",
+          }
         : { status: "idle" };
 
       setMessages((prev) => [
@@ -219,12 +225,17 @@ export const AiPanel: React.FC<Props> = ({
         },
       ]);
 
-      // Auto zero-scan Est. Plan dry-run + 1-shot self-heal for read-only SQL
+      // Auto dry-run + 1-shot self-heal for read-only SQL / DAX
       if (res.sql && res.is_read_only && aiConfig.auto_dry_run && activeConn) {
         const firstCheck = await dryRunSql(res.sql);
         if (firstCheck.ok) {
           updateCard(cardId, {
-            validation: { status: "passed", detail: "Validated via Est. Plan (0 bytes scanned)" },
+            validation: {
+              status: "passed",
+              detail: isDax
+                ? "Validated DAX against Semantic Model"
+                : "Validated via Est. Plan (0 bytes scanned)",
+            },
           });
         } else {
           const errText = firstCheck.error || "Dry-run syntax error";
@@ -238,8 +249,9 @@ export const AiPanel: React.FC<Props> = ({
           try {
             const healed = await invoke<AiSqlResponse>("ai_generate_sql", {
               req: {
-                prompt:
-                  "The previous SQL failed zero-scan EXPLAIN / SHOWPLAN validation. Fix the SQL so it compiles cleanly against the schema and dialect.",
+                prompt: isDax
+                  ? "The previous DAX failed semantic model validation. Fix the DAX syntax, table/column/measure references, and EVALUATE block so it compiles cleanly."
+                  : "The previous SQL failed zero-scan EXPLAIN / SHOWPLAN validation. Fix the SQL so it compiles cleanly against the schema and dialect.",
                 engine,
                 database: db,
                 current_sql: res.sql,
@@ -249,7 +261,10 @@ export const AiPanel: React.FC<Props> = ({
                 history: [
                   ...history,
                   { role: "user", content: trimmed },
-                  { role: "assistant", content: `${res.explanation}\n\`\`\`sql\n${res.sql}\n\`\`\`` },
+                  {
+                    role: "assistant",
+                    content: `${res.explanation}\n\`\`\`${isDax ? "dax" : "sql"}\n${res.sql}\n\`\`\``,
+                  },
                 ],
               },
             });
@@ -263,7 +278,9 @@ export const AiPanel: React.FC<Props> = ({
                   isReadOnly: healed.is_read_only,
                   validation: {
                     status: "healed",
-                    detail: "Auto-fixed & validated via Est. Plan (0 bytes scanned)",
+                    detail: isDax
+                      ? "Auto-fixed & validated DAX against Semantic Model"
+                      : "Auto-fixed & validated via Est. Plan (0 bytes scanned)",
                   },
                 });
               } else {
@@ -311,16 +328,23 @@ export const AiPanel: React.FC<Props> = ({
   }, [seedRequest]);
 
   const configured = isProviderConfigured(aiConfig);
+  const isDaxMode = activeConn?.engine === "power_bi";
 
   return (
     <aside className="ai-panel">
       <div className="ai-header">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <Sparkles size={14} color="var(--accent-fabric)" style={{ flexShrink: 0 }} />
-          <span style={{ fontWeight: 700, fontSize: 12, whiteSpace: "nowrap" }}>AI SQL Copilot</span>
+          <Sparkles size={14} color={isDaxMode ? "var(--accent-power_bi)" : "var(--accent-fabric)"} style={{ flexShrink: 0 }} />
+          <span style={{ fontWeight: 700, fontSize: 12, whiteSpace: "nowrap" }}>
+            {isDaxMode ? "AI DAX Copilot" : "AI SQL Copilot"}
+          </span>
           {activeConn && (
             <span className={`badge badge-${activeConn.engine}`} style={{ fontSize: 9 }}>
-              {activeConn.engine === "sql_server" ? "SQL" : activeConn.engine}
+              {activeConn.engine === "sql_server"
+                ? "SQL"
+                : activeConn.engine === "power_bi"
+                ? "DAX"
+                : activeConn.engine}
             </span>
           )}
         </div>
@@ -383,9 +407,12 @@ export const AiPanel: React.FC<Props> = ({
             className="ai-chip ai-chip-err"
             disabled={busy}
             onClick={() =>
-              void sendPrompt("Fix the SQL error in my current query.", {
-                errorFeedback: lastError,
-              })
+              void sendPrompt(
+                isDaxMode
+                  ? "Fix the DAX error in my current query."
+                  : "Fix the SQL error in my current query.",
+                { errorFeedback: lastError }
+              )
             }
           >
             <Wrench size={11} /> Fix Last Error
@@ -397,11 +424,13 @@ export const AiPanel: React.FC<Props> = ({
             disabled={busy}
             onClick={() =>
               void sendPrompt(
-                "Review and optimize my current SQL query for readability and performance while keeping the same output."
+                isDaxMode
+                  ? "Rewrite and optimize my current DAX query / measure for VertiPaq Storage Engine pushdown, eliminating CALLBACKDATAID and unnecessary iterators while keeping the exact same output."
+                  : "Review and optimize my current SQL query for readability and performance while keeping the same output."
               )
             }
           >
-            <Sparkles size={11} /> Optimize SQL
+            <Sparkles size={11} /> {isDaxMode ? "Optimize DAX" : "Optimize SQL"}
           </button>
         )}
         {planSummary && (
@@ -410,12 +439,14 @@ export const AiPanel: React.FC<Props> = ({
             disabled={busy}
             onClick={() =>
               void sendPrompt(
-                "Explain the bottlenecks in this execution plan and suggest concrete SQL or index optimizations.",
+                isDaxMode
+                  ? "Analyze the Formula Engine vs Storage Engine bottlenecks, CALLBACKDATAID callbacks, and xmSQL scans in these Server Timings, then rewrite the DAX for faster execution."
+                  : "Explain the bottlenecks in this execution plan and suggest concrete SQL or index optimizations.",
                 { overridePlanSummary: planSummary }
               )
             }
           >
-            <GitBranch size={11} /> Explain Plan
+            <GitBranch size={11} /> {isDaxMode ? "Analyze Timings" : "Explain Plan"}
           </button>
         )}
       </div>
@@ -424,37 +455,79 @@ export const AiPanel: React.FC<Props> = ({
       <div className="ai-messages" ref={feedRef}>
         {messages.length === 0 && (
           <div className="ai-empty">
-            <Sparkles size={22} color="var(--accent-fabric)" style={{ opacity: 0.75 }} />
+            <Sparkles size={22} color={isDaxMode ? "var(--accent-power_bi)" : "var(--accent-fabric)"} style={{ opacity: 0.75 }} />
             <div style={{ fontWeight: 600, fontSize: 12, color: "var(--text-primary)" }}>
               Ask in plain English
             </div>
             <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Generate dialect-accurate SQL for{" "}
-              <strong>{activeConn ? activeConn.engine.replace("_", " ").toUpperCase() : "your database"}</strong>,
-              auto-validated via zero-scan <code>Est. Plan</code>.
+              {isDaxMode ? (
+                <>
+                  Write, rewrite, and tune <strong>DAX</strong> for your Power BI / Fabric Semantic Model — auto-validated and aware of <code>FE/SE</code> Server Timings.
+                </>
+              ) : (
+                <>
+                  Generate dialect-accurate SQL for{" "}
+                  <strong>{activeConn ? activeConn.engine.replace("_", " ").toUpperCase() : "your database"}</strong>,
+                  auto-validated via zero-scan <code>Est. Plan</code>.
+                </>
+              )}
             </div>
             <div className="ai-examples">
-              <button
-                type="button"
-                className="ai-example-btn"
-                onClick={() => setInput("Show the top 20 rows from the largest table with clean column aliases")}
-              >
-                “Top 20 rows with clean column aliases”
-              </button>
-              <button
-                type="button"
-                className="ai-example-btn"
-                onClick={() => setInput("Find duplicate keys across the tables in this schema")}
-              >
-                “Find duplicate keys in this schema”
-              </button>
-              <button
-                type="button"
-                className="ai-example-btn"
-                onClick={() => setInput("Write a monthly rollup aggregation with YoY growth %")}
-              >
-                “Monthly rollup aggregation with YoY growth %”
-              </button>
+              {isDaxMode ? (
+                <>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() =>
+                      setInput("Rewrite this DAX measure using VAR/RETURN and remove any CALLBACKDATAID bottlenecks")
+                    }
+                  >
+                    “Rewrite measure with VAR/RETURN &amp; remove CALLBACKDATAID”
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() =>
+                      setInput("Write a SUMMARIZECOLUMNS query showing top 20 categories with YoY growth %")
+                    }
+                  >
+                    “SUMMARIZECOLUMNS top 20 with YoY growth %”
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() =>
+                      setInput("Profile row counts across the main tables in this semantic model")
+                    }
+                  >
+                    “Row counts across the semantic model tables”
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() => setInput("Show the top 20 rows from the largest table with clean column aliases")}
+                  >
+                    “Top 20 rows with clean column aliases”
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() => setInput("Find duplicate keys across the tables in this schema")}
+                  >
+                    “Find duplicate keys in this schema”
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-example-btn"
+                    onClick={() => setInput("Write a monthly rollup aggregation with YoY growth %")}
+                  >
+                    “Monthly rollup aggregation with YoY growth %”
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}

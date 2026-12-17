@@ -16,7 +16,7 @@ use std::time::Instant;
 const PBI_API_BASE: &str = "https://api.powerbi.com/v1.0/myorg";
 const MAX_REST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceInfo {
     pub id: String,
     pub name: String,

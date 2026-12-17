@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Copy, Download, Info, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, VertiPaqReport } from "../types";
 
 interface Props {
@@ -29,6 +29,32 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics">("tables");
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [modalSize, setModalSize] = useState<{ w: number; h: number } | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = modalRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = rect.width;
+    const startH = rect.height;
+    setMaximized(false);
+    const onMove = (ev: MouseEvent) => {
+      const nextW = Math.max(760, Math.min(window.innerWidth - 24, startW + (ev.clientX - startX) * 2));
+      const nextH = Math.max(480, Math.min(window.innerHeight - 24, startH + (ev.clientY - startY) * 2));
+      setModalSize({ w: nextW, h: nextH });
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const loadReport = async (exportPath?: string, includeDataStats = withDataStats) => {
     setLoading(true);
@@ -172,11 +198,22 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={modalRef}
         className="modal dax-select-text"
         style={{
-          width: "min(1120px, 94vw)",
-          height: "min(780px, 88vh)",
-          maxWidth: "94vw",
+          position: "relative",
+          width: maximized
+            ? "97vw"
+            : modalSize
+            ? `${modalSize.w}px`
+            : "min(1260px, 95vw)",
+          height: maximized
+            ? "94vh"
+            : modalSize
+            ? `${modalSize.h}px`
+            : "min(820px, 90vh)",
+          maxWidth: "98vw",
+          maxHeight: "96vh",
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
@@ -233,6 +270,13 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
             <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
               <Download size={13} /> Export .vpax
             </button>
+            <button
+              className="btn btn-ghost"
+              onClick={() => setMaximized((m) => !m)}
+              title={maximized ? "Restore size" : "Maximize window"}
+            >
+              {maximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </button>
             <button className="btn btn-ghost" onClick={onClose} title="Close (Esc)">
               <X size={15} />
             </button>
@@ -274,6 +318,27 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
 
         {report && (
           <>
+            {isRestMode && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 6,
+                  background: "rgba(56, 189, 248, 0.1)",
+                  border: "1px solid rgba(56, 189, 248, 0.3)",
+                  color: "var(--text-primary)",
+                  fontSize: 12,
+                  marginBottom: 10,
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 8,
+                }}
+              >
+                <Info size={15} color="var(--dax-fe)" style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <strong>Power BI REST Metadata Mode:</strong> Table row counts, columns, measures, relationships &amp; model diagnostics are live via <code>INFO.VIEW.*()</code> + <code>COUNTROWS</code>. Dictionary/segment byte sizes &amp; encoding require direct XMLA storage DMVs (use <strong>Entra Browser SSO</strong> on a Fabric/Premium capacity with XMLA enabled — see <em>Diagnostics</em> tab for details).
+                </div>
+              </div>
+            )}
             <div className="vp-kpi-grid">
               <div className="vp-kpi-card">
                 <div className="vp-kpi-label">Total Model Size</div>
@@ -336,7 +401,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
 
             <div
               className="grid-wrap"
-              style={{ flex: 1, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6 }}
+              style={{ flex: 1, minHeight: 0, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6 }}
             >
               {tab === "tables" && (
                 <table className="data-grid" style={{ width: "100%" }}>
@@ -359,35 +424,39 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                         <td style={{ fontWeight: 600 }}>{t.table_name}</td>
                         <td>{t.row_count.toLocaleString()}</td>
                         <td>{t.columns_count}</td>
-                        <td>{fmtMb(t.data_size_bytes)}</td>
-                        <td>{fmtMb(t.dictionary_size_bytes)}</td>
-                        <td>{fmtMb(t.hierarchy_size_bytes)}</td>
-                        <td style={{ fontWeight: 700 }}>{fmtMb(t.total_size_bytes)}</td>
+                        <td>{isRestMode ? "—" : fmtMb(t.data_size_bytes)}</td>
+                        <td>{isRestMode ? "—" : fmtMb(t.dictionary_size_bytes)}</td>
+                        <td>{isRestMode ? "—" : fmtMb(t.hierarchy_size_bytes)}</td>
+                        <td style={{ fontWeight: 700 }}>{isRestMode ? "—" : fmtMb(t.total_size_bytes)}</td>
                         <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <div
-                              style={{
-                                width: 44,
-                                height: 6,
-                                borderRadius: 3,
-                                background: "var(--border)",
-                                overflow: "hidden",
-                                flexShrink: 0,
-                              }}
-                            >
+                          {isRestMode ? (
+                            <span style={{ color: "var(--text-muted)" }}>—</span>
+                          ) : (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                               <div
                                 style={{
-                                  width: `${Math.min(100, Math.max(2, t.pct_of_model))}%`,
-                                  height: "100%",
-                                  background: "var(--accent-power_bi)",
+                                  width: 44,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  background: "var(--border)",
+                                  overflow: "hidden",
+                                  flexShrink: 0,
                                 }}
-                              />
+                              >
+                                <div
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, t.pct_of_model))}%`,
+                                    height: "100%",
+                                    background: "var(--accent-power_bi)",
+                                  }}
+                                />
+                              </div>
+                              <span>{t.pct_of_model.toFixed(1)}%</span>
                             </div>
-                            <span>{t.pct_of_model.toFixed(1)}%</span>
-                          </div>
+                          )}
                         </td>
                         <td style={{ color: t.ri_violations > 0 ? "var(--accent-red)" : undefined }}>
-                          {t.ri_violations}
+                          {isRestMode ? "—" : t.ri_violations}
                         </td>
                       </tr>
                     ))}
@@ -431,34 +500,38 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                           <td>{c.table_name}</td>
                           <td style={{ fontWeight: 600 }}>{c.column_name}</td>
                           <td>{c.data_type}</td>
-                          <td>{c.encoding}</td>
-                          <td>{c.cardinality.toLocaleString()}</td>
-                          <td>{fmtMb(c.data_size_bytes)}</td>
-                          <td>{fmtMb(c.dictionary_size_bytes)}</td>
-                          <td>{fmtMb(c.hierarchy_size_bytes)}</td>
-                          <td style={{ fontWeight: 700 }}>{fmtMb(c.total_size_bytes)}</td>
+                          <td>{isRestMode ? "—" : c.encoding}</td>
+                          <td>{isRestMode && c.cardinality === 0 ? "—" : c.cardinality.toLocaleString()}</td>
+                          <td>{isRestMode ? "—" : fmtMb(c.data_size_bytes)}</td>
+                          <td>{isRestMode ? "—" : fmtMb(c.dictionary_size_bytes)}</td>
+                          <td>{isRestMode ? "—" : fmtMb(c.hierarchy_size_bytes)}</td>
+                          <td style={{ fontWeight: 700 }}>{isRestMode ? "—" : fmtMb(c.total_size_bytes)}</td>
                           <td>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                              <div
-                                style={{
-                                  width: 40,
-                                  height: 6,
-                                  borderRadius: 3,
-                                  background: "var(--border)",
-                                  overflow: "hidden",
-                                  flexShrink: 0,
-                                }}
-                              >
+                            {isRestMode ? (
+                              <span style={{ color: "var(--text-muted)" }}>—</span>
+                            ) : (
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                                 <div
                                   style={{
-                                    width: `${Math.min(100, Math.max(2, c.pct_of_model))}%`,
-                                    height: "100%",
-                                    background: "var(--accent-power_bi)",
+                                    width: 40,
+                                    height: 6,
+                                    borderRadius: 3,
+                                    background: "var(--border)",
+                                    overflow: "hidden",
+                                    flexShrink: 0,
                                   }}
-                                />
+                                >
+                                  <div
+                                    style={{
+                                      width: `${Math.min(100, Math.max(2, c.pct_of_model))}%`,
+                                      height: "100%",
+                                      background: "var(--accent-power_bi)",
+                                    }}
+                                  />
+                                </div>
+                                <span>{c.pct_of_model.toFixed(1)}%</span>
                               </div>
-                              <span>{c.pct_of_model.toFixed(1)}%</span>
-                            </div>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -498,10 +571,10 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                         >
                           {r.cross_filtering}
                         </td>
-                        <td>{r.from_cardinality.toLocaleString()}</td>
-                        <td>{r.to_cardinality.toLocaleString()}</td>
+                        <td>{isRestMode && r.from_cardinality === 0 ? "—" : r.from_cardinality.toLocaleString()}</td>
+                        <td>{isRestMode && r.to_cardinality === 0 ? "—" : r.to_cardinality.toLocaleString()}</td>
                         <td style={{ color: r.missing_keys > 0 ? "var(--accent-red)" : undefined }}>
-                          {r.missing_keys}
+                          {isRestMode && r.missing_keys === 0 ? "—" : r.missing_keys}
                         </td>
                       </tr>
                     ))}
@@ -556,6 +629,11 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
             </div>
           </>
         )}
+        <div
+          className="modal-resize-handle"
+          onMouseDown={startResize}
+          title="Drag to resize window"
+        />
       </div>
     </div>
   );

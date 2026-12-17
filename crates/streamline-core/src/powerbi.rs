@@ -187,6 +187,18 @@ fn build_target(profile: &ConnectionProfile, db_override: Option<&str>) -> DaxTa
     }
 }
 
+pub async fn list_workspaces(
+    profile: &ConnectionProfile,
+) -> Result<Vec<streamline_dax::rest_fallback::WorkspaceInfo>, String> {
+    if is_local_desktop(profile) {
+        return Ok(vec![]);
+    }
+    let tok = resolve_token(profile)
+        .await?
+        .ok_or_else(|| "Power BI token required.".to_string())?;
+    streamline_dax::rest_fallback::list_workspaces(&tok).await
+}
+
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
     if is_local_desktop(profile) {
         let port = parse_local_port(profile);
@@ -204,6 +216,17 @@ pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, Stri
         .await?
         .ok_or_else(|| "Power BI token required.".to_string())?;
     let host = profile.host.trim();
+    if host.is_empty() {
+        let workspaces = streamline_dax::rest_fallback::list_workspaces(&tok).await?;
+        let cap_count = workspaces.iter().filter(|w| w.is_on_dedicated_capacity).count();
+        let pro_count = workspaces.len().saturating_sub(cap_count);
+        return Ok(format!(
+            "Signed in to Power BI — {} workspace(s) accessible ({} Fabric/Premium XMLA, {} Pro REST). Pick or enter a Workspace below.",
+            workspaces.len(),
+            cap_count,
+            pro_count
+        ));
+    }
     if host.to_ascii_lowercase().starts_with("asazure://") {
         let mut client =
             streamline_dax::xmla_http::XmlaHttpClient::connect(host, &profile.database, &tok)
@@ -216,9 +239,33 @@ pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, Stri
         ));
     }
 
-    let models = DaxEngine::list_models(&tok, host).await?;
+    let ws = streamline_dax::rest_fallback::resolve_workspace(&tok, host).await?;
+    let models = streamline_dax::rest_fallback::list_semantic_models(&tok, &ws.id, &ws.name).await?;
+    let tier = if ws.is_on_dedicated_capacity {
+        "Fabric / Premium (XMLA + REST)"
+    } else {
+        "Power BI Pro (REST INFO.VIEW + executeQueries)"
+    };
+    if !profile.database.trim().is_empty() {
+        let found = models.iter().any(|m| {
+            m.name.eq_ignore_ascii_case(profile.database.trim())
+                || (!profile.catalog.trim().is_empty()
+                    && m.id.eq_ignore_ascii_case(profile.catalog.trim()))
+        });
+        if !found {
+            return Ok(format!(
+                "Connected to '{}' [{}] ({} model(s)), but model '{}' was not found — pick one from the dropdown or leave blank to browse.",
+                ws.name,
+                tier,
+                models.len(),
+                profile.database.trim()
+            ));
+        }
+    }
     Ok(format!(
-        "Connected to Power BI / Fabric workspace ({} semantic model(s) accessible).",
+        "Connected to '{}' [{}] — {} semantic model(s) accessible.",
+        ws.name,
+        tier,
         models.len()
     ))
 }

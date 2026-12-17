@@ -17,12 +17,25 @@ use tokio::net::TcpListener;
 /// loopback redirects on all Entra ID tenants without requiring custom app registration.
 const ENTRA_PUBLIC_CLIENT_ID: &str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
 
+/// Microsoft's official first-party Power BI / Power Query public client ID supporting
+/// `http://localhost:<port>` loopback + PKCE AND pre-authorized for both Power BI REST
+/// and Fabric / Premium XMLA (`*.pbidedicated.windows.net/webapi/xmla`).
+const POWERBI_PUBLIC_CLIENT_ID: &str = "a672d62c-fc7b-4e81-a576-e60dc46e951d";
+
 pub const SCOPE_SQL: &str = "https://database.windows.net//.default offline_access";
 pub const SCOPE_DATABRICKS: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default offline_access";
 pub const SCOPE_POWERBI: &str = "https://analysis.windows.net/powerbi/api/.default offline_access";
 pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
-pub const TAG_POWERBI: &str = "entra_refresh_powerbi";
+pub const TAG_POWERBI: &str = "entra_refresh_powerbi_v2";
+
+fn client_id_for_tag(resource_tag: &str) -> &'static str {
+    if resource_tag == TAG_POWERBI {
+        POWERBI_PUBLIC_CLIENT_ID
+    } else {
+        ENTRA_PUBLIC_CLIENT_ID
+    }
+}
 
 static ACCESS_TOKEN_CACHE: Lazy<Mutex<HashMap<(String, String), (String, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -126,6 +139,7 @@ async fn exchange_token_endpoint(
 
 async fn refresh_with_token(
     tenant: &str,
+    client_id: &str,
     scope: &str,
     refresh_token: &str,
 ) -> Result<(String, Option<String>, u64), String> {
@@ -136,7 +150,7 @@ async fn refresh_with_token(
     exchange_token_endpoint(
         &token_url,
         &[
-            ("client_id", ENTRA_PUBLIC_CLIENT_ID),
+            ("client_id", client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("scope", scope),
@@ -174,9 +188,10 @@ pub async fn interactive_sign_in(
     ))
     .map_err(|e| format!("Invalid Entra tenant '{}': {}", tenant, e))?;
 
+    let client_id = client_id_for_tag(resource_tag);
     {
         let mut qp = auth_url.query_pairs_mut();
-        qp.append_pair("client_id", ENTRA_PUBLIC_CLIENT_ID);
+        qp.append_pair("client_id", client_id);
         qp.append_pair("response_type", "code");
         qp.append_pair("redirect_uri", &redirect_uri);
         qp.append_pair("response_mode", "query");
@@ -253,7 +268,7 @@ pub async fn interactive_sign_in(
     let (access_token, refresh_token, expires_in) = exchange_token_endpoint(
         &token_url,
         &[
-            ("client_id", ENTRA_PUBLIC_CLIENT_ID),
+            ("client_id", client_id),
             ("grant_type", "authorization_code"),
             ("code", &auth_code),
             ("redirect_uri", &redirect_uri),
@@ -309,10 +324,11 @@ pub async fn get_access_token(
     let tenant = normalize_tenant(tenant_id)?;
 
     // Attempt silent refresh from OS Keychain
+    let client_id = client_id_for_tag(resource_tag);
     if !profile_id.trim().is_empty() {
         if let Some(rt) = store::load_secret(profile_id, resource_tag) {
             if !rt.trim().is_empty() {
-                if let Ok((at, new_rt, exp)) = refresh_with_token(&tenant, scope, &rt).await {
+                if let Ok((at, new_rt, exp)) = refresh_with_token(&tenant, client_id, scope, &rt).await {
                     save_tokens(
                         profile_id,
                         resource_tag,

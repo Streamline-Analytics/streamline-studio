@@ -31,10 +31,12 @@ import {
   Network,
   BookMarked,
   Pencil,
+  ArrowUpCircle,
 } from "lucide-react";
 import {
   AiConfig,
   AppSettings,
+  AppUpdateInfo,
   BenchmarkReport,
   ColumnItem,
   ConnectionProfile,
@@ -60,6 +62,7 @@ import { DiagramModal } from "./components/DiagramModal";
 import { SnippetsModal } from "./components/SnippetsModal";
 import { VertiPaqModal } from "./components/VertiPaqModal";
 import { DaxTimingsView } from "./components/DaxTimingsView";
+import { UpdateModal } from "./components/UpdateModal";
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
@@ -89,8 +92,12 @@ function createTab(conn: ConnectionProfile | null, title?: string, sql = "", db 
 
 export const App: React.FC = () => {
   const [connections, setConnections] = useState<ConnectionProfile[]>([]);
-  const [tabs, setTabs] = useState<QueryTab[]>(() => [createTab(null, "Query 1.sql")]);
+  const [selectedConnId, setSelectedConnId] = useState<string | null>(null);
+  const [selectedDb, setSelectedDb] = useState<string>("");
+  const [tabs, setTabs] = useState<QueryTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showConnModal, setShowConnModal] = useState(false);
   const [editingConn, setEditingConn] = useState<ConnectionProfile | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -225,8 +232,30 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    setActiveTabId((prev) => prev || tabs[0]?.id || "");
+    setActiveTabId((prev) => {
+      if (tabs.length === 0) return "";
+      if (prev && tabs.some((t) => t.id === prev)) return prev;
+      return tabs[0].id;
+    });
   }, [tabs]);
+
+  const checkAppUpdate = async (silent = true) => {
+    try {
+      const info = await invoke<AppUpdateInfo>("check_app_update");
+      setUpdateInfo(info);
+      if (!silent) {
+        showToast(
+          info.update_available
+            ? `Update available: v${info.latest_version}`
+            : `Streamline Studio v${info.current_version} is up to date.`
+        );
+      }
+    } catch (e) {
+      if (!silent) {
+        showToast(`Update check failed: ${String(e)}`);
+      }
+    }
+  };
 
   useEffect(() => {
     invoke<ConnectionProfile[]>("get_connections")
@@ -234,45 +263,34 @@ export const App: React.FC = () => {
         setConnections(conns);
         if (conns.length > 0) {
           const first = conns[0];
-          setTabs((prev) =>
-            prev.map((t, i) =>
-              i === 0 && !t.connectionId
-                ? {
-                    ...t,
-                    connectionId: first.id,
-                    database: first.database,
-                    ...(first.engine === "power_bi" && !t.dirty
-                      ? {
-                          title: "Query 1.dax",
-                          sql: '-- DAX (Power BI / Fabric Semantic Model)\nEVALUATE\nROW("Status", "Connected")',
-                        }
-                      : {}),
-                  }
-                : t
-            )
-          );
+          setSelectedConnId((prev) => prev || first.id);
+          setSelectedDb((prev) => prev || first.database);
         }
       })
       .catch((e) => showToast(`Failed loading connections: ${e}`));
     invoke<AiConfig>("get_ai_config")
       .then((c) => setAiConfig(c))
       .catch(() => {});
+    const timer = setTimeout(() => {
+      void checkAppUpdate(true);
+    }, 1800);
+    return () => clearTimeout(timer);
   }, []);
 
   const activeTab = useMemo(
-    () => tabs.find((t) => t.id === activeTabId) || tabs[0],
+    () => (tabs.length === 0 ? null : tabs.find((t) => t.id === activeTabId) || tabs[0]),
     [tabs, activeTabId]
   );
 
   const activeConn = useMemo(
-    () => connections.find((c) => c.id === activeTab?.connectionId) || null,
-    [connections, activeTab]
+    () => connections.find((c) => c.id === (activeTab?.connectionId || selectedConnId)) || null,
+    [connections, activeTab, selectedConnId]
   );
 
   useEffect(() => {
     activeConnRef.current = activeConn;
-    activeDbRef.current = activeTab?.database || activeConn?.database || "";
-  }, [activeConn, activeTab?.database]);
+    activeDbRef.current = activeTab?.database || selectedDb || activeConn?.database || "";
+  }, [activeConn, activeTab?.database, selectedDb]);
 
   const updateTab = (id: string, patch: Partial<QueryTab>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -476,7 +494,8 @@ export const App: React.FC = () => {
           "CREATE OR ALTER $1"
         );
       }
-      const newTab = createTab(conn, `${obj.name}.sql`, ddl, db);
+      const ext = conn.engine === "power_bi" ? "dax" : "sql";
+      const newTab = createTab(conn, `${obj.name}.${ext}`, ddl, db);
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
     } catch (e) {
@@ -821,12 +840,32 @@ export const App: React.FC = () => {
   }, [activeConn, activeTab?.database, schemaVersion]);
 
   const activePlanSummary = useMemo(() => {
-    if (!activeTab?.result?.plan_tree && !activeTab?.result?.plan_xml) return "";
-    return summarizePlanForAi(
-      activeTab.result.plan_tree,
-      activeTab.result.plan_xml,
-      activeTab.result.missing_indexes
-    );
+    const res = activeTab?.result;
+    if (!res) return "";
+    if (res.server_timings || res.dax_plan) {
+      const parts: string[] = [];
+      if (res.server_timings) {
+        const t = res.server_timings;
+        parts.push(
+          `DAX Server Timings: Total ${t.total_ms}ms | FE ${t.fe_ms}ms (${t.fe_pct.toFixed(1)}%) | SE ${t.se_ms}ms (${t.se_pct.toFixed(1)}%), SE CPU ${t.se_cpu_ms}ms (${t.se_parallelism.toFixed(1)}x) | ${t.se_queries} SE queries (${t.se_cache_hits} cache hits) | DQ ${t.dq_ms}ms (${t.dq_queries}) | CALLBACKDATAID count: ${t.callback_data_id_count}`
+        );
+        const topEvents = t.events.slice(0, 8);
+        for (const ev of topEvents) {
+          parts.push(
+            `SE #${ev.line} [${ev.subclass}] ${ev.duration_ms}ms (CPU ${ev.cpu_ms}ms, rows=${ev.estimated_rows ?? "?"}, cache=${ev.cache_hit}, callback=${ev.has_callback_data_id}):\n${ev.query_text.slice(0, 600)}`
+          );
+        }
+      }
+      if (res.dax_plan?.raw_physical) {
+        parts.push(`Physical Query Plan:\n${res.dax_plan.raw_physical.slice(0, 1800)}`);
+      }
+      if (res.dax_plan?.raw_logical) {
+        parts.push(`Logical Query Plan:\n${res.dax_plan.raw_logical.slice(0, 1200)}`);
+      }
+      return parts.join("\n\n");
+    }
+    if (!res.plan_tree && !res.plan_xml) return "";
+    return summarizePlanForAi(res.plan_tree, res.plan_xml, res.missing_indexes);
   }, [activeTab?.result]);
 
   const activeLastError = useMemo(() => {
@@ -940,11 +979,15 @@ export const App: React.FC = () => {
 
         <select
           className="select-input topbar-conn-select"
-          value={activeTab?.connectionId || ""}
+          value={activeTab?.connectionId || selectedConnId || ""}
           onChange={(e) => {
             const c = connections.find((x) => x.id === e.target.value);
-            if (activeTab && c) {
-              updateTab(activeTab.id, { connectionId: c.id, database: c.database });
+            if (c) {
+              setSelectedConnId(c.id);
+              setSelectedDb(c.database);
+              if (activeTab) {
+                updateTab(activeTab.id, { connectionId: c.id, database: c.database });
+              }
             }
           }}
         >
@@ -960,8 +1003,13 @@ export const App: React.FC = () => {
           <input
             className="text-input topbar-db-input"
             placeholder={activeConn.engine === "power_bi" ? "Semantic Model" : "Database / Schema"}
-            value={activeTab?.database || ""}
-            onChange={(e) => activeTab && updateTab(activeTab.id, { database: e.target.value })}
+            value={activeTab ? activeTab.database : selectedDb || activeConn.database || ""}
+            onChange={(e) => {
+              setSelectedDb(e.target.value);
+              if (activeTab) {
+                updateTab(activeTab.id, { database: e.target.value });
+              }
+            }}
           />
         )}
 
@@ -970,6 +1018,7 @@ export const App: React.FC = () => {
         {!activeTab?.running ? (
           <button
             className="btn btn-primary"
+            disabled={!activeTab}
             onClick={() => runQuery("none")}
             title="Run Query or Selection (⌘↵ / F5)"
           >
@@ -985,7 +1034,7 @@ export const App: React.FC = () => {
           <>
             <button
               className="btn"
-              disabled={activeTab?.running}
+              disabled={!activeTab || activeTab.running}
               onClick={() => runQuery("estimated")}
               title={
                 activeConn.engine === "power_bi"
@@ -1003,7 +1052,7 @@ export const App: React.FC = () => {
             </button>
             <button
               className="btn"
-              disabled={activeTab?.running}
+              disabled={!activeTab || activeTab.running}
               onClick={() => runQuery("actual")}
               title={
                 activeConn.engine === "power_bi"
@@ -1308,10 +1357,19 @@ export const App: React.FC = () => {
           >
             <Plus size={13} /> Connect
           </button>
+          {updateInfo?.update_available && (
+            <button
+              className="btn btn-update-pill"
+              title={`Streamline Studio v${updateInfo.latest_version} is available — click to update`}
+              onClick={() => setShowUpdateModal(true)}
+            >
+              <ArrowUpCircle size={13} /> v{updateInfo.latest_version}
+            </button>
+          )}
           <button
             className="btn btn-ghost"
             style={{ padding: "0 7px" }}
-            title="Settings (⌘,)"
+            title="Settings & Updates (⌘,)"
             onClick={() => {
               setSettingsInitialTab("general");
               setShowSettingsModal(true);
@@ -1327,8 +1385,10 @@ export const App: React.FC = () => {
         <ObjectExplorer
           width={sidebarWidth}
           connections={connections}
-          activeConnectionId={activeTab?.connectionId || null}
+          activeConnectionId={activeTab?.connectionId || selectedConnId || null}
           onSelectConnection={(c) => {
+            setSelectedConnId(c.id);
+            setSelectedDb(c.database);
             if (activeTab) {
               updateTab(activeTab.id, { connectionId: c.id, database: c.database });
             }
@@ -1356,6 +1416,8 @@ export const App: React.FC = () => {
           onScriptObject={handleScriptObject}
           onNewQueryInDb={handleNewQueryInDb}
           onVertipaqDatabase={(conn, db) => {
+            setSelectedConnId(conn.id);
+            setSelectedDb(db);
             if (activeTab) {
               updateTab(activeTab.id, { connectionId: conn.id, database: db });
             }
@@ -1391,21 +1453,20 @@ export const App: React.FC = () => {
                   {t.dirty ? " •" : ""}
                 </span>
                 {t.running && <Sparkles size={11} color="var(--accent-fabric)" />}
-                {tabs.length > 1 && (
-                  <span
-                    className="tab-close"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const next = tabs.filter((x) => x.id !== t.id);
-                      setTabs(next);
-                      if (activeTabId === t.id) {
-                        setActiveTabId(next[next.length - 1].id);
-                      }
-                    }}
-                  >
-                    <X size={11} />
-                  </span>
-                )}
+                <span
+                  className="tab-close"
+                  title="Close Tab"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const next = tabs.filter((x) => x.id !== t.id);
+                    setTabs(next);
+                    if (activeTabId === t.id) {
+                      setActiveTabId(next.length > 0 ? next[next.length - 1].id : "");
+                    }
+                  }}
+                >
+                  <X size={11} />
+                </span>
               </div>
             ))}
             <button
@@ -1413,7 +1474,7 @@ export const App: React.FC = () => {
               style={{ height: 24, padding: "0 6px" }}
               title="New Query Tab (⌘T)"
               onClick={() => {
-                const nt = createTab(activeConn);
+                const nt = createTab(activeConn, undefined, "", selectedDb || activeConn?.database || "");
                 setTabs((prev) => [...prev, nt]);
                 setActiveTabId(nt.id);
               }}
@@ -1421,6 +1482,19 @@ export const App: React.FC = () => {
               <Plus size={13} />
             </button>
             <div className="tab-bar-actions">
+              {tabs.length > 1 && (
+                <button
+                  className="btn btn-ghost"
+                  style={{ height: 24, padding: "0 6px", fontSize: 11, color: "var(--text-muted)" }}
+                  title="Close All Tabs"
+                  onClick={() => {
+                    setTabs([]);
+                    setActiveTabId("");
+                  }}
+                >
+                  Close All
+                </button>
+              )}
               <button
                 className="btn btn-ghost"
                 style={{ height: 24, padding: "0 6px" }}
@@ -1452,45 +1526,93 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Monaco SQL Editor */}
-          <div className="editor-pane" style={{ height: `${editorPct}%` }}>
-            {activeTab && (
-              <Editor
-                height="100%"
-                language={
-                  activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax")
-                    ? "msdax"
-                    : "sql"
-                }
-                theme={resolvedTheme === "light" ? "vs" : "vs-dark"}
-                value={activeTab.sql}
-                onChange={(val) => updateTab(activeTab.id, { sql: val ?? "", dirty: true })}
-                onMount={handleEditorMount}
-                options={{
-                  fontSize: settings.editorFontSize,
-                  fontFamily: '"SF Mono", "JetBrains Mono", Menlo, monospace',
-                  minimap: { enabled: settings.minimap },
-                  lineNumbers: settings.lineNumbers ? "on" : "off",
-                  scrollBeyondLastLine: false,
-                  automaticLayout: true,
-                  wordWrap: settings.wordWrap ? "on" : "off",
-                  quickSuggestions: settings.intellisense,
-                  suggestOnTriggerCharacters: settings.intellisense,
-                  padding: { top: 10 },
-                  renderLineHighlight: "all",
-                }}
+          {!activeTab ? (
+            <div className="empty-workspace">
+              <img
+                src={streamlineMark}
+                alt="Streamline Studio"
+                style={{ width: 48, height: 40, opacity: 0.85, marginBottom: 12 }}
+                draggable={false}
               />
-            )}
-          </div>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
+                Streamline Studio
+              </div>
+              <div style={{ fontSize: 12.5, maxWidth: 420, marginTop: 6, lineHeight: 1.5 }}>
+                Click any table or DAX measure in <strong>Object Explorer</strong> to inspect or query it, or start a new tab below.
+              </div>
+              <div className="empty-workspace-actions">
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    const nt = createTab(activeConn, undefined, "", selectedDb || activeConn?.database || "");
+                    setTabs([nt]);
+                    setActiveTabId(nt.id);
+                  }}
+                >
+                  <Plus size={13} /> New {activeConn?.engine === "power_bi" ? "DAX" : "SQL"} Query
+                </button>
+                <button className="btn" onClick={() => void handleOpenSqlFile()}>
+                  <FolderOpen size={13} /> Open File
+                </button>
+                {activeConn?.engine === "power_bi" && (
+                  <button
+                    className="btn"
+                    style={{ borderColor: "rgba(202, 138, 4, 0.5)", color: "var(--accent-power_bi)" }}
+                    onClick={() => setShowVertipaqModal(true)}
+                  >
+                    <Gauge size={13} /> VertiPaq Analyzer
+                  </button>
+                )}
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setEditingConn(null);
+                    setShowConnModal(true);
+                  }}
+                >
+                  <Plus size={13} /> Add Connection
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Monaco SQL Editor */}
+              <div className="editor-pane" style={{ height: `${editorPct}%` }}>
+                <Editor
+                  height="100%"
+                  language={
+                    activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax")
+                      ? "msdax"
+                      : "sql"
+                  }
+                  theme={resolvedTheme === "light" ? "vs" : "vs-dark"}
+                  value={activeTab.sql}
+                  onChange={(val) => updateTab(activeTab.id, { sql: val ?? "", dirty: true })}
+                  onMount={handleEditorMount}
+                  options={{
+                    fontSize: settings.editorFontSize,
+                    fontFamily: '"SF Mono", "JetBrains Mono", Menlo, monospace',
+                    minimap: { enabled: settings.minimap },
+                    lineNumbers: settings.lineNumbers ? "on" : "off",
+                    scrollBeyondLastLine: false,
+                    automaticLayout: true,
+                    wordWrap: settings.wordWrap ? "on" : "off",
+                    quickSuggestions: settings.intellisense,
+                    suggestOnTriggerCharacters: settings.intellisense,
+                    padding: { top: 10 },
+                    renderLineHighlight: "all",
+                  }}
+                />
+              </div>
 
-          <div
-            className={`resizer-h ${draggingAxis === "h" ? "dragging" : ""}`}
-            onMouseDown={() => setDraggingAxis("h")}
-            title="Drag to resize Editor / Results"
-          />
+              <div
+                className={`resizer-h ${draggingAxis === "h" ? "dragging" : ""}`}
+                onMouseDown={() => setDraggingAxis("h")}
+                title="Drag to resize Editor / Results"
+              />
 
-          {/* Bottom Results / Messages / Plan Pane */}
-          <section className="output-pane">
+              {/* Bottom Results / Messages / Plan Pane */}
+              <section className="output-pane">
             <div className="output-header">
               <button
                 className={`output-tab ${activeTab?.activeOutputTab === "results" ? "active" : ""}`}
@@ -1771,7 +1893,17 @@ export const App: React.FC = () => {
               <DaxTimingsView
                 timings={activeTab.result?.server_timings}
                 daxPlan={activeTab.result?.dax_plan}
+                messages={activeTab.result?.messages}
                 onToast={showToast}
+                onOptimizeWithAi={() => {
+                  setShowAiPanel(true);
+                  setAiSeedRequest({
+                    id: Date.now(),
+                    prompt:
+                      "Analyze these DAX Server Timings (FE/SE split, CALLBACKDATAID, xmSQL scans) and rewrite my DAX query / measure for maximum VertiPaq Storage Engine pushdown.",
+                    planSummary: activePlanSummary,
+                  });
+                }}
               />
             )}
 
@@ -1798,6 +1930,8 @@ export const App: React.FC = () => {
               />
             )}
           </section>
+            </>
+          )}
         </main>
 
         {showAiPanel && (
@@ -1813,10 +1947,24 @@ export const App: React.FC = () => {
             onInsertSql={(sql) => {
               if (activeTab) {
                 updateTab(activeTab.id, { sql, dirty: true });
+              } else {
+                const nt = createTab(
+                  activeConn,
+                  activeConn?.engine === "power_bi" ? "AI_Query.dax" : "AI_Query.sql",
+                  sql,
+                  selectedDb || activeConn?.database || ""
+                );
+                setTabs([nt]);
+                setActiveTabId(nt.id);
               }
             }}
             onOpenNewTab={(sql) => {
-              const nt = createTab(activeConn, "AI_Query.sql", sql, activeTab?.database);
+              const nt = createTab(
+                activeConn,
+                activeConn?.engine === "power_bi" ? "AI_Query.dax" : "AI_Query.sql",
+                sql,
+                activeTab?.database || selectedDb || activeConn?.database || ""
+              );
               setTabs((prev) => [...prev, nt]);
               setActiveTabId(nt.id);
             }}
@@ -1824,6 +1972,16 @@ export const App: React.FC = () => {
               if (activeTab) {
                 updateTab(activeTab.id, { sql, dirty: true });
                 void runQuery(planMode, sql, activeTab, activeConn || undefined);
+              } else {
+                const nt = createTab(
+                  activeConn,
+                  activeConn?.engine === "power_bi" ? "AI_Query.dax" : "AI_Query.sql",
+                  sql,
+                  selectedDb || activeConn?.database || ""
+                );
+                setTabs([nt]);
+                setActiveTabId(nt.id);
+                setTimeout(() => void runQuery(planMode, sql, nt, activeConn || undefined), 60);
               }
             }}
             onOpenSettings={() => {
@@ -1875,6 +2033,21 @@ export const App: React.FC = () => {
             </>
           )}
           <span>⌘↵ / F5 Execute</span>
+          <span
+            style={{
+              cursor: "pointer",
+              color: updateInfo?.update_available ? "var(--accent-green)" : "var(--text-muted)",
+              fontWeight: updateInfo?.update_available ? 700 : 400,
+            }}
+            title="Click to check for updates or view release notes"
+            onClick={() => setShowUpdateModal(true)}
+          >
+            {updateInfo?.update_available
+              ? `↑ v${updateInfo.latest_version} available`
+              : updateInfo
+              ? `v${updateInfo.current_version}`
+              : "Check Updates"}
+          </span>
         </div>
       </footer>
 
@@ -1899,9 +2072,24 @@ export const App: React.FC = () => {
         <SettingsModal
           settings={settings}
           initialTab={settingsInitialTab}
+          updateInfo={updateInfo}
+          onCheckUpdate={() => void checkAppUpdate(false)}
+          onOpenUpdateModal={() => {
+            setShowSettingsModal(false);
+            setShowUpdateModal(true);
+          }}
           onChange={setSettings}
           onAiSaved={(cfg) => setAiConfig(cfg)}
           onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {showUpdateModal && (
+        <UpdateModal
+          info={updateInfo}
+          onRefresh={() => checkAppUpdate(false)}
+          onToast={showToast}
+          onClose={() => setShowUpdateModal(false)}
         />
       )}
 
@@ -2050,7 +2238,7 @@ export const App: React.FC = () => {
       {showVertipaqModal && activeConn && activeConn.engine === "power_bi" && (
         <VertiPaqModal
           profile={activeConn}
-          database={activeTab?.database || activeConn.database}
+          database={activeTab?.database || selectedDb || activeConn.database}
           onToast={showToast}
           onClose={() => setShowVertipaqModal(false)}
         />

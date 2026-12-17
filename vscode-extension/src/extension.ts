@@ -9,6 +9,7 @@ import { ResultsPanelManager } from "./resultsPanel";
 import {
   AiConfigSummary,
   AiSqlResponse,
+  AppUpdateInfo,
   BenchmarkReport,
   ConnectionProfile,
   DiffReport,
@@ -1634,6 +1635,52 @@ export function activate(context: vscode.ExtensionContext): void {
         },
       })
     );
+  }
+
+  // Cross-platform update checker (VS Code / Cursor / Antigravity parity with Desktop & CLI)
+  const UPDATE_LAST_CHECK_KEY = "streamline.lastUpdateCheckMs.v1";
+  const runUpdateCheck = async (silent: boolean) => {
+    try {
+      const extVersion = String(context.extension.packageJSON?.version || "0.0.0");
+      const info = await rpc.call<AppUpdateInfo>("check_app_update", {
+        currentVersion: extVersion,
+      });
+      await context.globalState.update(UPDATE_LAST_CHECK_KEY, Date.now());
+      if (info.update_available) {
+        const actions: string[] = ["Open Release"];
+        if (info.brew_command) actions.push("Copy Brew Upgrade");
+        const pick = await vscode.window.showInformationMessage(
+          `Streamline Studio v${info.latest_version} is available (installed: v${info.current_version}).`,
+          ...actions
+        );
+        if (pick === "Open Release") {
+          await vscode.env.openExternal(vscode.Uri.parse(info.release_url));
+        } else if (pick === "Copy Brew Upgrade" && info.brew_command) {
+          await vscode.env.clipboard.writeText(info.brew_command);
+          vscode.window.showInformationMessage("Copied Homebrew upgrade command to clipboard.");
+        }
+      } else if (!silent) {
+        vscode.window.showInformationMessage(
+          `Streamline Studio v${info.current_version} is up to date (latest: v${info.latest_version}).`
+        );
+      }
+    } catch (err) {
+      if (!silent) {
+        vscode.window.showWarningMessage(`Update check failed: ${String(err)}`);
+      }
+    }
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("streamline.checkUpdates", () => runUpdateCheck(false))
+  );
+
+  // Silent background check once every 12 hours
+  const lastCheck = Number(context.globalState.get(UPDATE_LAST_CHECK_KEY, 0));
+  if (Date.now() - lastCheck > 12 * 60 * 60 * 1000) {
+    setTimeout(() => {
+      void runUpdateCheck(true);
+    }, 4000);
   }
 }
 

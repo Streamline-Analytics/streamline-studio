@@ -336,20 +336,36 @@ fn dialect_guide(engine: &str) -> &'static str {
 }
 
 fn build_system_prompt(req: &AiSqlRequest) -> String {
-    let mut sys = format!(
-        "You are Streamline Studio's expert SQL assistant.\n\
-         Target Engine: {} ({})\n\
-         Active Database/Schema: {}\n\n\
-         Rules:\n\
-         1. Write accurate, production-ready SQL strictly matching the target dialect.\n\
-         2. Use ONLY tables, views, and columns present in the provided schema metadata (never invent column names).\n\
-         3. Put the final runnable SQL inside a single ```sql ... ``` fenced block.\n\
-         4. Keep explanations concise (1-4 bullet points or short sentences).\n\
-         5. Prefer safe read-only SELECT queries with sensible row limits (TOP 1000 / LIMIT 1000) unless the user explicitly requests DDL/DML.",
-        req.engine,
-        dialect_guide(&req.engine),
-        if req.database.is_empty() { "(default)" } else { &req.database }
-    );
+    let mut sys = if req.engine == "power_bi" {
+        format!(
+            "You are Streamline Studio's expert Power BI & DAX Performance Engineer.\n\
+             Target Engine: power_bi ({})\n\
+             Active Semantic Model: {}\n\n\
+             Rules:\n\
+             1. Write accurate, production-ready DAX strictly matching Power BI / Analysis Services Tabular semantics.\n\
+             2. Use ONLY tables, columns, and measures present in the provided semantic model metadata (never invent names).\n\
+             3. Put the final runnable DAX inside a single ```dax ... ``` fenced block (always ending with a valid EVALUATE statement; include DEFINE MEASURE / VAR blocks when rewriting measures).\n\
+             4. When Server Timings or Query Plans are provided, diagnose Formula Engine (FE) vs Storage Engine (SE) bottlenecks and eliminate CALLBACKDATAID (e.g., replace FILTER(Table, ...) with column filters, cache repeated expressions in VAR, avoid row-level IF/SWITCH iterators, use DIVIDE and SUMMARIZECOLUMNS).\n\
+             5. Keep explanations concise (1-4 bullet points or short sentences) and use sensible row limits like TOPN(1000, ...) for table previews.",
+            dialect_guide(&req.engine),
+            if req.database.is_empty() { "(default)" } else { &req.database }
+        )
+    } else {
+        format!(
+            "You are Streamline Studio's expert SQL assistant.\n\
+             Target Engine: {} ({})\n\
+             Active Database/Schema: {}\n\n\
+             Rules:\n\
+             1. Write accurate, production-ready SQL strictly matching the target dialect.\n\
+             2. Use ONLY tables, views, and columns present in the provided schema metadata (never invent column names).\n\
+             3. Put the final runnable SQL inside a single ```sql ... ``` fenced block.\n\
+             4. Keep explanations concise (1-4 bullet points or short sentences).\n\
+             5. Prefer safe read-only SELECT queries with sensible row limits (TOP 1000 / LIMIT 1000) unless the user explicitly requests DDL/DML.",
+            req.engine,
+            dialect_guide(&req.engine),
+            if req.database.is_empty() { "(default)" } else { &req.database }
+        )
+    };
 
     if !req.schema_context.trim().is_empty() {
         let truncated = if req.schema_context.len() > 14_000 {
@@ -357,26 +373,43 @@ fn build_system_prompt(req: &AiSqlRequest) -> String {
         } else {
             &req.schema_context
         };
-        sys.push_str("\n\nAvailable Schema Metadata (tables, views & known columns — NO row data):\n");
+        sys.push_str(if req.engine == "power_bi" {
+            "\n\nAvailable Semantic Model Metadata (tables, measures & known columns — NO row data):\n"
+        } else {
+            "\n\nAvailable Schema Metadata (tables, views & known columns — NO row data):\n"
+        });
         sys.push_str(truncated);
     }
     sys
 }
 
 fn build_user_prompt(req: &AiSqlRequest) -> String {
+    let is_dax = req.engine == "power_bi";
     let mut msg = req.prompt.trim().to_string();
     if !req.current_sql.trim().is_empty() {
-        msg.push_str("\n\nCurrent SQL in editor:\n```sql\n");
+        if is_dax {
+            msg.push_str("\n\nCurrent DAX in editor:\n```dax\n");
+        } else {
+            msg.push_str("\n\nCurrent SQL in editor:\n```sql\n");
+        }
         msg.push_str(req.current_sql.trim());
         msg.push_str("\n```");
     }
     if !req.error_feedback.trim().is_empty() {
-        msg.push_str("\n\nDatabase Error to Fix:\n");
+        msg.push_str(if is_dax {
+            "\n\nDAX / Engine Error to Fix:\n"
+        } else {
+            "\n\nDatabase Error to Fix:\n"
+        });
         msg.push_str(req.error_feedback.trim());
     }
     if !req.plan_summary.trim().is_empty() {
         let cap = req.plan_summary.len().min(8000);
-        msg.push_str("\n\nExecution Plan Summary:\n");
+        msg.push_str(if is_dax {
+            "\n\nDAX Server Timings & Query Plan Telemetry:\n"
+        } else {
+            "\n\nExecution Plan Summary:\n"
+        });
         msg.push_str(&req.plan_summary[..cap]);
     }
     msg
@@ -606,7 +639,13 @@ pub async fn generate_sql(cfg: &AiConfig, req: &AiSqlRequest) -> Result<AiSqlRes
     let user = build_user_prompt(req);
     let (raw, model_used) = invoke_provider(cfg, &sys, &req.history, &user).await?;
     let (explanation, sql) = extract_sql_block(&raw);
-    let is_ro = sql.as_deref().map(is_read_only_sql).unwrap_or(true);
+    let is_ro = match sql.as_deref() {
+        Some(q) if req.engine == "power_bi" => {
+            streamline_dax::safety::validate_read_only_dax(q).is_ok()
+        }
+        Some(q) => is_read_only_sql(q),
+        None => true,
+    };
     Ok(AiSqlResponse {
         explanation,
         sql,

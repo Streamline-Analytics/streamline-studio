@@ -328,20 +328,35 @@ pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> Stri
                 sanitize_comment_line(&m.table_name),
                 sanitize_comment_line(&m.name)
             );
+            if !m.description.trim().is_empty() {
+                out.push_str(&format!("-- Description: {}\n", sanitize_comment_line(&m.description)));
+            }
             if !m.format_string.is_empty() {
                 out.push_str(&format!("-- FormatString: {}\n", sanitize_comment_line(&m.format_string)));
             }
             if !m.display_folder.is_empty() {
                 out.push_str(&format!("-- DisplayFolder: {}\n", sanitize_comment_line(&m.display_folder)));
             }
-            out.push_str(&format!(
-                "DEFINE\n    MEASURE '{}'[{}] =\n        {}\n\nEVALUATE\n    ROW(\"{}\", [{}])\n",
-                t_esc,
-                m_esc,
-                m.expression.trim(),
-                s_esc,
-                m_esc
-            ));
+            let expr = m.expression.trim();
+            if expr.is_empty() {
+                out.push_str(
+                    "-- Note: Measure DAX expression requires XMLA ($SYSTEM.TMSCHEMA_MEASURES); Power BI REST INFO.VIEW.MEASURES() omits expressions.\n",
+                );
+                out.push_str(&format!(
+                    "EVALUATE\n    ROW(\"{}\", [{}])\n",
+                    s_esc,
+                    m_esc
+                ));
+            } else {
+                out.push_str(&format!(
+                    "DEFINE\n    MEASURE '{}'[{}] =\n        {}\n\nEVALUATE\n    ROW(\"{}\", [{}])\n",
+                    t_esc,
+                    m_esc,
+                    expr,
+                    s_esc,
+                    m_esc
+                ));
+            }
             return out;
         }
     }
@@ -372,11 +387,16 @@ pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> Stri
     if !meas.is_empty() {
         out.push_str(&format!("-- Measures ({}):\n", meas.len()));
         for m in &meas {
-            out.push_str(&format!(
-                "--   [{}] = {}\n",
-                sanitize_comment_line(&m.name),
-                sanitize_comment_line(m.expression.lines().next().unwrap_or(""))
-            ));
+            let first_line = m.expression.trim().lines().next().unwrap_or("");
+            if first_line.is_empty() {
+                out.push_str(&format!("--   [{}]\n", sanitize_comment_line(&m.name)));
+            } else {
+                out.push_str(&format!(
+                    "--   [{}] = {}\n",
+                    sanitize_comment_line(&m.name),
+                    sanitize_comment_line(first_line)
+                ));
+            }
         }
     }
     out.push_str(&format!("\nEVALUATE\nTOPN(100, '{}')\n", escape_dax_table(name)));
@@ -659,5 +679,62 @@ fn map_partition_mode(code: &str) -> String {
         "4" => "Dual".to_string(),
         "5" => "DirectLake".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_measure_without_expression_emits_valid_evaluate() {
+        let schema = ModelSchema {
+            database_name: "Demo".to_string(),
+            tables: vec![],
+            columns: vec![],
+            measures: vec![ModelMeasure {
+                id: "1".to_string(),
+                table_id: "1".to_string(),
+                table_name: "#measures".to_string(),
+                name: "Total_Income".to_string(),
+                expression: String::new(),
+                format_string: String::new(),
+                display_folder: "P&L".to_string(),
+                is_hidden: false,
+                description: String::new(),
+            }],
+            relationships: vec![],
+            partitions: vec![],
+            calculation_groups: vec![],
+        };
+        let dax = script_model_object(&schema, "Total_Income", "FUNCTION");
+        assert!(!dax.contains("DEFINE"));
+        assert!(dax.contains("EVALUATE\n    ROW(\"Total_Income\", [Total_Income])"));
+    }
+
+    #[test]
+    fn script_measure_with_expression_emits_define_and_evaluate() {
+        let schema = ModelSchema {
+            database_name: "Demo".to_string(),
+            tables: vec![],
+            columns: vec![],
+            measures: vec![ModelMeasure {
+                id: "1".to_string(),
+                table_id: "1".to_string(),
+                table_name: "Sales".to_string(),
+                name: "Revenue".to_string(),
+                expression: "SUM('Sales'[Amount])".to_string(),
+                format_string: "$#,0".to_string(),
+                display_folder: String::new(),
+                is_hidden: false,
+                description: String::new(),
+            }],
+            relationships: vec![],
+            partitions: vec![],
+            calculation_groups: vec![],
+        };
+        let dax = script_model_object(&schema, "Revenue", "MEASURE");
+        assert!(dax.contains("DEFINE\n    MEASURE 'Sales'[Revenue] =\n        SUM('Sales'[Amount])"));
+        assert!(dax.contains("EVALUATE\n    ROW(\"Revenue\", [Revenue])"));
     }
 }

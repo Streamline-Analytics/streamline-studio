@@ -253,6 +253,11 @@
         "command": "streamline.openScratchFolder",
         "title": "Streamline: Open Scratch Queries Folder",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "streamline.checkUpdates",
+        "title": "Streamline: Check for Updates",
+        "icon": "$(cloud-download)"
       }
     ],
     "menus": {
@@ -306,6 +311,11 @@
           "command": "streamline.configureAi",
           "when": "view == streamline.explorer",
           "group": "2_mcp@3"
+        },
+        {
+          "command": "streamline.checkUpdates",
+          "when": "view == streamline.explorer",
+          "group": "2_mcp@4"
         }
       ],
       "view/item/context": [

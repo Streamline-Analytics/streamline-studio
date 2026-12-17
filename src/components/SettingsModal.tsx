@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Moon, Sun, Monitor, RotateCcw, Sparkles, SlidersHorizontal, X } from "lucide-react";
-import { AiConfig, AiProviderKind, AppSettings, DEFAULT_SETTINGS, ThemeMode } from "../types";
+import { Moon, Sun, Monitor, RotateCcw, Sparkles, SlidersHorizontal, X, ArrowUpCircle, RefreshCw } from "lucide-react";
+import { AiConfig, AiProviderKind, AppSettings, AppUpdateInfo, DEFAULT_SETTINGS, ThemeMode } from "../types";
 
 interface Props {
   settings: AppSettings;
   initialTab?: "general" | "ai";
+  updateInfo?: AppUpdateInfo | null;
+  onCheckUpdate?: () => void;
+  onOpenUpdateModal?: () => void;
   onChange: (next: AppSettings) => void;
   onAiSaved?: (cfg: AiConfig) => void;
   onClose: () => void;
@@ -37,6 +40,9 @@ function defaultsForProvider(p: AiProviderKind): Partial<AiConfig> {
 export const SettingsModal: React.FC<Props> = ({
   settings,
   initialTab = "general",
+  updateInfo,
+  onCheckUpdate,
+  onOpenUpdateModal,
   onChange,
   onAiSaved,
   onClose,
@@ -240,6 +246,39 @@ export const SettingsModal: React.FC<Props> = ({
                   onChange={(e) => update("minimap", e.target.checked)}
                 />
               </label>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-section-title">Software Updates</div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-label">
+                    Streamline Studio {updateInfo ? `v${updateInfo.current_version}` : ""}
+                  </div>
+                  <div className="settings-row-desc">
+                    {updateInfo?.update_available
+                      ? `Update available: v${updateInfo.latest_version}`
+                      : updateInfo
+                      ? `Up to date (latest: v${updateInfo.latest_version})`
+                      : "Check GitHub Releases for newer Desktop & CLI builds"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {onCheckUpdate && (
+                    <button className="btn" onClick={onCheckUpdate}>
+                      <RefreshCw size={12} /> Check Now
+                    </button>
+                  )}
+                  {onOpenUpdateModal && (
+                    <button
+                      className={`btn ${updateInfo?.update_available ? "btn-update-pill" : ""}`}
+                      onClick={onOpenUpdateModal}
+                    >
+                      <ArrowUpCircle size={12} /> {updateInfo?.update_available ? `Update to v${updateInfo.latest_version}` : "Release Info"}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
 
             <div className="modal-footer">

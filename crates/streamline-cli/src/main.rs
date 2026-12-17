@@ -150,6 +150,14 @@ enum Commands {
         #[arg(long)]
         allow_view_deploy: bool,
     },
+    /// Check GitHub Releases for a newer Streamline Studio version (and optionally download & open the installer)
+    Update {
+        /// Download and launch the official installer for this platform if a newer version is available
+        #[arg(long)]
+        download: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run as a JSON-RPC 2.0 stdio sidecar backend for the VS Code / Cursor extension
     Rpc,
 }
@@ -1018,6 +1026,21 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             store::save_snippets(&all)?;
             serde_json::to_value(&all).map_err(|e| e.to_string())
         }
+        "check_app_update" => {
+            let current = params
+                .get("currentVersion")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let info = streamline_core::updater::check_for_update(current).await?;
+            serde_json::to_value(&info).map_err(|e| e.to_string())
+        }
+        "download_and_open_update" => {
+            let url = params.get("assetUrl").and_then(|v| v.as_str()).ok_or("missing assetUrl")?;
+            let name = params.get("assetName").and_then(|v| v.as_str()).ok_or("missing assetName")?;
+            let saved = streamline_core::updater::download_and_open_installer(url, name).await?;
+            Ok(json!(saved))
+        }
         other => {
             if let Some(res) =
                 dax_cmd::try_handle_dax_rpc(other, params, hydrate_rpc_profile).await
@@ -1271,6 +1294,49 @@ async fn main() {
         Commands::Dax { action } => dax_cmd::run_dax_cli(action, find_connection).await,
         Commands::Mcp { allow_write, allow_view_deploy } => {
             run_mcp_server(allow_write, allow_view_deploy).await
+        }
+        Commands::Update { download, json: as_json } => {
+            match streamline_core::updater::check_for_update(env!("CARGO_PKG_VERSION")).await {
+                Ok(info) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                        Ok(())
+                    } else if info.update_available {
+                        println!(
+                            "Update available: v{} -> v{} ({})",
+                            info.current_version, info.latest_version, info.platform_label
+                        );
+                        println!("Release: {}", info.release_url);
+                        if let Some(ref brew) = info.brew_command {
+                            println!("Homebrew: {}", brew);
+                        }
+                        if let (true, Some(url), Some(name)) =
+                            (download, info.asset_url.as_deref(), info.asset_name.as_deref())
+                        {
+                            eprintln!("Downloading {} ...", name);
+                            match streamline_core::updater::download_and_open_installer(url, name).await {
+                                Ok(saved) => {
+                                    println!("Downloaded & opened: {}", saved);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            if !download && info.asset_name.is_some() {
+                                println!("Run `streamline update --download` to fetch and open the installer.");
+                            }
+                            Ok(())
+                        }
+                    } else {
+                        println!(
+                            "Streamline Studio v{} is up to date (latest: v{}).",
+                            info.current_version, info.latest_version
+                        );
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
         }
         Commands::Rpc => run_rpc_server().await,
     };

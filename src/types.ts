@@ -486,3 +486,16 @@ export interface SavedSnippet {
   engine: string;
   sql: string;
 }
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  brew_command: string | null;
+  platform_label: string;
+}

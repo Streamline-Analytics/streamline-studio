@@ -21,3 +21,4 @@ pub mod sqlite;
 pub mod ssh_tunnel;
 pub mod store;
 pub mod trino;
+pub mod updater;

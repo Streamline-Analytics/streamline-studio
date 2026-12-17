@@ -142,6 +142,10 @@ export const ObjectExplorer: React.FC<Props> = ({
   };
 
   const toggleObject = async (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
+    if (conn.engine === "power_bi" && obj.kind === "FUNCTION") {
+      onScriptObject(conn, db, obj);
+      return;
+    }
     const key = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
     const willOpen = !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
@@ -455,7 +459,11 @@ export const ObjectExplorer: React.FC<Props> = ({
                                           {(obj.kind === "TABLE" || obj.kind === "VIEW") && (
                                             <button
                                               className="mini-btn"
-                                              title="Select Top 1000 Rows"
+                                              title={
+                                                conn.engine === "power_bi"
+                                                  ? "Evaluate Top 1000 Rows (DAX)"
+                                                  : "Select Top 1000 Rows"
+                                              }
                                               onClick={() => onSelectTop1000(conn, db, obj)}
                                             >
                                               Top
@@ -463,10 +471,16 @@ export const ObjectExplorer: React.FC<Props> = ({
                                           )}
                                           <button
                                             className="mini-btn"
-                                            title="Script as CREATE"
+                                            title={
+                                              conn.engine === "power_bi"
+                                                ? isPbiMeasure
+                                                  ? "Script / Evaluate DAX Measure"
+                                                  : "Inspect Table Schema & DAX"
+                                                : "Script as CREATE"
+                                            }
                                             onClick={() => onScriptObject(conn, db, obj)}
                                           >
-                                            DDL
+                                            {conn.engine === "power_bi" ? "DAX" : "DDL"}
                                           </button>
                                         </span>
                                       </div>
@@ -556,7 +570,10 @@ export const ObjectExplorer: React.FC<Props> = ({
                     setCtxMenu(null);
                   }}
                 >
-                  <Play size={13} /> Select Top 1000 Rows
+                  <Play size={13} />{" "}
+                  {ctxMenu.conn.engine === "power_bi"
+                    ? "Evaluate Top 1000 Rows (DAX)"
+                    : "Select Top 1000 Rows"}
                 </button>
               )}
               <button
@@ -567,7 +584,11 @@ export const ObjectExplorer: React.FC<Props> = ({
                 }}
               >
                 <FileCode2 size={13} />{" "}
-                {ctxMenu.obj.kind === "VIEW"
+                {ctxMenu.conn.engine === "power_bi"
+                  ? ctxMenu.obj.kind === "TABLE"
+                    ? "Inspect Table Schema (DAX)"
+                    : "Script / Evaluate Measure (DAX)"
+                  : ctxMenu.obj.kind === "VIEW"
                   ? "View Definition (CREATE)"
                   : ctxMenu.obj.kind === "TABLE"
                   ? "Script Table as CREATE"

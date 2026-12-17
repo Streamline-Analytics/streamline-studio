@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Copy, Cpu, Database, Zap } from "lucide-react";
+import { AlertTriangle, Copy, Cpu, Database, Sparkles, Zap } from "lucide-react";
 import { DaxQueryPlan, ServerTimings } from "../types";
 
 interface Props {
   timings: ServerTimings | null | undefined;
   daxPlan: DaxQueryPlan | null | undefined;
+  messages?: { level: string; text: string }[];
   onToast?: (msg: string) => void;
+  onOptimizeWithAi?: () => void;
 }
 
 const XMSQL_TOKEN_RE =
@@ -34,7 +36,7 @@ function renderHighlightedXmSql(text: string): React.ReactNode {
   });
 }
 
-export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, onToast }) => {
+export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, onToast, onOptimizeWithAi }) => {
   const [selectedLine, setSelectedLine] = useState<number>(0);
   const [subTab, setSubTab] = useState<"se" | "physical" | "logical">(
     timings ? "se" : "physical"
@@ -50,14 +52,37 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, onToast }) =
   }, [timings, daxPlan]);
 
   if (!timings && !daxPlan) {
+    const warnMsgs = (messages ?? []).filter((m) => m.level === "warn" || m.level === "error");
     return (
       <div style={{ padding: 20, color: "var(--text-muted)" }}>
+        {warnMsgs.length > 0 && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: "10px 12px",
+              borderRadius: 6,
+              background: "rgba(245, 158, 11, 0.12)",
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "var(--text-primary)",
+              fontSize: 12,
+            }}
+          >
+            <div style={{ fontWeight: 700, marginBottom: 4, color: "var(--dax-warn)" }}>
+              Why Server Timings were not captured on the last run:
+            </div>
+            {warnMsgs.map((m, i) => (
+              <div key={i} style={{ marginTop: 2 }}>
+                {m.text}
+              </div>
+            ))}
+          </div>
+        )}
         Run a DAX query with <strong>Timings</strong> on a Power BI / Fabric XMLA Semantic Model to capture{" "}
         <strong>Server Timings (FE / SE / DirectQuery / xmSQL / CALLBACKDATAID)</strong> and{" "}
         <strong>Logical / Physical Query Plans</strong>.
         <div style={{ marginTop: 6, fontSize: 12 }}>
           Note: Power BI Pro workspaces without Fabric / Premium capacity run via REST{" "}
-          <code>executeQueries</code> (wall-clock timing only; XMLA Server Timings require Fabric / Premium / PPU or Local Power BI Desktop).
+          <code>executeQueries</code> (wall-clock timing only; XMLA Server Timings require Fabric / Premium / PPU with Entra Browser SSO or Local Power BI Desktop).
         </div>
       </div>
     );
@@ -125,6 +150,16 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, onToast }) =
           </>
         ) : (
           <span style={{ fontWeight: 700, fontSize: 13 }}>DAX Query Plan</span>
+        )}
+        {onOptimizeWithAi && (
+          <button
+            className="btn"
+            style={{ marginLeft: "auto", height: 24, fontSize: 11 }}
+            onClick={onOptimizeWithAi}
+            title="Send FE/SE Server Timings, CALLBACKDATAID & xmSQL to AI Copilot to rewrite & optimize your DAX"
+          >
+            <Sparkles size={11} /> Optimize DAX with AI
+          </button>
         )}
       </div>
 

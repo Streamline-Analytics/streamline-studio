@@ -52,9 +52,22 @@ function defaultPortForEngine(engine: EngineKind): number {
   }
 }
 
+interface PbiWorkspaceOption {
+  id: string;
+  name: string;
+  is_on_dedicated_capacity: boolean;
+}
+
+function newProfileId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `conn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
   return {
-    id: "",
+    id: newProfileId(),
     name: "",
     engine,
     auth_mode: defaultAuthForEngine(engine),
@@ -120,6 +133,57 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [localInstances, setLocalInstances] = useState<LocalPbiInstance[]>([]);
+  const [pbiWorkspaces, setPbiWorkspaces] = useState<PbiWorkspaceOption[]>([]);
+  const [pbiModels, setPbiModels] = useState<string[]>([]);
+  const [browsingPbi, setBrowsingPbi] = useState(false);
+
+  const handleBrowsePbiWorkspaces = async () => {
+    setBrowsingPbi(true);
+    setTestMsg(null);
+    try {
+      const list = await invoke<PbiWorkspaceOption[]>("dax_list_workspaces", { profile: form });
+      setPbiWorkspaces(list);
+      if (list.length === 0) {
+        setTestMsg({
+          ok: false,
+          text: "Signed in, but no Power BI / Fabric workspaces were returned for this account.",
+        });
+      } else {
+        const capCount = list.filter((w) => w.is_on_dedicated_capacity).length;
+        setTestMsg({
+          ok: true,
+          text: `Signed in! Found ${list.length} workspace(s) (${capCount} Fabric/Premium XMLA, ${list.length - capCount} Power BI Pro). Pick one below.`,
+        });
+      }
+    } catch (e) {
+      setTestMsg({ ok: false, text: String(e) });
+    } finally {
+      setBrowsingPbi(false);
+    }
+  };
+
+  const handleSelectPbiWorkspace = async (wsName: string) => {
+    const nextForm: ConnectionProfile = {
+      ...form,
+      host: wsName,
+      name: form.name.trim() ? form.name : wsName,
+    };
+    setForm(nextForm);
+    setPbiModels([]);
+    if (!wsName) return;
+    setBrowsingPbi(true);
+    try {
+      const models = await invoke<string[]>("list_databases", { profile: nextForm });
+      setPbiModels(models);
+      if (models.length === 1 && !nextForm.database.trim()) {
+        setForm((f) => ({ ...f, database: models[0] }));
+      }
+    } catch (e) {
+      setTestMsg({ ok: false, text: String(e) });
+    } finally {
+      setBrowsingPbi(false);
+    }
+  };
 
   const setEngine = (engine: EngineKind) => {
     const fresh = emptyProfile(engine);
@@ -430,13 +494,44 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
               ) : (
                 <>
                   <div className="form-field full">
-                    <label>Workspace Name, GUID, or XMLA Endpoint (powerbi://... or asazure://...)</label>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <label>Workspace Name, GUID, or XMLA Endpoint (powerbi://... or asazure://...)</label>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                        disabled={browsingPbi}
+                        onClick={() => void handleBrowsePbiWorkspaces()}
+                        title="Sign in via Entra SSO / Azure CLI and list your Power BI & Fabric workspaces"
+                      >
+                        {browsingPbi
+                          ? "Signing in..."
+                          : form.auth_mode === "entra_sso"
+                          ? "Sign in & Browse Workspaces"
+                          : "Browse Workspaces"}
+                      </button>
+                    </div>
                     <input
                       className="text-input"
                       placeholder="powerbi://api.powerbi.com/v1.0/myorg/MyWorkspace  or  My Workspace"
                       value={form.host}
                       onChange={(e) => setForm({ ...form, host: e.target.value })}
                     />
+                    {pbiWorkspaces.length > 0 && (
+                      <select
+                        className="select-input"
+                        style={{ marginTop: 6 }}
+                        value={pbiWorkspaces.some((w) => w.name === form.host) ? form.host : ""}
+                        onChange={(e) => void handleSelectPbiWorkspace(e.target.value)}
+                      >
+                        <option value="">Select a discovered workspace ({pbiWorkspaces.length})...</option>
+                        {pbiWorkspaces.map((w) => (
+                          <option key={w.id} value={w.name}>
+                            {w.name} — {w.is_on_dedicated_capacity ? "Fabric / Premium (XMLA)" : "Power BI Pro (REST)"}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <div className="form-field">
                     <label>Semantic Model (Dataset Name)</label>
@@ -446,6 +541,21 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       value={form.database}
                       onChange={(e) => setForm({ ...form, database: e.target.value })}
                     />
+                    {pbiModels.length > 0 && (
+                      <select
+                        className="select-input"
+                        style={{ marginTop: 6 }}
+                        value={pbiModels.includes(form.database) ? form.database : ""}
+                        onChange={(e) => setForm({ ...form, database: e.target.value })}
+                      >
+                        <option value="">Select semantic model ({pbiModels.length})...</option>
+                        {pbiModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <div className="form-field">
                     <label title="Optional dataset GUID to disambiguate duplicate semantic model names">

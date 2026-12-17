@@ -212,10 +212,10 @@ impl DaxEngine {
                                                 max_rows,
                                             )
                                             .await?;
-                                            resp.warnings.push(
-                                                "Executed via Power BI REST executeQueries (XMLA endpoint not reachable over HTTP)."
-                                                    .to_string(),
-                                            );
+                                            resp.warnings.push(format!(
+                                                "Executed via Power BI REST executeQueries (XMLA fallback: {}).",
+                                                xmla_err
+                                            ));
                                             return Ok(resp);
                                         }
                                     }
@@ -641,25 +641,32 @@ async fn collect_vertipaq_rest_fallback(
     let model_name = c.model_name.as_deref().unwrap_or(model);
     let schema = dmv::load_model_schema_rest(token, &c.workspace_id, did, model_name).await?;
 
-    // Collect real table row counts via batched DAX ROW() query on visible user tables
+    // Collect real table row counts via chunked DAX ROW() queries (5 tables per batch with
+    // per-table fallback so one measure-only/error table never zeroes out the whole model!).
     let mut storage_tables = Vec::new();
+    let tables_with_cols: std::collections::HashSet<String> = schema
+        .columns
+        .iter()
+        .map(|c| c.table_name.to_ascii_lowercase())
+        .collect();
     let user_tables: Vec<&crate::models::ModelTable> = schema
         .tables
         .iter()
-        .filter(|t| !t.is_private)
+        .filter(|t| !t.is_private && tables_with_cols.contains(&t.name.to_ascii_lowercase()))
         .collect();
     let total_user_tables = user_tables.len();
     let sampled_tables: Vec<&crate::models::ModelTable> =
-        user_tables.into_iter().take(40).collect();
+        user_tables.into_iter().take(60).collect();
 
-    if !sampled_tables.is_empty() {
-        let row_pairs: Vec<String> = sampled_tables
+    for chunk in sampled_tables.chunks(5) {
+        let row_pairs: Vec<String> = chunk
             .iter()
             .enumerate()
             .map(|(i, t)| format!("\"t{}\", COUNTROWS('{}')", i, t.name.replace('\'', "''")))
             .collect();
         let count_dax = format!("EVALUATE ROW({})", row_pairs.join(", "));
-        if let Ok(resp) = rest_fallback::execute_dax_rest(token, &c.workspace_id, did, &count_dax, 1).await
+        if let Ok(resp) =
+            rest_fallback::execute_dax_rest(token, &c.workspace_id, did, &count_dax, 1).await
         {
             if let Some(rs) = resp.result_sets.first() {
                 if let Some(first_row) = rs.rows.first() {
@@ -672,7 +679,7 @@ async fn collect_vertipaq_rest_fallback(
                         if let (Some(ti), Some(Some(cnt_str))) =
                             (key_idx, first_row.get(col_idx))
                         {
-                            if let Some(t) = sampled_tables.get(ti) {
+                            if let Some(t) = chunk.get(ti) {
                                 let mut map = std::collections::HashMap::new();
                                 map.insert("DIMENSION_NAME".to_string(), t.name.clone());
                                 map.insert("TABLE_ID".to_string(), t.name.clone());
@@ -680,6 +687,32 @@ async fn collect_vertipaq_rest_fallback(
                                 storage_tables.push(map);
                             }
                         }
+                    }
+                }
+            }
+        } else {
+            // Batch failed (e.g. one calculated/restricted table) — query each table individually
+            for t in chunk {
+                let single_dax = format!(
+                    "EVALUATE ROW(\"c\", COUNTROWS('{}'))",
+                    t.name.replace('\'', "''")
+                );
+                if let Ok(resp) =
+                    rest_fallback::execute_dax_rest(token, &c.workspace_id, did, &single_dax, 1)
+                        .await
+                {
+                    if let Some(cnt_str) = resp
+                        .result_sets
+                        .first()
+                        .and_then(|rs| rs.rows.first())
+                        .and_then(|r| r.first())
+                        .and_then(|v| v.as_ref())
+                    {
+                        let mut map = std::collections::HashMap::new();
+                        map.insert("DIMENSION_NAME".to_string(), t.name.clone());
+                        map.insert("TABLE_ID".to_string(), t.name.clone());
+                        map.insert("ROWS_COUNT".to_string(), cnt_str.clone());
+                        storage_tables.push(map);
                     }
                 }
             }
@@ -701,24 +734,26 @@ async fn collect_vertipaq_rest_fallback(
             c.workspace_name
         )
     } else {
-        "Collected schema, relationships, diagnostics & table row counts via Power BI REST INFO.VIEW.*() + COUNTROWS (byte-level VertiPaq metrics require direct XMLA storage DMVs)."
-            .to_string()
+        format!(
+            "Collected schema, relationships, diagnostics & table row counts via Power BI REST INFO.VIEW.*() + COUNTROWS (XMLA fallback: {}).",
+            reason
+        )
     };
     report.diagnostics.push(crate::models::VertiPaqDiagnostic {
         severity: "info".to_string(),
         category: "Transport".to_string(),
         object: report.summary.model_name.clone(),
         message: msg,
-        recommendation: "Use a Fabric / Premium capacity XMLA endpoint or Local Power BI Desktop for full dictionary & segment byte breakdown."
+        recommendation: "Sign in with Entra Browser SSO on a Fabric / Premium capacity with XMLA enabled (or Local Power BI Desktop) for full dictionary & segment byte breakdown."
             .to_string(),
     });
-    if total_user_tables > 40 {
+    if total_user_tables > 60 {
         report.diagnostics.push(crate::models::VertiPaqDiagnostic {
             severity: "info".to_string(),
             category: "RowCountSample".to_string(),
             object: report.summary.model_name.clone(),
             message: format!(
-                "Row counts were queried for the first 40 of {} visible tables in REST mode.",
+                "Row counts were queried for the first 60 of {} visible tables in REST mode.",
                 total_user_tables
             ),
             recommendation: "Connect via XMLA or Local Power BI Desktop for instant all-table row counts via DISCOVER_STORAGE_TABLES."
@@ -772,5 +807,9 @@ fn is_xmla_transport_error(err: &str) -> bool {
         || lower.contains("xmla http 400")
         || lower.contains("xmla http 401")
         || lower.contains("xmla https request failed")
-        || lower.contains("could not resolve power bi xmla cluster")
+        || lower.contains("could not resolve power bi xmla")
+        || lower.contains("workspace discovery failed")
+        || lower.contains("generateastoken failed")
+        || lower.contains("clusterresolve failed")
+        || lower.contains("not assigned to a fabric or power bi premium capacity")
 }

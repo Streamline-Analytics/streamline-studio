@@ -558,6 +558,16 @@ fn dax_format(query: String) -> String {
 }
 
 #[tauri::command]
+async fn dax_list_workspaces(
+    profile: ConnectionProfile,
+) -> Result<Vec<streamline_dax::rest_fallback::WorkspaceInfo>, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("Workspace discovery is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    powerbi::list_workspaces(&profile).await
+}
+
+#[tauri::command]
 fn dax_discover_local() -> Vec<streamline_dax::models::LocalPbiInstance> {
     powerbi::discover_local_desktop()
 }
@@ -583,6 +593,21 @@ async fn dax_refresh(
         tables.as_deref().unwrap_or(&[]),
     )
     .await
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<streamline_core::updater::AppUpdateInfo, String> {
+    streamline_core::updater::check_for_update(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+async fn download_and_open_update(asset_url: String, asset_name: String) -> Result<String, String> {
+    streamline_core::updater::download_and_open_installer(&asset_url, &asset_name).await
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    streamline_core::updater::open_release_page(&url)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -633,8 +658,12 @@ pub fn run() {
             dax_benchmark,
             dax_schema,
             dax_format,
+            dax_list_workspaces,
             dax_discover_local,
             dax_refresh,
+            check_app_update,
+            download_and_open_update,
+            open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Streamline Studio");
