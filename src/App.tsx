@@ -233,10 +233,21 @@ export const App: React.FC = () => {
       .then((conns) => {
         setConnections(conns);
         if (conns.length > 0) {
+          const first = conns[0];
           setTabs((prev) =>
             prev.map((t, i) =>
               i === 0 && !t.connectionId
-                ? { ...t, connectionId: conns[0].id, database: conns[0].database }
+                ? {
+                    ...t,
+                    connectionId: first.id,
+                    database: first.database,
+                    ...(first.engine === "power_bi" && !t.dirty
+                      ? {
+                          title: "Query 1.dax",
+                          sql: '-- DAX (Power BI / Fabric Semantic Model)\nEVALUATE\nROW("Status", "Connected")',
+                        }
+                      : {}),
+                  }
                 : t
             )
           );
@@ -341,7 +352,9 @@ export const App: React.FC = () => {
         ...prev.slice(0, 199),
       ]);
       const nextOutTab =
-        planMode !== "none" && (res.plan_tree || res.plan_xml)
+        planMode !== "none" && res.server_timings
+          ? "timings"
+          : planMode !== "none" && (res.plan_tree || res.plan_xml)
           ? "plan"
           : res.result_sets.length > 0 && !hasError
           ? "results"
@@ -519,7 +532,7 @@ export const App: React.FC = () => {
   const handleOpenSqlFile = async () => {
     const selected = await open({
       multiple: false,
-      filters: [{ name: "SQL Files", extensions: ["sql", "txt"] }],
+      filters: [{ name: "SQL / DAX Files", extensions: ["sql", "dax", "txt"] }],
     });
     if (!selected || typeof selected !== "string") return;
     try {
@@ -540,9 +553,23 @@ export const App: React.FC = () => {
     if (!activeTab) return;
     let targetPath = !saveAs ? activeTab.filePath || null : null;
     if (!targetPath) {
+      const isDax =
+        activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax");
+      const ext = isDax ? "dax" : "sql";
+      const defaultPath = activeTab.title.toLowerCase().endsWith(`.${ext}`)
+        ? activeTab.title
+        : `${activeTab.title}.${ext}`;
       const chosen = await save({
-        defaultPath: activeTab.title.endsWith(".sql") ? activeTab.title : `${activeTab.title}.sql`,
-        filters: [{ name: "SQL Files", extensions: ["sql"] }],
+        defaultPath,
+        filters: isDax
+          ? [
+              { name: "DAX Files", extensions: ["dax"] },
+              { name: "SQL Files", extensions: ["sql"] },
+            ]
+          : [
+              { name: "SQL Files", extensions: ["sql"] },
+              { name: "DAX Files", extensions: ["dax"] },
+            ],
       });
       if (!chosen) return;
       targetPath = chosen;
@@ -557,11 +584,19 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleFormatSql = () => {
+  const handleFormatSql = async () => {
     if (!activeTab) return;
-    const formatted = formatSql(activeTab.sql);
-    updateTab(activeTab.id, { sql: formatted, dirty: true });
-    showToast("Formatted SQL");
+    const isDax =
+      activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax");
+    try {
+      const formatted = isDax
+        ? await invoke<string>("dax_format", { query: activeTab.sql })
+        : formatSql(activeTab.sql);
+      updateTab(activeTab.id, { sql: formatted, dirty: true });
+      showToast(isDax ? "Formatted DAX offline" : "Formatted SQL");
+    } catch (e) {
+      showToast(`Format failed: ${String(e)}`);
+    }
   };
 
   const handleEditorMount: OnMount = (editor, monaco) => {
@@ -573,10 +608,64 @@ export const App: React.FC = () => {
     editor.addCommand(monaco.KeyCode.F5, () => {
       runQuery("none");
     });
-    // Shift+Alt+F formats SQL
+    // Shift+Alt+F formats SQL or DAX offline depending on active engine
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
       const cur = editor.getValue();
-      editor.setValue(formatSql(cur));
+      const isDax = activeConnRef.current?.engine === "power_bi";
+      if (isDax) {
+        invoke<string>("dax_format", { query: cur })
+          .then((f) => editor.setValue(f))
+          .catch(() => {});
+      } else {
+        editor.setValue(formatSql(cur));
+      }
+    });
+
+    // Register DAX keyword, VAR, table & measure autocomplete for Monaco `msdax`
+    monaco.languages.registerCompletionItemProvider("msdax", {
+      triggerCharacters: ["'", "[", " "],
+      provideCompletionItems: async (model, position) => {
+        if (!intellisenseRef.current) return { suggestions: [] };
+        const word = model.getWordUntilPosition(position);
+        const range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: word.startColumn,
+          endColumn: word.endColumn,
+        };
+        const daxFns = [
+          "EVALUATE", "DEFINE", "MEASURE", "VAR", "RETURN", "ORDER BY", "START AT",
+          "CALCULATE", "CALCULATETABLE", "SUMMARIZECOLUMNS", "SUMMARIZE", "ADDCOLUMNS",
+          "SELECTCOLUMNS", "TOPN", "FILTER", "ALL", "ALLEXCEPT", "ALLSELECTED",
+          "REMOVEFILTERS", "KEEPFILTERS", "VALUES", "DISTINCT", "ROW", "COUNTROWS",
+          "DISTINCTCOUNT", "SUM", "SUMX", "DIVIDE", "SWITCH", "IF", "COALESCE",
+          "USERELATIONSHIP", "CROSSFILTER", "TREATAS", "RELATED", "RELATEDTABLE",
+          "INFO.VIEW.TABLES()", "INFO.VIEW.COLUMNS()", "INFO.VIEW.MEASURES()", "INFO.VIEW.RELATIONSHIPS()",
+        ];
+        const suggestions = daxFns.map((kw) => ({
+          label: kw,
+          kind: monaco.languages.CompletionItemKind.Keyword,
+          insertText: kw,
+          range,
+        }));
+        // Extract user-defined VAR names from current editor text (solves VAR IntelliSense!)
+        const text = model.getValue();
+        const varRegex = /\bVAR\s+([A-Za-z_][A-Za-z0-9_]*)\b/gi;
+        const seenVars = new Set<string>();
+        let m: RegExpExecArray | null;
+        while ((m = varRegex.exec(text)) !== null) {
+          if (!seenVars.has(m[1])) {
+            seenVars.add(m[1]);
+            suggestions.push({
+              label: m[1],
+              kind: monaco.languages.CompletionItemKind.Variable,
+              insertText: m[1],
+              range,
+            });
+          }
+        }
+        return { suggestions };
+      },
     });
 
     // Register alias-aware column + schema + keyword SQL autocomplete
@@ -862,7 +951,7 @@ export const App: React.FC = () => {
           <option value="">Select Connection...</option>
           {connections.map((c) => (
             <option key={c.id} value={c.id}>
-              [{c.engine === "sql_server" ? "SQL" : c.engine.toUpperCase()}] {c.name}
+              [{c.engine === "sql_server" ? "SQL" : c.engine === "power_bi" ? "DAX" : c.engine.toUpperCase()}] {c.name}
             </option>
           ))}
         </select>
@@ -870,7 +959,7 @@ export const App: React.FC = () => {
         {activeConn && (
           <input
             className="text-input topbar-db-input"
-            placeholder="Database / Schema"
+            placeholder={activeConn.engine === "power_bi" ? "Semantic Model" : "Database / Schema"}
             value={activeTab?.database || ""}
             onChange={(e) => activeTab && updateTab(activeTab.id, { database: e.target.value })}
           />
@@ -899,7 +988,9 @@ export const App: React.FC = () => {
               disabled={activeTab?.running}
               onClick={() => runQuery("estimated")}
               title={
-                activeConn.engine === "athena"
+                activeConn.engine === "power_bi"
+                  ? "DAX Query Plan (Physical + Logical Plan via XMLA Trace — requires Fabric/Premium or Local Desktop)"
+                  : activeConn.engine === "athena"
                   ? "Estimated Execution Plan (EXPLAIN FORMAT JSON — zero data scanned)"
                   : activeConn.engine === "snowflake"
                   ? "Estimated Execution Plan (EXPLAIN USING JSON — zero compute scan)"
@@ -908,14 +999,16 @@ export const App: React.FC = () => {
                   : "Estimated Execution Plan (SHOWPLAN_XML)"
               }
             >
-              <GitBranch size={13} /> Est. Plan
+              <GitBranch size={13} /> {activeConn.engine === "power_bi" ? "Query Plan" : "Est. Plan"}
             </button>
             <button
               className="btn"
               disabled={activeTab?.running}
               onClick={() => runQuery("actual")}
               title={
-                activeConn.engine === "athena"
+                activeConn.engine === "power_bi"
+                  ? "DAX Server Timings (FE / SE / xmSQL / CALLBACKDATAID + Query Plan via XMLA Trace — requires Fabric/Premium or Local Desktop)"
+                  : activeConn.engine === "athena"
                   ? "Actual Execution Plan (EXPLAIN ANALYZE — runs query with real stage metrics)"
                   : activeConn.engine === "databricks"
                   ? "Cost Execution Plan (EXPLAIN COST)"
@@ -924,7 +1017,7 @@ export const App: React.FC = () => {
                   : "Actual Execution Plan (SET STATISTICS XML ON — real row counts & missing index hints)"
               }
             >
-              <Gauge size={13} /> Act. Plan
+              <Gauge size={13} /> {activeConn.engine === "power_bi" ? "Timings" : "Act. Plan"}
             </button>
           </>
         )}
@@ -934,7 +1027,7 @@ export const App: React.FC = () => {
             <div className="toolbar-sep" />
             <button
               className="btn"
-              style={{ borderColor: "rgba(234, 179, 8, 0.5)", color: "#eab308" }}
+              style={{ borderColor: "rgba(202, 138, 4, 0.5)", color: "var(--accent-power_bi)" }}
               onClick={() => setShowVertipaqModal(true)}
               title="Run pure-Rust VertiPaq Analyzer (Tables, Columns, Cardinality, Diagnostics & .vpax Export)"
             >
@@ -946,6 +1039,14 @@ export const App: React.FC = () => {
               title="ClearCache + Cold/Warm DAX Benchmark with FE/SE Server Timings"
               onClick={async () => {
                 if (!activeTab) return;
+                const sel = editorRef.current?.getSelection();
+                const selText =
+                  sel && !sel.isEmpty() ? editorRef.current?.getModel()?.getValueInRange(sel) : "";
+                const queryToBench = (selText || activeTab.sql).trim();
+                if (!queryToBench) {
+                  showToast("Enter a DAX query first.");
+                  return;
+                }
                 setDaxBenchBusy(true);
                 showToast("Running Cold (2x) + Warm (3x) DAX benchmark...");
                 try {
@@ -953,7 +1054,7 @@ export const App: React.FC = () => {
                     profile: activeConn,
                     database: activeTab.database || activeConn.database,
                     queryName: activeTab.title,
-                    query: activeTab.sql,
+                    query: queryToBench,
                     coldRuns: 2,
                     warmRuns: 3,
                     collectServerTimings: true,
@@ -967,19 +1068,6 @@ export const App: React.FC = () => {
               }}
             >
               <Sparkles size={13} /> {daxBenchBusy ? "Benchmarking..." : "Benchmark"}
-            </button>
-            <button
-              className="btn"
-              disabled={!activeTab}
-              title="Format DAX offline in pure Rust (zero external network calls)"
-              onClick={async () => {
-                if (!activeTab) return;
-                const formatted = await invoke<string>("dax_format", { query: activeTab.sql });
-                updateTab(activeTab.id, { sql: formatted, dirty: true });
-                showToast("Formatted DAX offline.");
-              }}
-            >
-              Format DAX
             </button>
           </>
         )}
@@ -1267,6 +1355,12 @@ export const App: React.FC = () => {
           }}
           onScriptObject={handleScriptObject}
           onNewQueryInDb={handleNewQueryInDb}
+          onVertipaqDatabase={(conn, db) => {
+            if (activeTab) {
+              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            }
+            setShowVertipaqModal(true);
+          }}
           onCopyText={(text, label) => {
             navigator.clipboard.writeText(text);
             showToast(`Copied ${label}: ${text}`);
@@ -1330,7 +1424,7 @@ export const App: React.FC = () => {
               <button
                 className="btn btn-ghost"
                 style={{ height: 24, padding: "0 6px" }}
-                title="Open SQL File (⌘O)"
+                title="Open SQL / DAX File (⌘O)"
                 onClick={() => void handleOpenSqlFile()}
               >
                 <FolderOpen size={13} />
@@ -1338,7 +1432,7 @@ export const App: React.FC = () => {
               <button
                 className="btn btn-ghost"
                 style={{ height: 24, padding: "0 6px" }}
-                title="Save SQL File (⌘S, ⇧⌘S Save As)"
+                title="Save SQL / DAX File (⌘S, ⇧⌘S Save As)"
                 onClick={() => void handleSaveSqlFile(false)}
               >
                 <Save size={13} />
@@ -1346,7 +1440,11 @@ export const App: React.FC = () => {
               <button
                 className="btn btn-ghost"
                 style={{ height: 24, padding: "0 7px" }}
-                title="Format SQL (⇧⌥F)"
+                title={
+                  activeConn?.engine === "power_bi" || activeTab?.title.toLowerCase().endsWith(".dax")
+                    ? "Format DAX Offline (⇧⌥F)"
+                    : "Format SQL (⇧⌥F)"
+                }
                 onClick={handleFormatSql}
               >
                 <AlignLeft size={13} /> Format
@@ -1359,7 +1457,11 @@ export const App: React.FC = () => {
             {activeTab && (
               <Editor
                 height="100%"
-                language="sql"
+                language={
+                  activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax")
+                    ? "msdax"
+                    : "sql"
+                }
                 theme={resolvedTheme === "light" ? "vs" : "vs-dark"}
                 value={activeTab.sql}
                 onChange={(val) => updateTab(activeTab.id, { sql: val ?? "", dirty: true })}
@@ -1423,7 +1525,7 @@ export const App: React.FC = () => {
                 >
                   <Gauge size={13} /> Server Timings
                   {activeTab?.result?.server_timings && (
-                    <span style={{ color: "#eab308", fontSize: 11, marginLeft: 4 }}>
+                    <span style={{ color: "var(--accent-power_bi)", fontSize: 11, marginLeft: 4 }}>
                       ({activeTab.result.server_timings.total_ms}ms)
                     </span>
                   )}
@@ -1464,24 +1566,26 @@ export const App: React.FC = () => {
                   >
                     <BarChart3 size={11} /> Profile
                   </button>
-                  <button
-                    className={`btn ${gridEditMode ? "btn-primary" : ""}`}
-                    style={{ height: 24, padding: "0 8px" }}
-                    onClick={() => {
-                      const next = !gridEditMode;
-                      setGridEditMode(next);
-                      setEditingCell(null);
-                      if (next) {
-                        setEditTargetTable(inferFromTableFromSql(activeTab?.sql || ""));
-                        setEditKeyCol(activeGrid.columns[0]?.name || "");
-                      } else {
-                        setGridEdits({});
-                      }
-                    }}
-                    title="Inline Grid Editor (stage cell edits and preview safe UPDATE SQL)"
-                  >
-                    <Pencil size={11} /> {gridEditMode ? "Editing" : "Edit"}
-                  </button>
+                  {activeConn?.engine !== "power_bi" && (
+                    <button
+                      className={`btn ${gridEditMode ? "btn-primary" : ""}`}
+                      style={{ height: 24, padding: "0 8px" }}
+                      onClick={() => {
+                        const next = !gridEditMode;
+                        setGridEditMode(next);
+                        setEditingCell(null);
+                        if (next) {
+                          setEditTargetTable(inferFromTableFromSql(activeTab?.sql || ""));
+                          setEditKeyCol(activeGrid.columns[0]?.name || "");
+                        } else {
+                          setGridEdits({});
+                        }
+                      }}
+                      title="Inline Grid Editor (stage cell edits and preview safe UPDATE SQL)"
+                    >
+                      <Pencil size={11} /> {gridEditMode ? "Editing" : "Edit"}
+                    </button>
+                  )}
                   <button className="btn" style={{ height: 24, padding: "0 8px" }} onClick={copyGridWithHeaders} title="Copy grid with headers (TSV)">
                     <Copy size={11} /> Copy
                   </button>
@@ -1738,7 +1842,11 @@ export const App: React.FC = () => {
           {activeConn ? (
             <>
               <span className={`badge badge-${activeConn.engine}`}>
-                {activeConn.engine === "sql_server" ? "SQL SERVER" : activeConn.engine}
+                {activeConn.engine === "sql_server"
+                  ? "SQL SERVER"
+                  : activeConn.engine === "power_bi"
+                  ? "DAX"
+                  : activeConn.engine}
               </span>
               <span>
                 {activeConn.name}
@@ -1949,13 +2057,28 @@ export const App: React.FC = () => {
       )}
 
       {daxBenchReport && (
-        <div className="modal-backdrop" onClick={() => setDaxBenchReport(null)}>
-          <div className="modal" style={{ width: "min(680px, 92vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>DAX Benchmark — {daxBenchReport.query_name}</h3>
+        <div
+          className="modal-backdrop"
+          onClick={() => setDaxBenchReport(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setDaxBenchReport(null);
+          }}
+        >
+          <div className="modal dax-select-text" style={{ width: "min(780px, 94vw)", maxWidth: "94vw" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+              <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="badge badge-power_bi">DAX</span>
+                <span>DAX Benchmark — {daxBenchReport.query_name}</span>
+              </h3>
+              <button className="btn btn-ghost" onClick={() => setDaxBenchReport(null)} title="Close">
+                <X size={15} />
+              </button>
+            </div>
             <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0 }}>
               Model: <strong>{daxBenchReport.model}</strong> · Cache cleared: {daxBenchReport.cache_cleared ? "Yes" : "No"}
             </p>
-            <table className="data-grid" style={{ width: "100%", marginBottom: 12 }}>
+            <div className="grid-wrap" style={{ overflowX: "auto", marginBottom: 12, border: "1px solid var(--border)", borderRadius: 6 }}>
+              <table className="data-grid" style={{ width: "100%" }}>
               <thead>
                 <tr>
                   <th>Mode</th>
@@ -1998,12 +2121,34 @@ export const App: React.FC = () => {
                 )}
               </tbody>
             </table>
+            </div>
             {daxBenchReport.warnings.length > 0 && (
-              <div style={{ fontSize: 12, color: "#f59e0b", marginBottom: 10 }}>
+              <div style={{ fontSize: 12, color: "var(--dax-warn)", marginBottom: 10 }}>
                 {daxBenchReport.warnings.join(" | ")}
               </div>
             )}
-            <div className="modal-footer">
+            <div className="modal-footer" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                className="btn"
+                onClick={async () => {
+                  const rows = [
+                    `| Mode | Runs | Min | Median | P95 | Max | Avg FE | Avg SE | CALLBACK |`,
+                    `|---|---:|---:|---:|---:|---:|---:|---:|---:|`,
+                  ];
+                  const fmt = (label: string, s: BenchmarkReport["cold_stats"]) =>
+                    s
+                      ? `| ${label} | ${s.count} | ${s.min_ms} ms | ${s.median_ms.toFixed(1)} ms | ${s.p95_ms.toFixed(1)} ms | ${s.max_ms} ms | ${s.avg_fe_ms != null ? `${s.avg_fe_ms.toFixed(1)} ms` : "—"} | ${s.avg_se_ms != null ? `${s.avg_se_ms.toFixed(1)} ms` : "—"} | ${s.callback_data_id_runs} |`
+                      : null;
+                  const cRow = fmt("Cold", daxBenchReport.cold_stats);
+                  const wRow = fmt("Warm", daxBenchReport.warm_stats);
+                  if (cRow) rows.push(cRow);
+                  if (wRow) rows.push(wRow);
+                  await navigator.clipboard.writeText(rows.join("\n"));
+                  showToast("Copied benchmark Markdown table to clipboard.");
+                }}
+              >
+                <Copy size={13} /> Copy Markdown
+              </button>
               <button className="btn btn-primary" onClick={() => setDaxBenchReport(null)}>Close</button>
             </div>
           </div>

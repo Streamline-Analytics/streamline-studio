@@ -74,7 +74,11 @@ function sanitizeFileHint(hint: string): string {
   return cleaned || "query";
 }
 
-function createScratchSqlFile(hint: string, content: string): vscode.Uri {
+function isQueryLang(langId: string): boolean {
+  return langId === "sql" || langId === "dax";
+}
+
+function createScratchSqlFile(hint: string, content: string, ext: "sql" | "dax" = "sql"): vscode.Uri {
   const dir = getScratchQueriesDir();
   const base = sanitizeFileHint(hint);
   const now = new Date();
@@ -87,7 +91,7 @@ function createScratchSqlFile(hint: string, content: string): vscode.Uri {
   let written = false;
   for (let i = 0; i < 10; i++) {
     const rand = crypto.randomBytes(3).toString("hex");
-    filePath = path.join(dir, `${base}_${stamp}_${rand}.sql`);
+    filePath = path.join(dir, `${base}_${stamp}_${rand}.${ext}`);
     try {
       fs.writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
       written = true;
@@ -100,14 +104,14 @@ function createScratchSqlFile(hint: string, content: string): vscode.Uri {
     }
   }
   if (!written) {
-    throw new Error("Failed to allocate unique scratch SQL filename");
+    throw new Error("Failed to allocate unique scratch query filename");
   }
 
-  // Keep scratch directory tidy (cap at 200 most recent real .sql files; never follow symlinks)
+  // Keep scratch directory tidy (cap at 200 most recent real .sql/.dax files; never follow symlinks)
   try {
     const entries: { full: string; mtime: number }[] = [];
     for (const f of fs.readdirSync(dir)) {
-      if (!f.endsWith(".sql")) continue;
+      if (!f.endsWith(".sql") && !f.endsWith(".dax")) continue;
       const full = path.join(dir, f);
       try {
         const st = fs.lstatSync(full);
@@ -183,7 +187,9 @@ function quoteObject(conn: ConnectionProfile, db: string, obj: ObjectItem): stri
     case "sqlite":
       return quoteDouble(obj.name);
     case "power_bi":
-      return `'${obj.name.replace(/'/g, "''")}'`;
+      return obj.kind === "FUNCTION"
+        ? `[${obj.name.replace(/\]/g, "]]")}]`
+        : `'${obj.name.replace(/'/g, "''")}'`;
     default:
       return obj.schema
         ? `${quoteBracket(obj.schema)}.${quoteBracket(obj.name)}`
@@ -239,12 +245,12 @@ export function activate(context: vscode.ExtensionContext): void {
     activeConn = conn;
     activeDb = db;
     const ed = editor ?? vscode.window.activeTextEditor;
-    if (ed && ed.document.languageId === "sql") {
+    if (ed && isQueryLang(ed.document.languageId)) {
       docBindings.set(ed.document.uri.toString(), { conn, db });
     }
     updateStatusBar();
     codeLensEmitter.fire();
-    // Warm object cache silently for SQL IntelliSense
+    // Warm object cache silently for SQL/DAX IntelliSense
     if (db || conn.database) {
       void explorer.loadObjectsCached(conn, db || conn.database).catch(() => {});
     }
@@ -252,8 +258,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const updateStatusBar = () => {
     const { conn, db } = getContextForEditor();
+    const engBadge = conn ? (conn.engine === "power_bi" ? "DAX" : conn.engine.toUpperCase()) : "";
     statusBar.text = conn
-      ? `$(database) [${conn.engine.toUpperCase()}] ${conn.name}${db ? ` · ${db}` : ""}`
+      ? `$(database) [${engBadge}] ${conn.name}${db ? ` · ${db}` : ""}`
       : "$(database) Streamline: Select Connection";
     statusBar.tooltip = "Click to switch active Streamline Studio connection / database";
     statusBar.show();
@@ -270,35 +277,54 @@ export function activate(context: vscode.ExtensionContext): void {
   const codeLensProvider: vscode.CodeLensProvider = {
     onDidChangeCodeLenses: codeLensEmitter.event,
     provideCodeLenses(document) {
-      if (document.languageId !== "sql") return [];
+      if (!isQueryLang(document.languageId)) return [];
       const bound = docBindings.get(document.uri.toString());
       const conn = bound?.conn ?? activeConn;
       const db = bound?.db ?? activeDb;
+      const isDax = document.languageId === "dax" || conn?.engine === "power_bi";
       const range = new vscode.Range(0, 0, 0, 0);
-      return [
+      const lenses = [
         new vscode.CodeLens(range, {
           title: "$(play) Execute",
           command: "streamline.executeQuery",
         }),
         new vscode.CodeLens(range, {
-          title: "$(git-compare) Est. Plan",
+          title: isDax ? "$(git-compare) Query Plan" : "$(git-compare) Est. Plan",
           command: "streamline.estimatedPlan",
         }),
         new vscode.CodeLens(range, {
-          title: "$(dashboard) Act. Plan",
+          title: isDax ? "$(dashboard) Server Timings" : "$(dashboard) Act. Plan",
           command: "streamline.actualPlan",
         }),
-        new vscode.CodeLens(range, {
-          title: "$(sparkle) AI SQL",
-          command: "streamline.aiGenerateSql",
-        }),
+      ];
+      if (isDax) {
+        lenses.push(
+          new vscode.CodeLens(range, {
+            title: "$(sparkle) Format DAX",
+            command: "streamline.daxFormat",
+          }),
+          new vscode.CodeLens(range, {
+            title: "$(pulse) Benchmark",
+            command: "streamline.daxBenchmark",
+          })
+        );
+      } else {
+        lenses.push(
+          new vscode.CodeLens(range, {
+            title: "$(sparkle) AI SQL",
+            command: "streamline.aiGenerateSql",
+          })
+        );
+      }
+      lenses.push(
         new vscode.CodeLens(range, {
           title: conn
             ? `$(plug) ${conn.name}${db ? ` (${db})` : ""}`
             : "$(plug) Select Connection",
           command: "streamline.selectConnection",
-        }),
-      ];
+        })
+      );
+      return lenses;
     },
   };
 
@@ -360,17 +386,19 @@ export function activate(context: vscode.ExtensionContext): void {
     const useScratchFiles = vscode.workspace
       .getConfiguration("streamline")
       .get<boolean>("scratchQueryFiles", true);
+    const isDax = conn?.engine === "power_bi";
+    const lang: "sql" | "dax" = isDax ? "dax" : "sql";
 
     let doc: vscode.TextDocument;
     if (useScratchFiles) {
       try {
-        const uri = createScratchSqlFile(fileHint, sql);
+        const uri = createScratchSqlFile(fileHint, sql, lang);
         doc = await vscode.workspace.openTextDocument(uri);
       } catch {
-        doc = await vscode.workspace.openTextDocument({ language: "sql", content: sql });
+        doc = await vscode.workspace.openTextDocument({ language: lang, content: sql });
       }
     } else {
-      doc = await vscode.workspace.openTextDocument({ language: "sql", content: sql });
+      doc = await vscode.workspace.openTextDocument({ language: lang, content: sql });
     }
 
     const ed = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
@@ -463,13 +491,16 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerWebviewViewProvider(ResultsPanelManager.viewType, results, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
-    vscode.languages.registerCodeLensProvider({ language: "sql" }, codeLensProvider),
+    vscode.languages.registerCodeLensProvider(
+      [{ language: "sql" }, { language: "dax" }],
+      codeLensProvider
+    ),
     ...registerSqlIntelliSense(explorer, () => getContextForEditor()),
 
     vscode.window.onDidChangeActiveTextEditor((ed) => {
       updateStatusBar();
       codeLensEmitter.fire();
-      if (ed && ed.document.languageId === "sql") {
+      if (ed && isQueryLang(ed.document.languageId)) {
         results.setActiveEditor(ed.document.uri.toString());
       }
     }),
@@ -566,7 +597,12 @@ export function activate(context: vscode.ExtensionContext): void {
       };
 
       if (enginePick.engine === "power_bi" && enginePick.auth === "local_desktop") {
-        const instances = await rpc.call<LocalPbiInstance[]>("dax_discover_local");
+        let instances: LocalPbiInstance[] = [];
+        try {
+          instances = await rpc.call<LocalPbiInstance[]>("dax_discover_local");
+        } catch {
+          // Local discovery is Windows-only; fall through to manual port input
+        }
         let chosenPort = "";
         if (instances.length > 0) {
           const picked = await vscode.window.showQuickPick(
@@ -583,6 +619,10 @@ export function activate(context: vscode.ExtensionContext): void {
           }));
         if (!portStr?.trim()) return;
         const portNum = Number(portStr.trim()) || 0;
+        if (portNum <= 0 || portNum > 65535) {
+          vscode.window.showWarningMessage("Enter a valid local Power BI Desktop TCP port (1-65535).");
+          return;
+        }
         profile.host = `127.0.0.1:${portNum}`;
         profile.port = portNum;
       } else if (enginePick.engine === "duckdb" || enginePick.engine === "sqlite") {
@@ -1103,7 +1143,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!prompt?.trim()) return;
 
       const editor = vscode.window.activeTextEditor;
-      const currentSql = editor?.document.languageId === "sql" ? editor.document.getText() : "";
+      const currentSql = editor && isQueryLang(editor.document.languageId) ? editor.document.getText() : "";
       const cachedObjs = explorer.getCachedObjects(ctx.conn.id, ctx.db || ctx.conn.database || "") || [];
       const schemaContext = cachedObjs
         .slice(0, 120)
@@ -1193,7 +1233,7 @@ export function activate(context: vscode.ExtensionContext): void {
         );
         if (!picked) return;
         const editor = vscode.window.activeTextEditor;
-        if (editor && editor.document.languageId === "sql") {
+        if (editor && isQueryLang(editor.document.languageId)) {
           await editor.edit((eb) => eb.insert(editor.selection.active, picked.snippet.sql));
         } else {
           await openBoundSqlEditor(
@@ -1304,7 +1344,13 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showWarningMessage("Open a DAX query bound to a Power BI / Fabric Semantic Model connection first.");
         return;
       }
-      const query = editor.selection.isEmpty ? editor.document.getText() : editor.document.getText(editor.selection);
+      const query = (
+        editor.selection.isEmpty ? editor.document.getText() : editor.document.getText(editor.selection)
+      ).trim();
+      if (!query) {
+        vscode.window.showWarningMessage("Enter or select a DAX query to benchmark first.");
+        return;
+      }
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: "Running Cold (2x) + Warm (3x) DAX Benchmark..." },
         async () => {
@@ -1354,15 +1400,23 @@ export function activate(context: vscode.ExtensionContext): void {
           { placeHolder: "Select local Power BI Desktop instance to connect" }
         );
         if (!picked) return;
+        const existing = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+        const targetHost = `127.0.0.1:${picked.port}`;
+        const duplicate = existing.find(
+          (c) =>
+            c.engine === "power_bi" &&
+            c.auth_mode === "local_desktop" &&
+            (c.host === targetHost || c.port === picked.port)
+        );
         await rpc.call("save_connection", {
           profile: {
-            id: "",
-            name: picked.label,
+            id: duplicate?.id || "",
+            name: duplicate?.name || picked.label,
             engine: "power_bi",
             auth_mode: "local_desktop",
-            host: `127.0.0.1:${picked.port}`,
+            host: targetHost,
             port: picked.port,
-            database: "",
+            database: duplicate?.database || "",
             username: "",
             password: "",
             access_token: "",

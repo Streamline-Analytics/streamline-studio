@@ -350,7 +350,15 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     }));
 
     const nonce = crypto.randomBytes(16).toString("hex");
-    const defaultTab = hasPlan && grids.length === 0 ? "plan" : grids.length > 0 ? "rs-0" : "messages";
+    const hasDaxTimings = !!(payload.server_timings || payload.dax_plan);
+    const defaultTab =
+      hasDaxTimings && (payload.plan_mode === "actual" || grids.length === 0)
+        ? "timings"
+        : hasPlan && grids.length === 0
+        ? "plan"
+        : grids.length > 0
+        ? "rs-0"
+        : "messages";
 
     return `<!DOCTYPE html>
 <html>
@@ -376,12 +384,16 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   .pane::-webkit-scrollbar-thumb { background: var(--vscode-scrollbarSlider-background, rgba(128,128,128,0.45)); border-radius: 6px; border: 2px solid var(--vscode-editor-background); }
   .pane::-webkit-scrollbar-thumb:hover { background: var(--vscode-scrollbarSlider-hoverBackground, rgba(128,128,128,0.7)); }
   .pane::-webkit-scrollbar-corner { background: var(--vscode-editor-background); }
-  table { border-collapse: collapse; width: max-content; min-width: 100%; font-family: var(--vscode-editor-font-family); font-size: 12px; }
-  th, td { border: 1px solid var(--vscode-panel-border); padding: 4px 8px; text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
-  th { position: sticky; top: 0; background: var(--vscode-sideBar-background); cursor: pointer; user-select: none; z-index: 2; }
-  th:hover { background: var(--vscode-list-hoverBackground); }
-  tbody tr:hover td { background: var(--vscode-list-hoverBackground); }
-  td { cursor: pointer; }
+  #pane-grid table { border-collapse: collapse; width: max-content; min-width: 100%; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+  #pane-grid th, #pane-grid td { border: 1px solid var(--vscode-panel-border); padding: 4px 8px; text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+  #pane-grid th { position: sticky; top: 0; background: var(--vscode-sideBar-background); cursor: pointer; user-select: none; z-index: 2; }
+  #pane-grid th:hover { background: var(--vscode-list-hoverBackground); }
+  #pane-grid tbody tr:hover td { background: var(--vscode-list-hoverBackground); }
+  #pane-grid td { cursor: pointer; }
+  #pane-timings table { border-collapse: collapse; width: 100%; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+  #pane-timings th, #pane-timings td { border: 1px solid var(--vscode-panel-border); padding: 5px 8px; text-align: left; vertical-align: top; }
+  #pane-timings th { position: sticky; top: 0; background: var(--vscode-sideBar-background); z-index: 2; white-space: nowrap; }
+  #pane-timings td:not(:last-child) { white-space: nowrap; }
   .rn { opacity: 0.55; text-align: right; width: 42px; cursor: default; }
   .dt { font-size: 10px; font-weight: 400; opacity: 0.65; }
   .null { font-style: italic; opacity: 0.5; }
@@ -400,11 +412,19 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   .raw-plan { padding: 12px; overflow: auto; font-family: var(--vscode-editor-font-family); font-size: 11px; }
   .empty { padding: 16px; opacity: 0.7; }
   .timings-bar { padding: 10px 12px; border-bottom: 1px solid var(--vscode-panel-border); display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; align-items: center; }
-  .t-fe { color: #38bdf8; }
-  .t-se { color: #eab308; }
-  .t-dq { color: #a855f7; }
+  .t-fe { color: #38bdf8; font-weight: 600; }
+  .t-se { color: #eab308; font-weight: 600; }
+  .t-dq { color: #a855f7; font-weight: 600; }
   .t-warn { color: #f59e0b; font-weight: 700; }
-  .xmsql-pre { margin: 0; white-space: pre-wrap; font-size: 11px; font-family: var(--vscode-editor-font-family); }
+  body.vscode-light .t-fe { color: #0284c7; }
+  body.vscode-light .t-se { color: #a16207; }
+  body.vscode-light .t-dq { color: #7e22ce; }
+  body.vscode-light .t-warn { color: #b45309; }
+  .xmsql-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11px; font-family: var(--vscode-editor-font-family); cursor: pointer; }
+  .xmsql-pre:hover { background: var(--vscode-list-hoverBackground); }
+  .dax-plan-sec { padding: 10px 12px; border-top: 1px solid var(--vscode-panel-border); }
+  .dax-plan-sec h4 { margin: 0 0 6px; font-size: 12px; }
+  .dax-plan-pre { margin: 0; padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 4px; background: var(--vscode-editor-background); font-family: var(--vscode-editor-font-family); font-size: 11px; white-space: pre-wrap; overflow: auto; max-height: 320px; }
 </style>
 </head>
 <body>
@@ -440,8 +460,12 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
         : ""
     }
     ${
-      payload.server_timings
-        ? `<button class="tab" data-tab="timings">Server Timings (${payload.server_timings.total_ms}ms · FE ${payload.server_timings.fe_ms}ms / SE ${payload.server_timings.se_ms}ms)</button>`
+      hasDaxTimings
+        ? `<button class="tab${defaultTab === "timings" ? " active" : ""}" data-tab="timings">Server Timings${
+            payload.server_timings
+              ? ` (${payload.server_timings.total_ms}ms · FE ${payload.server_timings.fe_ms}ms / SE ${payload.server_timings.se_ms}ms)`
+              : " & Query Plan"
+          }</button>`
         : ""
     }
     <button class="tab${defaultTab === "messages" ? " active" : ""}" data-tab="messages">Messages (${
@@ -453,35 +477,49 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   </div>
   <div id="pane-plan" class="pane${defaultTab === "plan" ? " active" : ""}">${planHtml}</div>
   ${
-    payload.server_timings
-      ? `<div id="pane-timings" class="pane">
-          <div class="timings-bar">
-            <strong>Total: ${payload.server_timings.total_ms} ms</strong>
-            <span class="t-fe">FE: ${payload.server_timings.fe_ms} ms (${payload.server_timings.fe_pct.toFixed(1)}%)</span>
-            <span class="t-se">SE: ${payload.server_timings.se_ms} ms (${payload.server_timings.se_pct.toFixed(1)}%) · CPU ${payload.server_timings.se_cpu_ms} ms (${payload.server_timings.se_parallelism.toFixed(1)}x)</span>
-            <span>${payload.server_timings.se_queries} SE queries (${payload.server_timings.se_cache_hits} cache hits)</span>
-            ${payload.server_timings.dq_queries > 0 ? `<span class="t-dq">DQ: ${payload.server_timings.dq_ms} ms (${payload.server_timings.dq_queries})</span>` : ""}
-            ${payload.server_timings.callback_data_id_count > 0 ? `<strong class="t-warn">⚠ ${payload.server_timings.callback_data_id_count} CALLBACKDATAID</strong>` : ""}
-          </div>
-          <table>
-            <thead><tr><th>#</th><th>Subclass</th><th>Duration</th><th>CPU</th><th>Par.</th><th>Rows</th><th>Flags</th><th>xmSQL / Query</th></tr></thead>
-            <tbody>
-              ${payload.server_timings.events
-                .map(
-                  (ev) => `<tr>
-                    <td>${ev.line}</td>
-                    <td>${escapeHtml(ev.subclass)}</td>
-                    <td><strong>${ev.duration_ms} ms</strong></td>
-                    <td>${ev.cpu_ms} ms</td>
-                    <td>${ev.parallelism > 0 ? `${ev.parallelism.toFixed(1)}x` : "—"}</td>
-                    <td>${ev.estimated_rows != null ? ev.estimated_rows.toLocaleString() : "—"}</td>
-                    <td>${ev.cache_hit ? "CACHE " : ""}${ev.has_callback_data_id ? "CALLBACKDATAID" : ""}</td>
-                    <td><pre class="xmsql-pre">${escapeHtml(ev.query_text)}</pre></td>
-                  </tr>`
-                )
-                .join("")}
-            </tbody>
-          </table>
+    hasDaxTimings
+      ? `<div id="pane-timings" class="pane${defaultTab === "timings" ? " active" : ""}">
+          ${
+            payload.server_timings
+              ? `<div class="timings-bar">
+                  <strong>Total: ${payload.server_timings.total_ms} ms</strong>
+                  <span class="t-fe">FE: ${payload.server_timings.fe_ms} ms (${payload.server_timings.fe_pct.toFixed(1)}%)</span>
+                  <span class="t-se">SE: ${payload.server_timings.se_ms} ms (${payload.server_timings.se_pct.toFixed(1)}%) · CPU ${payload.server_timings.se_cpu_ms} ms (${payload.server_timings.se_parallelism.toFixed(1)}x)</span>
+                  <span>${payload.server_timings.se_queries} SE queries (${payload.server_timings.se_cache_hits} cache hits)</span>
+                  ${payload.server_timings.dq_queries > 0 ? `<span class="t-dq">DQ: ${payload.server_timings.dq_ms} ms (${payload.server_timings.dq_queries})</span>` : ""}
+                  ${payload.server_timings.callback_data_id_count > 0 ? `<strong class="t-warn">⚠ ${payload.server_timings.callback_data_id_count} CALLBACKDATAID</strong>` : ""}
+                </div>
+                <table>
+                  <thead><tr><th>#</th><th>Subclass</th><th>Duration</th><th>CPU</th><th>Par.</th><th>Rows</th><th>Flags</th><th>xmSQL / Query (click to copy)</th></tr></thead>
+                  <tbody>
+                    ${payload.server_timings.events
+                      .map(
+                        (ev) => `<tr>
+                          <td>${ev.line}</td>
+                          <td>${escapeHtml(ev.subclass)}</td>
+                          <td><strong>${ev.duration_ms} ms</strong></td>
+                          <td>${ev.cpu_ms} ms</td>
+                          <td>${ev.parallelism > 0 ? `${ev.parallelism.toFixed(1)}x` : "—"}</td>
+                          <td>${ev.estimated_rows != null ? ev.estimated_rows.toLocaleString() : "—"}</td>
+                          <td>${ev.cache_hit ? "CACHE " : ""}${ev.has_callback_data_id ? `<span class="t-warn">CALLBACKDATAID</span>` : ""}</td>
+                          <td><pre class="xmsql-pre" title="Click to copy xmSQL">${escapeHtml(ev.query_text)}</pre></td>
+                        </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>`
+              : ""
+          }
+          ${
+            payload.dax_plan?.physical_plan
+              ? `<div class="dax-plan-sec"><h4>Physical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.physical_plan)}</pre></div>`
+              : ""
+          }
+          ${
+            payload.dax_plan?.logical_plan
+              ? `<div class="dax-plan-sec"><h4>Logical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.logical_plan)}</pre></div>`
+              : ""
+          }
         </div>`
       : ""
   }
@@ -511,6 +549,16 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
         vscode.postMessage({ type: "copyCell", text: td.getAttribute("data-copy-val") || "" });
       }
     });
+
+    const timingsPane = document.getElementById("pane-timings");
+    if (timingsPane) {
+      timingsPane.addEventListener("click", (e) => {
+        const pre = e.target && e.target.closest ? e.target.closest(".xmsql-pre") : null;
+        if (pre) {
+          vscode.postMessage({ type: "copyCell", text: pre.textContent || "" });
+        }
+      });
+    }
 
     function renderGrid() {
       const g = GRIDS[activeRs];

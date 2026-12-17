@@ -23,6 +23,11 @@
   --accent-clickhouse: #fbbf24;
   --accent-trino: #c084fc;
   --accent-sqlite: #94a3b8;
+  --accent-power_bi: #facc15;
+  --dax-fe: #38bdf8;
+  --dax-se: #facc15;
+  --dax-dq: #c084fc;
+  --dax-warn: #fbbf24;
   --accent-green: #22c55e;
   --accent-red: #f87171;
   --accent-warn: #fbbf24;
@@ -64,6 +69,11 @@
   --accent-clickhouse: #d97706;
   --accent-trino: #9333ea;
   --accent-sqlite: #475569;
+  --accent-power_bi: #a16207;
+  --dax-fe: #0369a1;
+  --dax-se: #a16207;
+  --dax-dq: #7e22ce;
+  --dax-warn: #b45309;
   --accent-green: #16a34a;
   --accent-red: #dc2626;
   --accent-warn: #d97706;
@@ -246,7 +256,70 @@ html, body, #root {
 }
 
 .badge-fabric { background: rgba(34, 211, 238, 0.14); color: var(--accent-fabric); border: 1px solid rgba(34, 211, 238, 0.35); }
-.badge-power_bi { background: rgba(234, 179, 8, 0.16); color: #eab308; border: 1px solid rgba(234, 179, 8, 0.45); }
+.badge-power_bi { background: rgba(234, 179, 8, 0.16); color: var(--accent-power_bi); border: 1px solid rgba(202, 138, 4, 0.45); }
+
+.vp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.vp-kpi-card {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+.vp-kpi-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.vp-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dax-pre {
+  flex: 1;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.dax-split-bar {
+  display: flex;
+  height: 5px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--border);
+  width: 120px;
+}
+.dax-kw { color: var(--dax-fe); font-weight: 600; }
+.dax-cb {
+  color: var(--accent-red);
+  background: rgba(239, 68, 68, 0.16);
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 700;
+}
+.dax-select-text {
+  user-select: text;
+  -webkit-user-select: text;
+}
 .badge-sql_server { background: rgba(96, 165, 250, 0.14); color: var(--accent-sql); border: 1px solid rgba(96, 165, 250, 0.35); }
 .badge-athena { background: rgba(249, 115, 22, 0.15); color: var(--accent-athena); border: 1px solid rgba(249, 115, 22, 0.38); }
 .badge-snowflake { background: rgba(56, 189, 248, 0.14); color: var(--accent-snowflake); border: 1px solid rgba(56, 189, 248, 0.38); }

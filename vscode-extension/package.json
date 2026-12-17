@@ -57,6 +57,14 @@
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "languages": [
+      {
+        "id": "dax",
+        "aliases": ["DAX", "dax"],
+        "extensions": [".dax"],
+        "configuration": "./dax-language-configuration.json"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -91,7 +99,7 @@
     "commands": [
       {
         "command": "streamline.executeQuery",
-        "title": "Streamline: Execute SQL (Selection or File)",
+        "title": "Streamline: Execute SQL / DAX (Selection or File)",
         "icon": "$(play)"
       },
       {
@@ -296,27 +304,32 @@
       "view/item/context": [
         {
           "command": "streamline.newQuery",
-          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "when": "view == streamline.explorer && (viewItem =~ /^connection/ || viewItem =~ /^database/)",
           "group": "inline@1"
         },
         {
           "command": "streamline.newQuery",
-          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "when": "view == streamline.explorer && (viewItem =~ /^connection/ || viewItem =~ /^database/)",
           "group": "1_query@1"
         },
         {
+          "command": "streamline.daxVertipaq",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@2"
+        },
+        {
           "command": "streamline.testConnection",
-          "when": "view == streamline.explorer && viewItem == connection",
+          "when": "view == streamline.explorer && viewItem =~ /^connection/",
           "group": "2_manage@1"
         },
         {
           "command": "streamline.activityMonitor",
-          "when": "view == streamline.explorer && (viewItem == connection || viewItem == database)",
+          "when": "view == streamline.explorer && (viewItem =~ /^connection/ || viewItem =~ /^database/)",
           "group": "2_manage@2"
         },
         {
           "command": "streamline.erLineage",
-          "when": "view == streamline.explorer && viewItem == database",
+          "when": "view == streamline.explorer && viewItem =~ /^database/",
           "group": "2_manage@3"
         },
         {
@@ -366,7 +379,7 @@
         },
         {
           "command": "streamline.copyQualifiedName",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == column || viewItem == database)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == column || viewItem =~ /^database/)",
           "group": "3_copy@1"
         },
         {
@@ -378,50 +391,70 @@
       "editor/title": [
         {
           "command": "streamline.executeQuery",
-          "when": "editorLangId == sql",
+          "when": "editorLangId == sql || editorLangId == dax",
           "group": "navigation@1"
         },
         {
           "command": "streamline.estimatedPlan",
-          "when": "editorLangId == sql",
+          "when": "editorLangId == sql || editorLangId == dax",
           "group": "navigation@2"
         },
         {
           "command": "streamline.actualPlan",
-          "when": "editorLangId == sql",
+          "when": "editorLangId == sql || editorLangId == dax",
           "group": "navigation@3"
         },
         {
-          "command": "streamline.aiGenerateSql",
-          "when": "editorLangId == sql",
+          "command": "streamline.daxBenchmark",
+          "when": "editorLangId == dax",
           "group": "navigation@4"
         },
         {
-          "command": "streamline.selectConnection",
-          "when": "editorLangId == sql",
+          "command": "streamline.daxFormat",
+          "when": "editorLangId == dax",
           "group": "navigation@5"
+        },
+        {
+          "command": "streamline.aiGenerateSql",
+          "when": "editorLangId == sql || editorLangId == dax",
+          "group": "navigation@6"
+        },
+        {
+          "command": "streamline.selectConnection",
+          "when": "editorLangId == sql || editorLangId == dax",
+          "group": "navigation@7"
         }
       ],
       "editor/context": [
         {
           "command": "streamline.executeQuery",
-          "when": "editorLangId == sql",
+          "when": "editorLangId == sql || editorLangId == dax",
           "group": "1_streamline@1"
         },
         {
           "command": "streamline.estimatedPlan",
-          "when": "editorLangId == sql",
+          "when": "editorLangId == sql || editorLangId == dax",
           "group": "1_streamline@2"
         },
         {
-          "command": "streamline.aiGenerateSql",
-          "when": "editorLangId == sql",
+          "command": "streamline.daxFormat",
+          "when": "editorLangId == dax",
           "group": "1_streamline@3"
         },
         {
-          "command": "streamline.saveSnippet",
-          "when": "editorLangId == sql",
+          "command": "streamline.daxBenchmark",
+          "when": "editorLangId == dax",
           "group": "1_streamline@4"
+        },
+        {
+          "command": "streamline.aiGenerateSql",
+          "when": "editorLangId == sql || editorLangId == dax",
+          "group": "1_streamline@5"
+        },
+        {
+          "command": "streamline.saveSnippet",
+          "when": "editorLangId == sql || editorLangId == dax",
+          "group": "1_streamline@6"
         }
       ]
     },
@@ -430,12 +463,12 @@
         "command": "streamline.executeQuery",
         "key": "ctrl+enter",
         "mac": "cmd+enter",
-        "when": "editorTextFocus && editorLangId == sql"
+        "when": "editorTextFocus && (editorLangId == sql || editorLangId == dax)"
       },
       {
         "command": "streamline.executeQuery",
         "key": "f5",
-        "when": "editorTextFocus && editorLangId == sql"
+        "when": "editorTextFocus && (editorLangId == sql || editorLangId == dax)"
       },
       {
         "command": "streamline.newQuery",

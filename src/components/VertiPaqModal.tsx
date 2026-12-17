@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Copy, Download, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, VertiPaqReport } from "../types";
 
 interface Props {
@@ -17,6 +17,11 @@ function fmtMb(bytes: number): string {
   return `${bytes} B`;
 }
 
+function safeTsvCell(v: unknown): string {
+  const s = String(v ?? "").replace(/[\t\r\n]+/g, " ");
+  return /^[=+\-@]/.test(s) ? `'${s}` : s;
+}
+
 export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onToast }) => {
   const [report, setReport] = useState<VertiPaqReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -25,14 +30,14 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
 
-  const loadReport = async (exportPath?: string) => {
+  const loadReport = async (exportPath?: string, includeDataStats = withDataStats) => {
     setLoading(true);
     setError(null);
     try {
       const rep = await invoke<VertiPaqReport>("dax_vertipaq", {
         profile,
         database: database || profile.database,
-        withDataStats,
+        withDataStats: includeDataStats,
         exportVpaxPath: exportPath ?? null,
       });
       setReport(rep);
@@ -47,29 +52,65 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   };
 
   useEffect(() => {
-    loadReport();
+    void loadReport();
   }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const q = search.trim().toLowerCase();
 
   const filteredTables = useMemo(() => {
     if (!report) return [];
-    const q = search.trim().toLowerCase();
     return q
       ? report.tables.filter((t) => t.table_name.toLowerCase().includes(q))
       : report.tables;
-  }, [report, search]);
+  }, [report, q]);
 
   const filteredColumns = useMemo(() => {
     if (!report) return [];
-    const q = search.trim().toLowerCase();
     return q
       ? report.columns.filter(
           (c) =>
             c.table_name.toLowerCase().includes(q) ||
             c.column_name.toLowerCase().includes(q) ||
-            c.data_type.toLowerCase().includes(q)
+            c.data_type.toLowerCase().includes(q) ||
+            c.encoding.toLowerCase().includes(q)
         )
       : report.columns;
-  }, [report, search]);
+  }, [report, q]);
+
+  const filteredRelationships = useMemo(() => {
+    if (!report) return [];
+    return q
+      ? report.relationships.filter(
+          (r) =>
+            r.from_table.toLowerCase().includes(q) ||
+            r.from_column.toLowerCase().includes(q) ||
+            r.to_table.toLowerCase().includes(q) ||
+            r.to_column.toLowerCase().includes(q) ||
+            r.cross_filtering.toLowerCase().includes(q)
+        )
+      : report.relationships;
+  }, [report, q]);
+
+  const filteredDiagnostics = useMemo(() => {
+    if (!report) return [];
+    return q
+      ? report.diagnostics.filter(
+          (d) =>
+            d.category.toLowerCase().includes(q) ||
+            d.object.toLowerCase().includes(q) ||
+            d.message.toLowerCase().includes(q) ||
+            d.recommendation.toLowerCase().includes(q)
+        )
+      : report.diagnostics;
+  }, [report, q]);
 
   const copyCurrentTab = async () => {
     if (!report) return;
@@ -79,7 +120,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
         "Table\tRows\tColumns\tData\tDictionary\tHierarchy\tTotal\t% Model\tRI Violations",
         ...filteredTables.map(
           (t) =>
-            `${t.table_name}\t${t.row_count}\t${t.columns_count}\t${t.data_size_bytes}\t${t.dictionary_size_bytes}\t${t.hierarchy_size_bytes}\t${t.total_size_bytes}\t${t.pct_of_model}%\t${t.ri_violations}`
+            `${safeTsvCell(t.table_name)}\t${t.row_count}\t${t.columns_count}\t${t.data_size_bytes}\t${t.dictionary_size_bytes}\t${t.hierarchy_size_bytes}\t${t.total_size_bytes}\t${t.pct_of_model}%\t${t.ri_violations}`
         ),
       ];
     } else if (tab === "columns") {
@@ -87,32 +128,38 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
         "Table\tColumn\tType\tEncoding\tCardinality\tData\tDictionary\tHierarchy\tTotal\t% Table\t% Model\tIsAvailableInMDX",
         ...filteredColumns.map(
           (c) =>
-            `${c.table_name}\t${c.column_name}\t${c.data_type}\t${c.encoding}\t${c.cardinality}\t${c.data_size_bytes}\t${c.dictionary_size_bytes}\t${c.hierarchy_size_bytes}\t${c.total_size_bytes}\t${c.pct_of_table}%\t${c.pct_of_model}%\t${c.is_available_in_mdx}`
+            `${safeTsvCell(c.table_name)}\t${safeTsvCell(c.column_name)}\t${safeTsvCell(c.data_type)}\t${safeTsvCell(c.encoding)}\t${c.cardinality}\t${c.data_size_bytes}\t${c.dictionary_size_bytes}\t${c.hierarchy_size_bytes}\t${c.total_size_bytes}\t${c.pct_of_table}%\t${c.pct_of_model}%\t${c.is_available_in_mdx}`
         ),
       ];
     } else if (tab === "relationships") {
       lines = [
         "From\tTo\tActive\tCrossFilter\tFromCard\tToCard\tMissingKeys",
-        ...report.relationships.map(
+        ...filteredRelationships.map(
           (r) =>
-            `${r.from_table}[${r.from_column}]\t${r.to_table}[${r.to_column}]\t${r.is_active}\t${r.cross_filtering}\t${r.from_cardinality}\t${r.to_cardinality}\t${r.missing_keys}`
+            `${safeTsvCell(`${r.from_table}[${r.from_column}]`)}\t${safeTsvCell(`${r.to_table}[${r.to_column}]`)}\t${r.is_active}\t${safeTsvCell(r.cross_filtering)}\t${r.from_cardinality}\t${r.to_cardinality}\t${r.missing_keys}`
         ),
       ];
     } else {
       lines = [
         "Severity\tCategory\tObject\tMessage\tRecommendation",
-        ...report.diagnostics.map(
-          (d) => `${d.severity}\t${d.category}\t${d.object}\t${d.message}\t${d.recommendation}`
+        ...filteredDiagnostics.map(
+          (d) =>
+            `${safeTsvCell(d.severity)}\t${safeTsvCell(d.category)}\t${safeTsvCell(d.object)}\t${safeTsvCell(d.message)}\t${safeTsvCell(d.recommendation)}`
         ),
       ];
     }
-    await navigator.clipboard.writeText(lines.join("\n"));
-    onToast(`Copied ${lines.length - 1} rows to clipboard (TSV).`);
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      onToast(`Copied ${lines.length - 1} rows to clipboard (TSV).`);
+    } catch (e) {
+      onToast(`Clipboard copy failed: ${String(e)}`);
+    }
   };
 
   const handleExportVpax = async () => {
+    const safeBase = (database || profile.database || "model").replace(/[^a-zA-Z0-9._-]/g, "_");
     const dest = await save({
-      defaultPath: `${(database || profile.database || "model").replace(/\s+/g, "_")}.vpax`,
+      defaultPath: `${safeBase}.vpax`,
       filters: [{ name: "VertiPaq Analyzer Archive", extensions: ["vpax"] }],
     });
     if (dest) {
@@ -120,24 +167,51 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
     }
   };
 
+  const isRestMode = report && !report.summary.dmv_only && report.summary.total_size_bytes === 0;
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
-        className="modal-card"
-        style={{ width: "min(1080px, 94vw)", maxHeight: "88vh", display: "flex", flexDirection: "column" }}
+        className="modal dax-select-text"
+        style={{
+          width: "min(1120px, 94vw)",
+          height: "min(780px, 88vh)",
+          maxWidth: "94vw",
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+        }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-          <div>
-            <h3 style={{ margin: 0 }}>VertiPaq Analyzer — {database || profile.database || profile.name}</h3>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            marginBottom: 12,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="badge badge-power_bi">DAX</span>
+              <span>VertiPaq Analyzer — {database || profile.database || profile.name}</span>
+            </h3>
             {report && (
-              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-                Collected in {report.summary.collection_ms} ms ({report.summary.dmv_only ? "DMV-only fast scan" : "DMV + RI data stats"})
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                Collected in {report.summary.collection_ms} ms (
+                {isRestMode
+                  ? "Power BI REST INFO.VIEW.*() schema + rowcounts — XMLA capacity required for byte metrics"
+                  : report.summary.dmv_only
+                  ? "XMLA DMV-only fast scan"
+                  : "XMLA DMV + RI data stats"}
+                )
               </div>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 5 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={withDataStats}
@@ -145,59 +219,92 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
               />
               Include RI Data Stats
             </label>
-            <button className="btn" onClick={() => loadReport()} disabled={loading}>
+            <button className="btn" onClick={() => void loadReport()} disabled={loading}>
               <RefreshCw size={13} /> {loading ? "Scanning..." : "Refresh"}
             </button>
-            <button className="btn" onClick={copyCurrentTab} disabled={!report} title="Copy active table to clipboard (TSV)">
+            <button
+              className="btn"
+              onClick={() => void copyCurrentTab()}
+              disabled={!report}
+              title="Copy active tab rows to clipboard (TSV)"
+            >
               <Copy size={13} /> Copy TSV
             </button>
-            <button className="btn btn-primary" onClick={handleExportVpax} disabled={loading}>
+            <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
               <Download size={13} /> Export .vpax
             </button>
-            <button className="btn" onClick={onClose}>
-              <X size={14} />
+            <button className="btn btn-ghost" onClick={onClose} title="Close (Esc)">
+              <X size={15} />
             </button>
           </div>
         </div>
 
         {error && (
-          <div style={{ padding: 12, borderRadius: 6, background: "rgba(239,68,68,0.12)", color: "#ef4444", marginBottom: 10 }}>
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 6,
+              background: "rgba(239, 68, 68, 0.12)",
+              border: "1px solid rgba(239, 68, 68, 0.35)",
+              color: "var(--accent-red)",
+              fontSize: 12,
+              marginBottom: 10,
+            }}
+          >
             {error}
+          </div>
+        )}
+
+        {loading && !report && (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <RefreshCw size={22} />
+            <div>Scanning Semantic Model metadata &amp; VertiPaq storage structures...</div>
           </div>
         )}
 
         {report && (
           <>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 8, marginBottom: 12 }}>
-              <div className="plan-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Total Model Size</div>
-                <div style={{ fontSize: 18, fontWeight: 700, color: "#eab308" }}>
-                  {fmtMb(report.summary.total_size_bytes)}
+            <div className="vp-kpi-grid">
+              <div className="vp-kpi-card">
+                <div className="vp-kpi-label">Total Model Size</div>
+                <div className="vp-kpi-val" style={{ color: "var(--accent-power_bi)" }}>
+                  {isRestMode ? "XMLA req." : fmtMb(report.summary.total_size_bytes)}
                 </div>
               </div>
-              <div className="plan-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Tables / Columns</div>
-                <div style={{ fontSize: 16, fontWeight: 700 }}>
-                  {report.summary.table_count} / {report.summary.column_count}
+              <div className="vp-kpi-card">
+                <div className="vp-kpi-label">Tables / Columns</div>
+                <div className="vp-kpi-val">
+                  {report.summary.table_count.toLocaleString()} / {report.summary.column_count.toLocaleString()}
                 </div>
               </div>
-              <div className="plan-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Measures</div>
-                <div style={{ fontSize: 16, fontWeight: 700 }}>{report.summary.measure_count}</div>
+              <div className="vp-kpi-card">
+                <div className="vp-kpi-label">Measures</div>
+                <div className="vp-kpi-val">{report.summary.measure_count.toLocaleString()}</div>
               </div>
-              <div className="plan-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Max Table Rows</div>
-                <div style={{ fontSize: 16, fontWeight: 700 }}>
-                  {report.summary.max_table_rows.toLocaleString()}
-                </div>
+              <div className="vp-kpi-card">
+                <div className="vp-kpi-label">Max Table Rows</div>
+                <div className="vp-kpi-val">{report.summary.max_table_rows.toLocaleString()}</div>
               </div>
-              <div className="plan-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Diagnostics</div>
+              <div className="vp-kpi-card">
+                <div className="vp-kpi-label">Diagnostics</div>
                 <div
+                  className="vp-kpi-val"
                   style={{
-                    fontSize: 16,
-                    fontWeight: 700,
-                    color: report.diagnostics.length > 0 ? "#f59e0b" : "var(--accent-green)",
+                    color: report.diagnostics.some((d) =>
+                      ["high", "medium", "warning", "error"].includes(d.severity.toLowerCase())
+                    )
+                      ? "var(--dax-warn)"
+                      : "var(--accent-green)",
                   }}
                 >
                   {report.diagnostics.length} findings
@@ -205,29 +312,32 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
               </div>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
               {(["tables", "columns", "relationships", "diagnostics"] as const).map((t) => (
                 <button
                   key={t}
                   className={`output-tab ${tab === t ? "active" : ""}`}
                   onClick={() => setTab(t)}
                 >
-                  {t === "tables" && `Tables (${report.tables.length})`}
-                  {t === "columns" && `Columns (${report.columns.length})`}
-                  {t === "relationships" && `Relationships (${report.relationships.length})`}
-                  {t === "diagnostics" && `Diagnostics (${report.diagnostics.length})`}
+                  {t === "tables" && `Tables (${filteredTables.length})`}
+                  {t === "columns" && `Columns (${filteredColumns.length})`}
+                  {t === "relationships" && `Relationships (${filteredRelationships.length})`}
+                  {t === "diagnostics" && `Diagnostics (${filteredDiagnostics.length})`}
                 </button>
               ))}
               <input
                 className="text-input"
-                style={{ marginLeft: "auto", width: 220, height: 28 }}
-                placeholder="Filter table or column..."
+                style={{ marginLeft: "auto", width: 240, height: 28 }}
+                placeholder="Filter tables, columns, diagnostics..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
 
-            <div style={{ flex: 1, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6 }}>
+            <div
+              className="grid-wrap"
+              style={{ flex: 1, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6 }}
+            >
               {tab === "tables" && (
                 <table className="data-grid" style={{ width: "100%" }}>
                   <thead>
@@ -240,6 +350,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                       <th>Hierarchy</th>
                       <th>Total Size</th>
                       <th>% Model</th>
+                      <th>RI Violations</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -252,7 +363,32 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                         <td>{fmtMb(t.dictionary_size_bytes)}</td>
                         <td>{fmtMb(t.hierarchy_size_bytes)}</td>
                         <td style={{ fontWeight: 700 }}>{fmtMb(t.total_size_bytes)}</td>
-                        <td>{t.pct_of_model.toFixed(1)}%</td>
+                        <td>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <div
+                              style={{
+                                width: 44,
+                                height: 6,
+                                borderRadius: 3,
+                                background: "var(--border)",
+                                overflow: "hidden",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${Math.min(100, Math.max(2, t.pct_of_model))}%`,
+                                  height: "100%",
+                                  background: "var(--accent-power_bi)",
+                                }}
+                              />
+                            </div>
+                            <span>{t.pct_of_model.toFixed(1)}%</span>
+                          </div>
+                        </td>
+                        <td style={{ color: t.ri_violations > 0 ? "var(--accent-red)" : undefined }}>
+                          {t.ri_violations}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -260,38 +396,75 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
               )}
 
               {tab === "columns" && (
-                <table className="data-grid" style={{ width: "100%" }}>
-                  <thead>
-                    <tr>
-                      <th>Table</th>
-                      <th>Column</th>
-                      <th>Type</th>
-                      <th>Encoding</th>
-                      <th>Cardinality</th>
-                      <th>Data</th>
-                      <th>Dict</th>
-                      <th>Hier</th>
-                      <th>Total</th>
-                      <th>% Model</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredColumns.slice(0, 500).map((c) => (
-                      <tr key={`${c.table_name}.${c.column_name}`}>
-                        <td>{c.table_name}</td>
-                        <td style={{ fontWeight: 600 }}>{c.column_name}</td>
-                        <td>{c.data_type}</td>
-                        <td>{c.encoding}</td>
-                        <td>{c.cardinality.toLocaleString()}</td>
-                        <td>{fmtMb(c.data_size_bytes)}</td>
-                        <td>{fmtMb(c.dictionary_size_bytes)}</td>
-                        <td>{fmtMb(c.hierarchy_size_bytes)}</td>
-                        <td style={{ fontWeight: 700 }}>{fmtMb(c.total_size_bytes)}</td>
-                        <td>{c.pct_of_model.toFixed(1)}%</td>
+                <>
+                  {filteredColumns.length > 500 && (
+                    <div
+                      style={{
+                        padding: "6px 10px",
+                        fontSize: 11,
+                        color: "var(--text-secondary)",
+                        background: "var(--bg-elevated)",
+                        borderBottom: "1px solid var(--border)",
+                      }}
+                    >
+                      Showing top 500 of {filteredColumns.length.toLocaleString()} columns (use filter or Copy TSV / Export .vpax for all columns).
+                    </div>
+                  )}
+                  <table className="data-grid" style={{ width: "100%" }}>
+                    <thead>
+                      <tr>
+                        <th>Table</th>
+                        <th>Column</th>
+                        <th>Type</th>
+                        <th>Encoding</th>
+                        <th>Cardinality</th>
+                        <th>Data</th>
+                        <th>Dict</th>
+                        <th>Hier</th>
+                        <th>Total</th>
+                        <th>% Model</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {filteredColumns.slice(0, 500).map((c) => (
+                        <tr key={`${c.table_name}.${c.column_name}`}>
+                          <td>{c.table_name}</td>
+                          <td style={{ fontWeight: 600 }}>{c.column_name}</td>
+                          <td>{c.data_type}</td>
+                          <td>{c.encoding}</td>
+                          <td>{c.cardinality.toLocaleString()}</td>
+                          <td>{fmtMb(c.data_size_bytes)}</td>
+                          <td>{fmtMb(c.dictionary_size_bytes)}</td>
+                          <td>{fmtMb(c.hierarchy_size_bytes)}</td>
+                          <td style={{ fontWeight: 700 }}>{fmtMb(c.total_size_bytes)}</td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <div
+                                style={{
+                                  width: 40,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  background: "var(--border)",
+                                  overflow: "hidden",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, c.pct_of_model))}%`,
+                                    height: "100%",
+                                    background: "var(--accent-power_bi)",
+                                  }}
+                                />
+                              </div>
+                              <span>{c.pct_of_model.toFixed(1)}%</span>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
               )}
 
               {tab === "relationships" && (
@@ -308,17 +481,28 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
                     </tr>
                   </thead>
                   <tbody>
-                    {report.relationships.map((r) => (
-                      <tr key={r.name}>
-                        <td>{r.from_table}[{r.from_column}]</td>
-                        <td>{r.to_table}[{r.to_column}]</td>
+                    {filteredRelationships.map((r, idx) => (
+                      <tr key={`${r.name || idx}-${r.from_table}-${r.from_column}-${r.to_table}-${r.to_column}`}>
+                        <td>
+                          {r.from_table}[{r.from_column}]
+                        </td>
+                        <td>
+                          {r.to_table}[{r.to_column}]
+                        </td>
                         <td>{r.is_active ? "Yes" : "Inactive"}</td>
-                        <td style={{ color: r.cross_filtering === "BothDirections" ? "#f59e0b" : undefined }}>
+                        <td
+                          style={{
+                            color: r.cross_filtering === "BothDirections" ? "var(--dax-warn)" : undefined,
+                            fontWeight: r.cross_filtering === "BothDirections" ? 600 : undefined,
+                          }}
+                        >
                           {r.cross_filtering}
                         </td>
                         <td>{r.from_cardinality.toLocaleString()}</td>
                         <td>{r.to_cardinality.toLocaleString()}</td>
-                        <td style={{ color: r.missing_keys > 0 ? "#ef4444" : undefined }}>{r.missing_keys}</td>
+                        <td style={{ color: r.missing_keys > 0 ? "var(--accent-red)" : undefined }}>
+                          {r.missing_keys}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -327,29 +511,46 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
 
               {tab === "diagnostics" && (
                 <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                  {report.diagnostics.length === 0 && (
-                    <div style={{ color: "var(--accent-green)" }}>No major VertiPaq bloat issues detected.</div>
+                  {filteredDiagnostics.length === 0 && (
+                    <div style={{ color: "var(--accent-green)" }}>No matching VertiPaq diagnostics found.</div>
                   )}
-                  {report.diagnostics.map((d, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: 10,
-                        borderRadius: 6,
-                        border: "1px solid var(--border)",
-                        background: d.severity === "high" ? "rgba(239,68,68,0.08)" : "rgba(245,158,11,0.08)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
-                        <AlertTriangle size={14} color={d.severity === "high" ? "#ef4444" : "#f59e0b"} />
-                        <span>[{d.severity.toUpperCase()}] {d.category}: {d.object}</span>
+                  {filteredDiagnostics.map((d, idx) => {
+                    const isHigh = d.severity === "high";
+                    const isInfo = d.severity === "info";
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          padding: "10px 12px",
+                          borderRadius: 6,
+                          border: "1px solid var(--border)",
+                          background: isHigh
+                            ? "rgba(239, 68, 68, 0.08)"
+                            : isInfo
+                            ? "rgba(56, 189, 248, 0.08)"
+                            : "rgba(245, 158, 11, 0.08)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
+                          {isInfo ? (
+                            <Info size={14} color="var(--dax-fe)" />
+                          ) : (
+                            <AlertTriangle
+                              size={14}
+                              color={isHigh ? "var(--accent-red)" : "var(--dax-warn)"}
+                            />
+                          )}
+                          <span>
+                            [{d.severity.toUpperCase()}] {d.category}: {d.object}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, marginTop: 4 }}>{d.message}</div>
+                        <div style={{ fontSize: 12, marginTop: 4, color: "var(--text-secondary)" }}>
+                          <strong>Fix:</strong> {d.recommendation}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 12, marginTop: 4 }}>{d.message}</div>
-                      <div style={{ fontSize: 12, marginTop: 4, color: "var(--text-secondary)" }}>
-                        <strong>Fix:</strong> {d.recommendation}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

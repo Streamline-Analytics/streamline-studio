@@ -49,6 +49,7 @@ const UPPER_KEYWORDS: &[&str] = &[
 
 /// Format a DAX query or measure expression offline with consistent indentation & casing.
 pub fn format_dax(input: &str) -> String {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let tokens = tokenize_dax(input);
     if tokens.is_empty() {
         return String::new();
@@ -135,6 +136,16 @@ pub fn format_dax(input: &str) -> String {
 
         match tok.kind {
             TokenKind::LParen => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                } else if matches!(prev_kind, Some(TokenKind::Word)) {
+                    if let Some(prev_tok) = i.checked_sub(1).and_then(|idx| tokens.get(idx)) {
+                        let pu = prev_tok.text.to_ascii_uppercase();
+                        if matches!(pu.as_str(), "AND" | "OR" | "IN" | "NOT" | "RETURN" | "BY" | "AT") {
+                            out.push(' ');
+                        }
+                    }
+                }
                 let multiline = should_break_paren(&tokens, i);
                 out.push('(');
                 paren_stack.push(multiline);
@@ -173,16 +184,23 @@ pub fn format_dax(input: &str) -> String {
             }
             TokenKind::Operator => {
                 let text = tok.text.as_str();
+                let is_unary = matches!(text, "-" | "+")
+                    && matches!(
+                        prev_kind,
+                        None | Some(TokenKind::LParen) | Some(TokenKind::Comma) | Some(TokenKind::Operator)
+                    );
                 if at_line_start {
                     push_indent(&mut out, indent);
-                } else if text != "." {
+                } else if text != "."
+                    && !matches!(
+                        prev_kind,
+                        Some(TokenKind::LParen) | Some(TokenKind::Comma) | Some(TokenKind::Operator)
+                    )
+                {
                     out.push(' ');
                 }
                 out.push_str(text);
-                if text == "=" {
-                    // Check if RHS is complex or VAR assignment
-                    out.push(' ');
-                } else if text != "." {
+                if !is_unary && text != "." {
                     out.push(' ');
                 }
                 at_line_start = false;
@@ -289,6 +307,13 @@ fn should_break_paren(tokens: &[Token], lparen_idx: usize) -> bool {
             TokenKind::Comma if depth == 0 => {
                 commas += 1;
             }
+            TokenKind::LineComment | TokenKind::BlockComment => return true,
+            TokenKind::Word
+                if tok.text.eq_ignore_ascii_case("VAR")
+                    || tok.text.eq_ignore_ascii_case("RETURN") =>
+            {
+                return true;
+            }
             _ => {}
         }
         total_chars += tok.text.len() + 1;
@@ -300,7 +325,7 @@ fn should_break_paren(tokens: &[Token], lparen_idx: usize) -> bool {
 }
 
 fn push_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
+    for _ in 0..level.min(32) {
         out.push_str("    ");
     }
 }

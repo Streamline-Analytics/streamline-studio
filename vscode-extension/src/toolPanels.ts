@@ -416,21 +416,60 @@ export async function openVertiPaqPanel(
     disposed = true;
   });
 
+  const showLoading = (msg = "Running VertiPaq Analyzer...") => {
+    const nonce = crypto.randomBytes(16).toString("hex");
+    panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
+      ${baseStyle(nonce)}
+    </head><body>
+      <div class="hdr"><h2>VertiPaq Analyzer: ${escapeHtml(database || conn.database || conn.name)}</h2></div>
+      <div class="muted">${escapeHtml(msg)}</div>
+    </body></html>`;
+  };
+
+  const showError = (errMsg: string) => {
+    const nonce = crypto.randomBytes(16).toString("hex");
+    panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+      ${baseStyle(nonce, ".err-box { padding: 10px 12px; border: 1px solid var(--vscode-errorForeground); border-radius: 6px; color: var(--vscode-errorForeground); margin-bottom: 10px; }")}
+    </head><body>
+      <div class="hdr">
+        <h2>VertiPaq Analyzer: ${escapeHtml(database || conn.database || conn.name)}</h2>
+        <span class="spacer"></span>
+        <button class="btn" id="retryBtn">Retry</button>
+      </div>
+      <div class="err-box">${escapeHtml(errMsg)}</div>
+      <script nonce="${nonce}">
+        const vscode = acquireVsCodeApi();
+        document.getElementById("retryBtn").addEventListener("click", () => vscode.postMessage({ type: "refresh" }));
+      </script>
+    </body></html>`;
+  };
+
   const render = async (withDataStats = false, exportPath?: string) => {
-    const rep = await rpc.call<VertiPaqReport>("dax_vertipaq", {
-      profile: conn,
-      database: database || conn.database || "",
-      withDataStats,
-      exportVpaxPath: exportPath || "",
-    });
+    showLoading(exportPath ? "Exporting .vpax archive..." : "Collecting VertiPaq DMV / INFO.VIEW metrics...");
+    let rep: VertiPaqReport;
+    try {
+      rep = await rpc.call<VertiPaqReport>("dax_vertipaq", {
+        profile: conn,
+        database: database || conn.database || "",
+        withDataStats,
+        exportVpaxPath: exportPath || "",
+      });
+    } catch (err) {
+      if (!disposed) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    }
     if (disposed) return;
     lastReport = rep;
-    const nonce = crypto.randomBytes(16).toString("base64");
+    const nonce = crypto.randomBytes(16).toString("hex");
 
     const tableRows = rep.tables
       .map(
         (t) =>
-          `<tr><td><strong>${escapeHtml(t.table_name)}</strong></td><td>${t.row_count.toLocaleString()}</td><td>${t.columns_count}</td><td>${fmtBytesMb(t.data_size_bytes)}</td><td>${fmtBytesMb(t.dictionary_size_bytes)}</td><td>${fmtBytesMb(t.hierarchy_size_bytes)}</td><td><strong>${fmtBytesMb(t.total_size_bytes)}</strong></td><td>${t.pct_of_model.toFixed(1)}%</td></tr>`
+          `<tr><td><strong>${escapeHtml(t.table_name)}</strong></td><td>${t.row_count.toLocaleString()}</td><td>${t.columns_count}</td><td>${fmtBytesMb(t.data_size_bytes)}</td><td>${fmtBytesMb(t.dictionary_size_bytes)}</td><td>${fmtBytesMb(t.hierarchy_size_bytes)}</td><td><strong>${fmtBytesMb(t.total_size_bytes)}</strong></td><td>${t.pct_of_model.toFixed(1)}%</td><td>${t.ri_violations > 0 ? t.ri_violations.toLocaleString() : "0"}</td></tr>`
       )
       .join("");
 
@@ -439,6 +478,13 @@ export async function openVertiPaqPanel(
       .map(
         (c) =>
           `<tr><td>${escapeHtml(c.table_name)}</td><td><strong>${escapeHtml(c.column_name)}</strong></td><td>${escapeHtml(c.data_type)}</td><td>${escapeHtml(c.encoding)}</td><td>${c.cardinality.toLocaleString()}</td><td><strong>${fmtBytesMb(c.total_size_bytes)}</strong></td><td>${c.pct_of_model.toFixed(1)}%</td></tr>`
+      )
+      .join("");
+
+    const relRows = rep.relationships
+      .map(
+        (r) =>
+          `<tr><td>${escapeHtml(r.from_table)}.${escapeHtml(r.from_column)}</td><td>${escapeHtml(r.to_table)}.${escapeHtml(r.to_column)}</td><td>${r.is_active ? "Active" : "Inactive"}</td><td>${escapeHtml(r.cross_filtering)}</td><td>${r.from_cardinality.toLocaleString()} → ${r.to_cardinality.toLocaleString()}</td><td>${r.missing_keys > 0 ? r.missing_keys.toLocaleString() : "0"}</td></tr>`
       )
       .join("");
 
@@ -454,6 +500,7 @@ export async function openVertiPaqPanel(
       .diag-msg { margin-top: 3px; }
       .sec-gap { margin-top: 16px; }
       .mb-12 { margin-bottom: 12px; }
+      .pro-note { padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; margin-bottom: 12px; font-size: 12px; }
     `;
 
     panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
@@ -462,20 +509,31 @@ export async function openVertiPaqPanel(
     </head><body>
       <div class="hdr">
         <h2>VertiPaq Analyzer: ${escapeHtml(rep.summary.model_name)}</h2>
-        <span class="pill">${fmtBytesMb(rep.summary.total_size_bytes)}</span>
-        <span class="pill">${rep.summary.table_count} tables · ${rep.summary.column_count} cols · ${rep.summary.measure_count} measures</span>
+        <span class="pill">${!rep.summary.dmv_only && rep.summary.total_size_bytes === 0 ? "REST Metadata" : fmtBytesMb(rep.summary.total_size_bytes)}</span>
+        <span class="pill">${rep.summary.table_count} tables · ${rep.summary.column_count} cols · ${rep.summary.measure_count} measures · ${rep.summary.relationship_count} rels</span>
         <span class="pill">${rep.summary.collection_ms} ms</span>
         <span class="spacer"></span>
         <button class="btn" id="copyTsvBtn">Copy TSV</button>
         <button class="btn" id="exportVpaxBtn">Export .vpax</button>
         <button class="btn" id="refreshBtn">Refresh</button>
       </div>
+      ${
+        !rep.summary.dmv_only && rep.summary.total_size_bytes === 0
+          ? `<div class="pro-note"><strong>Power BI REST Metadata Mode (Pro / Non-XMLA):</strong> Tables, columns, measures, relationships, and schema diagnostics loaded via <code>INFO.VIEW.*()</code>. Memory byte sizes require Fabric / Premium / PPU XMLA or Local Power BI Desktop.</div>`
+          : ""
+      }
       <h3>Diagnostics (${rep.diagnostics.length})</h3>
       ${diagRows || `<div class="muted mb-12">No major VertiPaq bloat warnings detected.</div>`}
       <h3>Tables (${rep.tables.length})</h3>
-      <table><thead><tr><th>Table</th><th>Rows</th><th>Cols</th><th>Data</th><th>Dict</th><th>Hier</th><th>Total</th><th>% Model</th></tr></thead><tbody>${tableRows}</tbody></table>
+      <table><thead><tr><th>Table</th><th>Rows</th><th>Cols</th><th>Data</th><th>Dict</th><th>Hier</th><th>Total</th><th>% Model</th><th>RI Viol.</th></tr></thead><tbody>${tableRows}</tbody></table>
       <h3 class="sec-gap">Top Columns (${Math.min(rep.columns.length, 300)} / ${rep.columns.length})</h3>
       <table><thead><tr><th>Table</th><th>Column</th><th>Type</th><th>Encoding</th><th>Cardinality</th><th>Total</th><th>% Model</th></tr></thead><tbody>${colRows}</tbody></table>
+      <h3 class="sec-gap">Relationships (${rep.relationships.length})</h3>
+      ${
+        rep.relationships.length > 0
+          ? `<table><thead><tr><th>From</th><th>To</th><th>State</th><th>Cross-Filter</th><th>Cardinality</th><th>Missing Keys</th></tr></thead><tbody>${relRows}</tbody></table>`
+          : `<div class="muted">No relationships reported.</div>`
+      }
       <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
         document.getElementById("refreshBtn").addEventListener("click", () => vscode.postMessage({ type: "refresh" }));
@@ -528,7 +586,7 @@ export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
     vscode.ViewColumn.Beside,
     { enableScripts: false, localResourceRoots: [] }
   );
-  const nonce = crypto.randomBytes(16).toString("base64");
+  const nonce = crypto.randomBytes(16).toString("hex");
   const renderRow = (label: string, s: BenchmarkReport["cold_stats"]) =>
     s
       ? `<tr><td><strong>${label}</strong></td><td>${s.count}</td><td>${s.min_ms} ms</td><td><strong>${s.median_ms.toFixed(1)} ms</strong></td><td>${s.p95_ms.toFixed(1)} ms</td><td>${s.max_ms} ms</td><td>${s.avg_fe_ms != null ? `${s.avg_fe_ms.toFixed(1)} ms` : "—"}</td><td>${s.avg_se_ms != null ? `${s.avg_se_ms.toFixed(1)} ms` : "—"}</td><td>${s.avg_dq_ms != null ? `${s.avg_dq_ms.toFixed(1)} ms` : "—"}</td><td>${s.callback_data_id_runs}</td></tr>`

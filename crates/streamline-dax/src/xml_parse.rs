@@ -87,14 +87,18 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
 
     let mut session_id: Option<String> = None;
     let mut fault_parts: Vec<String> = Vec::new();
+    let mut in_fault = false;
     let mut in_fault_string = false;
     let mut in_detail_message = false;
+    let mut fault_buf = String::new();
+    let mut total_cells_materialized: usize = 0;
+    const MAX_TOTAL_CELLS: usize = 2_000_000;
 
     // Schema & Rowset tracking (handles multiple <root> result sets cleanly)
     let mut result_sets: Vec<DaxResultSet> = Vec::new();
     let mut in_root = false;
     let mut in_schema = false;
-    let mut in_row_complex_type = false;
+    let mut row_complex_depth: usize = 0;
 
     let mut schema_cols: Vec<(String, DaxColumn)> = Vec::new(); // (raw_xml_name, DaxColumn)
     let mut col_index: HashMap<String, usize> = HashMap::new();
@@ -116,7 +120,30 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                 let name_bytes = e.name().as_ref().to_vec();
                 let lname = local_name(&name_bytes);
 
+                // Dispatch `in_row` FIRST so column names like `root`, `row`, `Error`, `faultstring` never break parsing!
+                if in_row {
+                    row_depth += 1;
+                    if row_depth == 1 {
+                        let is_nil = e.attributes().flatten().any(|a| {
+                            local_name(a.key.as_ref()) == b"nil"
+                                && a.unescape_value()
+                                    .map(|v| v.eq_ignore_ascii_case("true"))
+                                    .unwrap_or(false)
+                        });
+                        if !is_nil {
+                            let raw_tag = String::from_utf8_lossy(lname).to_string();
+                            active_col_raw = Some(raw_tag);
+                            active_col_buf.clear();
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+
                 match lname {
+                    b"Fault" => {
+                        in_fault = true;
+                    }
                     b"Session" => {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()).eq_ignore_ascii_case(b"SessionId") {
@@ -129,8 +156,9 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                             }
                         }
                     }
-                    b"faultstring" => {
+                    b"faultstring" if in_fault => {
                         in_fault_string = true;
+                        fault_buf.clear();
                     }
                     b"Error" => {
                         for attr in e.attributes().flatten() {
@@ -144,8 +172,9 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                             }
                         }
                     }
-                    b"Message" if !in_row => {
+                    b"Message" if in_fault => {
                         in_detail_message = true;
+                        fault_buf.clear();
                     }
                     b"root" => {
                         in_root = true;
@@ -159,17 +188,21 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                         in_schema = true;
                     }
                     b"complexType" if in_schema => {
-                        for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"name" {
-                                if let Ok(v) = attr.unescape_value() {
-                                    if v.eq_ignore_ascii_case("row") {
-                                        in_row_complex_type = true;
+                        if row_complex_depth > 0 {
+                            row_complex_depth += 1;
+                        } else {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"name" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        if v.eq_ignore_ascii_case("row") {
+                                            row_complex_depth = 1;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    b"element" if in_row_complex_type => {
+                    b"element" if row_complex_depth == 1 => {
                         register_schema_element(&e, &mut schema_cols, &mut col_index);
                     }
                     b"row" if in_root && !in_schema => {
@@ -177,20 +210,28 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                         row_depth = 0;
                         current_row_map.clear();
                     }
-                    _ if in_row => {
-                        row_depth += 1;
-                        if row_depth == 1 {
-                            let raw_tag = String::from_utf8_lossy(lname).to_string();
-                            active_col_raw = Some(raw_tag);
-                            active_col_buf.clear();
-                        }
-                    }
                     _ => {}
                 }
             }
             Ok(Event::Empty(e)) => {
                 let name_bytes = e.name().as_ref().to_vec();
                 let lname = local_name(&name_bytes);
+                if in_row {
+                    if row_depth == 0 {
+                        let is_nil = e.attributes().flatten().any(|a| {
+                            local_name(a.key.as_ref()) == b"nil"
+                                && a.unescape_value()
+                                    .map(|v| v.eq_ignore_ascii_case("true"))
+                                    .unwrap_or(false)
+                        });
+                        if !is_nil {
+                            let raw_tag = String::from_utf8_lossy(lname).to_string();
+                            current_row_map.insert(raw_tag, String::new());
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
                 match lname {
                     b"Session" => {
                         for attr in e.attributes().flatten() {
@@ -216,13 +257,14 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                             }
                         }
                     }
-                    b"element" if in_row_complex_type => {
+                    b"element" if row_complex_depth == 1 => {
                         register_schema_element(&e, &mut schema_cols, &mut col_index);
                     }
                     b"row" if in_root && !in_schema => {
-                        // Empty row (all NULL values)
                         total_rows_read += 1;
-                        if current_rows.len() < max_rows {
+                        let next_cells = total_cells_materialized.saturating_add(schema_cols.len().max(1));
+                        if current_rows.len() < max_rows && next_cells <= MAX_TOTAL_CELLS {
+                            total_cells_materialized = next_cells;
                             current_rows.push(vec![None; schema_cols.len()]);
                         } else {
                             truncated = true;
@@ -232,38 +274,63 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                 }
             }
             Ok(Event::Text(t)) => {
-                if let Ok(txt) = t.unescape() {
-                    if in_fault_string || in_detail_message {
-                        let s = txt.trim().to_string();
-                        if !s.is_empty() && !fault_parts.contains(&s) {
-                            fault_parts.push(s);
-                        }
-                    } else if active_col_raw.is_some() && row_depth == 1 && active_col_buf.len() < 4 * 1024 * 1024 {
-                        active_col_buf.push_str(&txt);
+                let txt = t
+                    .unescape()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).into_owned());
+                if in_fault_string || in_detail_message {
+                    if fault_buf.len() < 16_384 {
+                        fault_buf.push_str(&txt);
+                    }
+                } else if active_col_raw.is_some() && row_depth == 1 {
+                    let rem = (4 * 1024 * 1024usize).saturating_sub(active_col_buf.len());
+                    if rem > 0 {
+                        let slice = if txt.len() <= rem {
+                            txt.as_str()
+                        } else {
+                            let mut end = rem;
+                            while end > 0 && !txt.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &txt[..end]
+                        };
+                        active_col_buf.push_str(slice);
                     }
                 }
             }
             Ok(Event::CData(c)) => {
                 let txt = String::from_utf8_lossy(c.as_ref());
-                if active_col_raw.is_some() && row_depth == 1 {
-                    active_col_buf.push_str(&txt);
+                if in_fault_string || in_detail_message {
+                    if fault_buf.len() < 16_384 {
+                        fault_buf.push_str(&txt);
+                    }
+                } else if active_col_raw.is_some() && row_depth == 1 {
+                    let rem = (4 * 1024 * 1024usize).saturating_sub(active_col_buf.len());
+                    if rem > 0 {
+                        let slice = if txt.len() <= rem {
+                            txt.as_ref()
+                        } else {
+                            let mut end = rem;
+                            while end > 0 && !txt.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &txt[..end]
+                        };
+                        active_col_buf.push_str(slice);
+                    }
                 }
             }
             Ok(Event::End(e)) => {
                 let name_bytes = e.name().as_ref().to_vec();
                 let lname = local_name(&name_bytes);
 
-                match lname {
-                    b"faultstring" => in_fault_string = false,
-                    b"Message" => in_detail_message = false,
-                    b"complexType" if in_row_complex_type => in_row_complex_type = false,
-                    b"schema" if in_schema => in_schema = false,
-                    b"row" if in_row && row_depth == 0 => {
+                if in_row {
+                    if lname == b"row" && row_depth == 0 {
                         in_row = false;
                         total_rows_read += 1;
 
-                        // Ensure any ad-hoc column not declared in XSD is still captured (bounded to 4096 cols)
-                        if current_rows.len() < max_rows {
+                        let next_cells = total_cells_materialized.saturating_add(schema_cols.len().max(current_row_map.len()).max(1));
+                        if current_rows.len() < max_rows && next_cells <= MAX_TOTAL_CELLS {
                             for raw_k in current_row_map.keys() {
                                 if !col_index.contains_key(raw_k) && schema_cols.len() < 4096 {
                                     let idx = schema_cols.len();
@@ -281,6 +348,7 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                                     }
                                 }
                             }
+                            total_cells_materialized = total_cells_materialized.saturating_add(schema_cols.len().max(1));
                             let mut row_vec = vec![None; schema_cols.len()];
                             for (raw_k, val) in current_row_map.drain() {
                                 if let Some(&idx) = col_index.get(&raw_k) {
@@ -292,6 +360,42 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                             truncated = true;
                             current_row_map.clear();
                         }
+                    } else {
+                        if row_depth == 1 {
+                            if let Some(raw_col) = active_col_raw.take() {
+                                current_row_map.insert(raw_col, std::mem::take(&mut active_col_buf));
+                            }
+                        }
+                        row_depth = row_depth.saturating_sub(1);
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                match lname {
+                    b"Fault" => in_fault = false,
+                    b"faultstring" if in_fault_string => {
+                        in_fault_string = false;
+                        let s = fault_buf.trim().to_string();
+                        if !s.is_empty() && !fault_parts.contains(&s) {
+                            fault_parts.push(s);
+                        }
+                        fault_buf.clear();
+                    }
+                    b"Message" if in_detail_message => {
+                        in_detail_message = false;
+                        let s = fault_buf.trim().to_string();
+                        if !s.is_empty() && !fault_parts.contains(&s) {
+                            fault_parts.push(s);
+                        }
+                        fault_buf.clear();
+                    }
+                    b"complexType" if row_complex_depth > 0 => {
+                        row_complex_depth -= 1;
+                    }
+                    b"schema" if in_schema => {
+                        in_schema = false;
+                        row_complex_depth = 0;
                     }
                     b"root" if in_root => {
                         in_root = false;
@@ -306,14 +410,6 @@ pub fn parse_xmla_soap_response(xml: &str, max_rows: usize) -> Result<ParsedXmla
                                 total_rows_read,
                             });
                         }
-                    }
-                    _ if in_row => {
-                        if row_depth == 1 {
-                            if let Some(raw_col) = active_col_raw.take() {
-                                current_row_map.insert(raw_col, std::mem::take(&mut active_col_buf));
-                            }
-                        }
-                        row_depth = row_depth.saturating_sub(1);
                     }
                     _ => {}
                 }
@@ -359,7 +455,7 @@ fn register_schema_element(
         }
     }
 
-    if !raw_name.is_empty() && !col_index.contains_key(&raw_name) {
+    if !raw_name.is_empty() && !col_index.contains_key(&raw_name) && schema_cols.len() < 4096 {
         let display_name = if !sql_field.is_empty() {
             sql_field
         } else {

@@ -220,6 +220,13 @@ fn build_ephemeral_profile(
 
     if let Some(conn) = conn_opt {
         let mut p = find_conn(conn)?;
+        if p.engine != EngineKind::PowerBi {
+            return Err(format!(
+                "Connection '{}' uses engine '{}', not 'power_bi'. Refused to route non-Power BI credentials to Power BI/XMLA.",
+                p.name,
+                p.engine.as_str()
+            ));
+        }
         if let Some(m) = model_opt {
             if !m.trim().is_empty() {
                 p.database = m.trim().to_string();
@@ -237,6 +244,21 @@ fn build_ephemeral_profile(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Provide either --conn <saved_connection> or --workspace <name_or_id> (or --local-port <port>).".to_string())?;
+
+    // Prevent loopback SSRF bypass via workspace="127.0.0.1:<port>" / "localhost:<port>"
+    let ws_low = ws.to_ascii_lowercase();
+    if ws_low == "localhost"
+        || ws_low.starts_with("localhost:")
+        || ws_low == "127.0.0.1"
+        || ws_low.starts_with("127.0.0.1:")
+        || ws_low.starts_with("[::1]")
+        || ws_low.starts_with("::1")
+    {
+        return Err(
+            "Loopback targets are not permitted in --workspace. Use --local-port <port> for local Power BI Desktop."
+                .to_string(),
+        );
+    }
 
     let env_token = std::env::var("STREAMLINE_POWERBI_TOKEN").unwrap_or_default();
     let (auth_mode, access_token) = if !env_token.trim().is_empty() {
@@ -652,13 +674,10 @@ fn load_query_group(path: &PathBuf) -> Result<Vec<QueryGroupItem>, String> {
     }
 
     if root_meta.is_dir() {
-        let mut items = Vec::new();
+        let mut candidate_paths = Vec::new();
         let entries = std::fs::read_dir(path)
             .map_err(|e| format!("Failed reading directory {:?}: {}", path, e))?;
         for entry in entries.flatten() {
-            if items.len() >= MAX_GROUP_FILES {
-                break;
-            }
             let p = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
@@ -671,17 +690,28 @@ fn load_query_group(path: &PathBuf) -> Result<Vec<QueryGroupItem>, String> {
                 .map(|e| e.eq_ignore_ascii_case("dax"))
                 .unwrap_or(false)
             {
-                let name = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("query")
-                    .to_string();
-                let query = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("Failed reading {:?}: {}", p, e))?;
-                items.push(QueryGroupItem { name, query });
+                candidate_paths.push(p);
             }
         }
-        items.sort_by(|a, b| a.name.cmp(&b.name));
+        candidate_paths.sort();
+        if candidate_paths.len() > MAX_GROUP_FILES {
+            return Err(format!(
+                "Query-group directory contains {} .dax files (max {}).",
+                candidate_paths.len(),
+                MAX_GROUP_FILES
+            ));
+        }
+        let mut items = Vec::with_capacity(candidate_paths.len());
+        for p in candidate_paths {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("query")
+                .to_string();
+            let query = std::fs::read_to_string(&p)
+                .map_err(|e| format!("Failed reading {:?}: {}", p, e))?;
+            items.push(QueryGroupItem { name, query });
+        }
         if items.is_empty() {
             return Err(format!("No .dax files found in {:?}", path));
         }
@@ -693,8 +723,16 @@ fn load_query_group(path: &PathBuf) -> Result<Vec<QueryGroupItem>, String> {
     }
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed reading query-group JSON {:?}: {}", path, e))?;
-    serde_json::from_str::<Vec<QueryGroupItem>>(&raw)
-        .map_err(|e| format!("Invalid query-group JSON (expected array of {{name, query}}): {}", e))
+    let items = serde_json::from_str::<Vec<QueryGroupItem>>(&raw)
+        .map_err(|e| format!("Invalid query-group JSON (expected array of {{name, query}}): {}", e))?;
+    if items.len() > MAX_GROUP_FILES {
+        return Err(format!(
+            "Query-group JSON contains {} queries (max {}).",
+            items.len(),
+            MAX_GROUP_FILES
+        ));
+    }
+    Ok(items)
 }
 
 // ---------------- MCP Tools Schema & Dispatch ----------------
@@ -986,9 +1024,20 @@ pub async fn try_handle_dax_rpc(
     params: &Value,
     hydrate_profile: fn(&Value) -> Result<ConnectionProfile, String>,
 ) -> Option<Result<Value, String>> {
+    let require_pbi = |params: &Value| -> Result<ConnectionProfile, String> {
+        let p = hydrate_profile(params)?;
+        if p.engine != EngineKind::PowerBi {
+            return Err(format!(
+                "RPC method '{}' requires a 'power_bi' connection (got '{}').",
+                method,
+                p.engine.as_str()
+            ));
+        }
+        Ok(p)
+    };
     match method {
         "dax_vertipaq" => Some(async {
-            let p = hydrate_profile(params)?;
+            let p = require_pbi(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let with_data_stats = params
                 .get("withDataStats")
@@ -999,6 +1048,9 @@ pub async fn try_handle_dax_rpc(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from);
+            if let Some(ref ep) = export_path {
+                streamline_dax::safety::validate_vpax_output_path(ep)?;
+            }
             let opts = VertiPaqOptions {
                 read_stats_from_data: with_data_stats,
                 stats_column_batch_size: 25,
@@ -1009,7 +1061,7 @@ pub async fn try_handle_dax_rpc(
         }
         .await),
         "dax_benchmark" => Some(async {
-            let p = hydrate_profile(params)?;
+            let p = require_pbi(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let dax = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let qname = params.get("queryName").and_then(|v| v.as_str()).unwrap_or("Query");
@@ -1027,7 +1079,7 @@ pub async fn try_handle_dax_rpc(
         }
         .await),
         "dax_schema" => Some(async {
-            let p = hydrate_profile(params)?;
+            let p = require_pbi(params)?;
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             let schema = powerbi::load_schema(&p, db).await?;
             serde_json::to_value(schema).map_err(|e| e.to_string())
@@ -1050,7 +1102,7 @@ pub async fn try_handle_dax_rpc(
             if !confirmed {
                 return Err("dax_refresh requires explicit confirmWrite: true.".to_string());
             }
-            let p = hydrate_profile(params)?;
+            let p = require_pbi(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let rtype = params
                 .get("refreshType")

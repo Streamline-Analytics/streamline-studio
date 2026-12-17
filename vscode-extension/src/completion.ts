@@ -19,7 +19,7 @@ export function registerSqlIntelliSense(
   getActive: ActiveContextGetter
 ): vscode.Disposable[] {
   const completionProvider = vscode.languages.registerCompletionItemProvider(
-    { language: "sql" },
+    [{ language: "sql" }, { language: "dax" }],
     {
       async provideCompletionItems(document, position) {
         const { conn, db } = getActive();
@@ -105,9 +105,16 @@ export function registerSqlIntelliSense(
           }
         }
 
-        // General table / view completions
+        // General table / view / measure completions
         for (const o of objs) {
-          const label = o.schema && o.schema !== targetDb ? `${o.schema}.${o.name}` : o.name;
+          const isPowerBi = conn.engine === "power_bi";
+          const label = isPowerBi
+            ? o.kind === "FUNCTION"
+              ? `[${o.name}]`
+              : `'${o.name}'`
+            : o.schema && o.schema !== targetDb
+            ? `${o.schema}.${o.name}`
+            : o.name;
           const ci = new vscode.CompletionItem(
             label,
             o.kind === "VIEW"
@@ -116,7 +123,9 @@ export function registerSqlIntelliSense(
               ? vscode.CompletionItemKind.Struct
               : vscode.CompletionItemKind.Function
           );
-          ci.detail = `${o.kind} (${conn.name} · ${targetDb})`;
+          ci.detail = isPowerBi && o.kind === "FUNCTION"
+            ? `MEASURE · ${o.schema} (${conn.name} · ${targetDb})`
+            : `${o.kind} (${conn.name} · ${targetDb})`;
           items.push(ci);
         }
 
@@ -127,7 +136,7 @@ export function registerSqlIntelliSense(
   );
 
   const hoverProvider = vscode.languages.registerHoverProvider(
-    { language: "sql" },
+    [{ language: "sql" }, { language: "dax" }],
     {
       async provideHover(document, position) {
         const { conn, db } = getActive();

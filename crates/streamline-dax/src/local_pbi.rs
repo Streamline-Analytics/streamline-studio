@@ -15,23 +15,23 @@ use tokio::net::TcpStream;
 
 const XMLA_NS: &str = "urn:schemas-microsoft-com:xml-analysis";
 const SOAP_ENV_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+const MAX_DIME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIME_CHUNKS: usize = 4096;
 
 // ---------------- Local Power BI Desktop Instance Discovery ----------------
 
 /// Discover running local Power BI Desktop Analysis Services (`msmdsrv.exe`) instances.
-/// Checks both classic installer and Microsoft Store `AnalysisServicesWorkspaces` locations.
+/// Checks classic installer, Microsoft Store MSIX, and Report Server `AnalysisServicesWorkspaces`.
 pub fn discover_local_pbi_instances() -> Vec<LocalPbiInstance> {
     let mut roots: Vec<PathBuf> = Vec::new();
 
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let base = PathBuf::from(&local_app_data);
-        // Classic EXE / MSI Power BI Desktop
         roots.push(
             base.join("Microsoft")
                 .join("Power BI Desktop")
                 .join("AnalysisServicesWorkspaces"),
         );
-        // Microsoft Store MSIX Power BI Desktop
         roots.push(
             base.join("Packages")
                 .join("Microsoft.MicrosoftPowerBIDesktop_8wekyb3d8bbwe")
@@ -41,7 +41,6 @@ pub fn discover_local_pbi_instances() -> Vec<LocalPbiInstance> {
                 .join("Power BI Desktop")
                 .join("AnalysisServicesWorkspaces"),
         );
-        // Power BI Desktop Report Server edition
         roots.push(
             base.join("Microsoft")
                 .join("Power BI Desktop SSRS")
@@ -90,13 +89,13 @@ pub fn discover_instances_in_roots(roots: &[PathBuf]) -> Vec<LocalPbiInstance> {
     instances
 }
 
-/// Read Power BI Desktop's `msmdsrv.port.txt` (which Windows writes in UTF-16LE, sometimes with BOM,
-/// or UTF-8 in tests).
+/// Read Power BI Desktop's `msmdsrv.port.txt` (UTF-16LE with/without BOM or UTF-8).
+/// Trims whitespace/NUL/BOM cleanly rather than concatenating digits across lines.
 pub fn read_msmdsrv_port_file(path: &Path) -> Option<u16> {
     let bytes = read_small_non_symlink(path, 1024)?;
     let text = decode_utf16le_or_utf8(&bytes);
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    let port = digits.parse::<u16>().ok()?;
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}');
+    let port = trimmed.parse::<u16>().ok()?;
     if port > 0 {
         Some(port)
     } else {
@@ -107,8 +106,8 @@ pub fn read_msmdsrv_port_file(path: &Path) -> Option<u16> {
 fn read_msmdsrv_pid_file(path: &Path) -> Option<u32> {
     let bytes = read_small_non_symlink(path, 1024)?;
     let text = decode_utf16le_or_utf8(&bytes);
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok()
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}');
+    trimmed.parse::<u32>().ok()
 }
 
 fn read_small_non_symlink(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
@@ -129,8 +128,7 @@ pub fn decode_utf16le_or_utf8(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
-    // Heuristic for BOM-less UTF-16LE (every second byte is 0x00 for ASCII digits)
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[1] == 0x00 {
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0x00 {
         let u16s: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
@@ -144,7 +142,6 @@ pub fn decode_utf16le_or_utf8(bytes: &[u8]) -> String {
 
 // ---------------- [MS-SSAS-T] DIME Framing ----------------
 
-/// `[MS-SSAS-T]` DIME record used by Analysis Services TCP binary transport (`msmdsrv.exe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DimeRecord {
     pub message_begin: bool,
@@ -158,41 +155,53 @@ pub struct DimeRecord {
 }
 
 impl DimeRecord {
-    /// Encode a `[MS-SSAS-T]` DIME record with 4-byte boundary padding per the Microsoft spec.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encode a `[MS-SSAS-T]` DIME record with checked length fields and 4-byte padding.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
         let id_bytes = self.id.as_bytes();
         let type_bytes = self.content_type.as_bytes();
-        let data_len = self.payload.len();
+        let id_len = u16::try_from(id_bytes.len())
+            .map_err(|_| "DIME ID exceeds u16::MAX bytes.".to_string())?;
+        let type_len = u16::try_from(type_bytes.len())
+            .map_err(|_| "DIME content_type exceeds u16::MAX bytes.".to_string())?;
+        let data_len = u32::try_from(self.payload.len())
+            .map_err(|_| "DIME payload exceeds u32::MAX bytes.".to_string())?;
 
-        let mut out = Vec::with_capacity(12 + id_bytes.len() + type_bytes.len() + data_len + 12);
+        let mut out = Vec::with_capacity(
+            12usize
+                .saturating_add(id_bytes.len())
+                .saturating_add(type_bytes.len())
+                .saturating_add(self.payload.len())
+                .saturating_add(12),
+        );
 
-        // Byte 0: VERSION (5 bits = 00001) | MB | ME | CF
         let b0: u8 = (1u8 << 3)
             | (if self.message_begin { 0x04 } else { 0 })
             | (if self.message_end { 0x02 } else { 0 })
             | (if self.chunked { 0x01 } else { 0 });
-        // Byte 1: TYPE_T (4 bits) | RESERVED (4 bits = 0)
         let b1: u8 = (self.type_format & 0x0F) << 4;
 
         out.push(b0);
         out.push(b1);
-        out.extend_from_slice(&0u16.to_be_bytes()); // OPTIONS_LENGTH
-        out.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes()); // ID_LENGTH
-        out.extend_from_slice(&(type_bytes.len() as u16).to_be_bytes()); // TYPE_LENGTH
-        out.extend_from_slice(&(data_len as u32).to_be_bytes()); // DATA_LENGTH
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&id_len.to_be_bytes());
+        out.extend_from_slice(&type_len.to_be_bytes());
+        out.extend_from_slice(&data_len.to_be_bytes());
 
         out.extend_from_slice(id_bytes);
         pad4(&mut out, id_bytes.len());
         out.extend_from_slice(type_bytes);
         pad4(&mut out, type_bytes.len());
         out.extend_from_slice(&self.payload);
-        pad4(&mut out, data_len);
+        pad4(&mut out, self.payload.len());
 
-        out
+        Ok(out)
     }
 
-    /// Read one DIME record from an async stream.
-    pub async fn read_from<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Self, String> {
+    /// Read one DIME record from an async stream with incremental bounded allocation.
+    pub async fn read_from<R: AsyncReadExt + Unpin>(
+        reader: &mut R,
+        max_payload_bytes: usize,
+    ) -> Result<Self, String> {
         let mut hdr = [0u8; 12];
         reader
             .read_exact(&mut hdr)
@@ -213,16 +222,19 @@ impl DimeRecord {
         let type_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
         let data_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
 
-        if data_len > 128 * 1024 * 1024 {
-            return Err(format!("Refused oversized DIME record ({} bytes).", data_len));
+        if data_len > max_payload_bytes {
+            return Err(format!(
+                "Refused oversized DIME record ({} bytes > {} bytes limit).",
+                data_len, max_payload_bytes
+            ));
         }
 
         if opt_len > 0 {
-            read_padded(reader, opt_len).await?;
+            let _ = read_padded_incremental(reader, opt_len).await?;
         }
-        let id_bytes = read_padded(reader, id_len).await?;
-        let type_bytes = read_padded(reader, type_len).await?;
-        let payload = read_padded(reader, data_len).await?;
+        let id_bytes = read_padded_incremental(reader, id_len).await?;
+        let type_bytes = read_padded_incremental(reader, type_len).await?;
+        let payload = read_padded_incremental(reader, data_len).await?;
 
         Ok(Self {
             message_begin,
@@ -245,13 +257,21 @@ fn pad4(buf: &mut Vec<u8>, unpadded_len: usize) {
     }
 }
 
-async fn read_padded<R: AsyncReadExt + Unpin>(reader: &mut R, len: usize) -> Result<Vec<u8>, String> {
-    let mut data = vec![0u8; len];
-    if len > 0 {
+async fn read_padded_incremental<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    let mut data = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
         reader
-            .read_exact(&mut data)
+            .read_exact(&mut chunk[..to_read])
             .await
             .map_err(|e| format!("DIME field read error: {}", e))?;
+        data.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
     }
     let rem = len % 4;
     if rem != 0 {
@@ -267,42 +287,39 @@ async fn read_padded<R: AsyncReadExt + Unpin>(reader: &mut R, len: usize) -> Res
 // ---------------- [MS-BINXML] Binary XML Token Decoder ----------------
 
 /// Decode `[MS-BINXML]` Binary XML (`0xDF 0xFF` signature) into standard UTF-8 XML text,
-/// or pass through plain UTF-8/UTF-16LE XML unchanged.
+/// or pass through plain UTF-8 / UTF-16LE XML unchanged.
 ///
-/// Implements the core `[MS-BINXML]` token table (SQL Server / Analysis Services binary XML):
-/// - `0xF0` TokenNameDef (UTF-16LE string name definition assigned sequential ID)
-/// - `0xF8` ElementStart (QName ID)
-/// - `0xF7` ElementEnd
-/// - `0xF6` Attribute (QName ID)
-/// - `0xF5` Text (UTF-16LE)
-/// - `0x11` String value (length-prefixed UTF-16LE)
-/// - `0x05` / `0x06` / `0x0B` / `0x0C` typed scalar values
+/// Implements the Microsoft `[MS-BINXML]` token table:
+/// - `0xF0` NAMEDEF (UTF-16LE string; may hold element/attr names OR namespace URIs / empty prefix)
+/// - `0xEF` QNAMEDEF (triplet of `(ns_id, prefix_id, local_id)` referencing `0xF0` table)
+/// - `0xF8` ELEMENT (QName or Name ID)
+/// - `0xF6` ATTRIBUTE (QName or Name ID)
+/// - `0xF5` ENDATTRIBUTES
+/// - `0xF7` ENDELEMENT
+/// - `0x11` SQL_NVARCHAR, `0x01` SMALLINT, `0x02` INT, `0x03` REAL, `0x04` FLOAT,
+///   `0x06` BIT, `0x07` TINYINT, `0x08` BIGINT, `0x09` UUID, `0x0E` NCHAR
 pub fn decode_binxml_or_utf8(raw: &[u8]) -> Result<String, String> {
-    // Plain UTF-8 XML
     if raw.starts_with(b"<") || raw.starts_with(&[0xEF, 0xBB, 0xBF, b'<']) {
         let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
         return Ok(String::from_utf8_lossy(slice).to_string());
     }
-    // Plain UTF-16LE XML
     if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == b'<' && raw[1] == 0x00)) {
         return Ok(decode_utf16le_or_utf8(raw));
     }
-
-    // Binary XML signature: 0xDF 0xFF <version> <codepage_u16>
     if raw.len() < 5 || raw[0] != 0xDF || raw[1] != 0xFF {
-        // Fallback: best-effort UTF-8
         return Ok(String::from_utf8_lossy(raw).to_string());
     }
 
-    const MAX_NAMES: usize = 16_384;
-    const MAX_NAME_LEN: usize = 512;
+    const MAX_NAMES: usize = 32_768;
+    const MAX_NAME_LEN: usize = 2048;
     const MAX_DEPTH: usize = 128;
     const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
     let mut pos = 5usize; // skip 0xDF 0xFF version(1) codepage(2)
-    let mut names: Vec<String> = vec![String::new()]; // 1-based token IDs
+    let mut names: Vec<String> = vec![String::new()]; // 1-based NAMEDEF table (0 = empty)
+    let mut qnames: Vec<String> = vec![String::new()]; // 1-based QNAMEDEF table
     let mut elem_stack: Vec<String> = Vec::new();
-    let mut out = String::with_capacity((raw.len() * 2).min(65_536));
+    let mut out = String::with_capacity(raw.len().saturating_mul(2).min(65_536));
     let mut in_open_tag = false;
 
     while pos < raw.len() {
@@ -313,22 +330,38 @@ pub fn decode_binxml_or_utf8(raw: &[u8]) -> Result<String, String> {
         pos += 1;
 
         match tok {
-            // Name definition: 0xF0 <mbint len> <UTF-16LE chars>
+            // NAMEDEF: 0xF0 <mbint char_len> <UTF-16LE chars> (allows URIs & empty prefix)
             0xF0 => {
                 if names.len() >= MAX_NAMES {
                     return Err("BINXML name table exceeded safety limit.".to_string());
                 }
                 let char_len = read_mbint(raw, &mut pos)?;
                 if char_len > MAX_NAME_LEN {
-                    return Err("BINXML element/attribute name exceeded length limit.".to_string());
+                    return Err("BINXML name exceeded length limit.".to_string());
                 }
                 let name = read_utf16le_chars(raw, &mut pos, char_len)?;
-                if !is_valid_xml_qname(&name) {
-                    return Err(format!("Refused invalid BINXML QName '{}'.", name));
-                }
                 names.push(name);
             }
-            // Start Element: 0xF8 <mbint name_id>
+            // QNAMEDEF: 0xEF <mbint ns_id> <mbint prefix_id> <mbint local_id>
+            0xEF => {
+                if qnames.len() >= MAX_NAMES {
+                    return Err("BINXML QName table exceeded safety limit.".to_string());
+                }
+                let _ns_id = read_mbint(raw, &mut pos)?;
+                let prefix_id = read_mbint(raw, &mut pos)?;
+                let local_id = read_mbint(raw, &mut pos)?;
+                let prefix = names.get(prefix_id).map(String::as_str).unwrap_or("");
+                let local = names
+                    .get(local_id)
+                    .ok_or_else(|| format!("Invalid BINXML local name ID {}", local_id))?;
+                let qn = if prefix.is_empty() {
+                    local.clone()
+                } else {
+                    format!("{}:{}", prefix, local)
+                };
+                qnames.push(qn);
+            }
+            // ELEMENT: 0xF8 <mbint id>
             0xF8 => {
                 if elem_stack.len() >= MAX_DEPTH {
                     return Err("BINXML element nesting exceeded depth limit.".to_string());
@@ -337,36 +370,46 @@ pub fn decode_binxml_or_utf8(raw: &[u8]) -> Result<String, String> {
                     out.push('>');
                 }
                 let id = read_mbint(raw, &mut pos)?;
-                let name = names
-                    .get(id)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("tag_{}", id));
+                let name = resolve_binxml_qname(id, &qnames, &names)?;
+                if !is_valid_xml_qname(&name) {
+                    return Err(format!("Refused invalid BINXML element QName '{}'.", name));
+                }
                 out.push('<');
                 out.push_str(&name);
                 elem_stack.push(name);
                 in_open_tag = true;
             }
-            // Attribute: 0xF6 <mbint name_id>
+            // ATTRIBUTE: 0xF6 <mbint id> followed by 0..N scalar value tokens
             0xF6 => {
+                if !in_open_tag {
+                    return Err("Malformed BINXML: attribute token outside open element tag.".to_string());
+                }
                 let id = read_mbint(raw, &mut pos)?;
-                let name = names
-                    .get(id)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("attr_{}", id));
+                let name = resolve_binxml_qname(id, &qnames, &names)?;
+                if !is_valid_xml_qname(&name) {
+                    return Err(format!("Refused invalid BINXML attribute QName '{}'.", name));
+                }
                 out.push(' ');
                 out.push_str(&name);
                 out.push_str("=\"");
-                if pos < raw.len() {
+                while pos < raw.len() && is_binxml_value_token(raw[pos]) {
                     let val = read_binxml_value(raw, &mut pos)?;
                     out.push_str(&escape_xml(&val));
                 }
                 out.push('"');
             }
-            // End Attributes / Element content begins: 0xF5 (or EndElement 0xF7)
+            // ENDATTRIBUTES: 0xF5
+            0xF5 => {
+                if in_open_tag {
+                    out.push('>');
+                    in_open_tag = false;
+                }
+            }
+            // ENDELEMENT: 0xF7
             0xF7 => {
-                let name = elem_stack.pop().unwrap_or_default();
+                let name = elem_stack
+                    .pop()
+                    .ok_or_else(|| "Malformed BINXML: unbalanced ENDELEMENT token.".to_string())?;
                 if in_open_tag {
                     out.push_str("/>");
                     in_open_tag = false;
@@ -376,34 +419,70 @@ pub fn decode_binxml_or_utf8(raw: &[u8]) -> Result<String, String> {
                     out.push('>');
                 }
             }
-            // Text / Value tokens inside element
-            0x11 | 0x0E | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C => {
+            // XML declaration / PI / comment markers (0xFE = XMLDECL, 0xF4 = COMMENT)
+            0xFE => {
+                // Skip XML declaration tokens if present (version/encoding/standalone)
+                while pos < raw.len() && is_binxml_value_token(raw[pos]) {
+                    let _ = read_binxml_value(raw, &mut pos)?;
+                }
+            }
+            // Scalar / text value tokens inside element content
+            t if is_binxml_value_token(t) => {
                 if in_open_tag {
                     out.push('>');
                     in_open_tag = false;
                 }
-                pos -= 1; // let read_binxml_value consume the type byte
+                pos -= 1;
                 let val = read_binxml_value(raw, &mut pos)?;
                 out.push_str(&escape_xml(&val));
             }
-            // End-of-stream / padding / extension markers
-            0xFF | 0x00 => break,
-            _ => {
-                // Skip unknown metadata marker safely
+            // Explicit BINXML EOF marker
+            0xFF => break,
+            other => {
+                return Err(format!(
+                    "Unsupported BINXML token 0x{:02X} at offset {}.",
+                    other,
+                    pos - 1
+                ));
             }
         }
     }
 
-    if in_open_tag {
-        out.push('>');
+    if !elem_stack.is_empty() {
+        return Err("Truncated BINXML stream: unclosed XML elements remain.".to_string());
     }
-    while let Some(name) = elem_stack.pop() {
-        out.push_str("</");
-        out.push_str(&name);
-        out.push('>');
-    }
-
     Ok(out)
+}
+
+fn resolve_binxml_qname(id: usize, qnames: &[String], names: &[String]) -> Result<String, String> {
+    if qnames.len() > 1 {
+        if let Some(q) = qnames.get(id).filter(|s| !s.is_empty()) {
+            return Ok(q.clone());
+        }
+    }
+    names
+        .get(id)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .ok_or_else(|| format!("Unknown BINXML name/QName ID {}.", id))
+}
+
+fn is_binxml_value_token(tok: u8) -> bool {
+    matches!(
+        tok,
+        0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0E | 0x11
+    )
+}
+
+fn is_valid_xml_qname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 fn read_mbint(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
@@ -424,17 +503,6 @@ fn read_mbint(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
             return Err("Overflow in BINXML multi-byte integer.".to_string());
         }
     }
-}
-
-fn is_valid_xml_qname(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 fn read_utf16le_chars(buf: &[u8], pos: &mut usize, char_count: usize) -> Result<String, String> {
@@ -458,45 +526,79 @@ fn read_utf16le_chars(buf: &[u8], pos: &mut usize, char_count: usize) -> Result<
     Ok(String::from_utf16_lossy(&u16s))
 }
 
+/// Decode standard `[MS-BINXML]` SQL scalar value tokens.
 fn read_binxml_value(buf: &[u8], pos: &mut usize) -> Result<String, String> {
     if *pos >= buf.len() {
-        return Ok(String::new());
+        return Err("Truncated BINXML value token.".to_string());
     }
     let ty = buf[*pos];
     *pos += 1;
     match ty {
-        // 0x11 = SQL_NVARCHAR (mbint char_len + UTF-16LE)
-        0x11 => {
+        // 0x01 = SQL_SMALLINT (i16)
+        0x01 => {
+            let end = pos.checked_add(2).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_SMALLINT")?;
+            let v = i16::from_le_bytes([buf[*pos], buf[*pos + 1]]);
+            *pos = end;
+            Ok(v.to_string())
+        }
+        // 0x02 = SQL_INT (i32)
+        0x02 => {
+            let end = pos.checked_add(4).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_INT")?;
+            let v = i32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+            *pos = end;
+            Ok(v.to_string())
+        }
+        // 0x03 = SQL_REAL (f32)
+        0x03 => {
+            let end = pos.checked_add(4).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_REAL")?;
+            let v = f32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+            *pos = end;
+            Ok(v.to_string())
+        }
+        // 0x04 = SQL_FLOAT (f64)
+        0x04 => {
+            let end = pos.checked_add(8).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_FLOAT")?;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(f64::from_le_bytes(arr).to_string())
+        }
+        // 0x06 = SQL_BIT (bool)
+        0x06 => {
+            let end = pos.checked_add(1).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_BIT")?;
+            let b = buf[*pos] != 0;
+            *pos = end;
+            Ok(b.to_string())
+        }
+        // 0x07 = SQL_TINYINT (u8)
+        0x07 => {
+            let end = pos.checked_add(1).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_TINYINT")?;
+            let v = buf[*pos];
+            *pos = end;
+            Ok(v.to_string())
+        }
+        // 0x08 = SQL_BIGINT (i64)
+        0x08 => {
+            let end = pos.checked_add(8).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_BIGINT")?;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(i64::from_le_bytes(arr).to_string())
+        }
+        // 0x09 = SQL_UUID (16 bytes)
+        0x09 => {
+            let end = pos.checked_add(16).filter(|&e| e <= buf.len()).ok_or("Truncated SQL_UUID")?;
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(uuid::Uuid::from_bytes_le(arr).to_string())
+        }
+        // 0x0E = SQL_NCHAR / 0x11 = SQL_NVARCHAR (mbint char_len + UTF-16LE)
+        0x0E | 0x11 => {
             let n = read_mbint(buf, pos)?;
             read_utf16le_chars(buf, pos, n)
         }
-        // 0x05 = INT32
-        0x05 if *pos + 4 <= buf.len() => {
-            let v = i32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
-            *pos += 4;
-            Ok(v.to_string())
-        }
-        // 0x06 = INT64
-        0x06 if *pos + 8 <= buf.len() => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&buf[*pos..*pos + 8]);
-            *pos += 8;
-            Ok(i64::from_le_bytes(arr).to_string())
-        }
-        // 0x08 = FLOAT64
-        0x08 if *pos + 8 <= buf.len() => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&buf[*pos..*pos + 8]);
-            *pos += 8;
-            Ok(f64::from_le_bytes(arr).to_string())
-        }
-        // 0x0B = BOOL
-        0x0B if *pos < buf.len() => {
-            let b = buf[*pos] != 0;
-            *pos += 1;
-            Ok(b.to_string())
-        }
-        _ => Ok(String::new()),
+        other => Err(format!("Unsupported BINXML scalar type 0x{:02X}.", other)),
     }
 }
 
@@ -512,7 +614,6 @@ pub struct LocalPbiTcpClient {
 }
 
 impl LocalPbiTcpClient {
-    /// Connect to a local Power BI Desktop `msmdsrv.exe` TCP port on `127.0.0.1`.
     pub async fn connect(port: u16, catalog: &str) -> Result<Self, String> {
         if port == 0 {
             return Err("Invalid local Power BI Desktop port (0).".to_string());
@@ -529,8 +630,6 @@ impl LocalPbiTcpClient {
             stream,
             session_id: None,
         };
-
-        // Perform [MS-SSAS-T] plain-XML transport negotiation
         client.negotiate_transport().await?;
         Ok(client)
     }
@@ -546,21 +645,22 @@ impl LocalPbiTcpClient {
             content_type: "http://schemas.microsoft.com/analysisservices/2003/ext/sx".to_string(),
             payload: caps.as_bytes().to_vec(),
         };
+        let frame = rec.encode()?;
         self.stream
-            .write_all(&rec.encode())
+            .write_all(&frame)
             .await
             .map_err(|e| format!("Local PBI Desktop handshake write failed (port {}): {}", self.port, e))?;
 
-        // Read response frame (msmdsrv acknowledges capabilities or returns initial frame)
-        let _ = tokio::time::timeout(
+        // Fail fast if handshake response errors or times out (prevents stream framing desync)
+        let _ack = tokio::time::timeout(
             Duration::from_secs(5),
-            DimeRecord::read_from(&mut self.stream),
+            DimeRecord::read_from(&mut self.stream, 1024 * 1024),
         )
-        .await;
+        .await
+        .map_err(|_| format!("Local PBI Desktop handshake timed out on 127.0.0.1:{}", self.port))??;
         Ok(())
     }
 
-    /// Execute a DAX query or `$SYSTEM.*` DMV against local Power BI Desktop.
     pub async fn execute_statement(
         &mut self,
         statement: &str,
@@ -572,13 +672,7 @@ impl LocalPbiTcpClient {
         } else {
             format!("<Catalog>{}</Catalog>", escape_xml(&self.catalog))
         };
-        let header = match &self.session_id {
-            Some(sid) => format!(
-                r#"<soap:Header><Session xmlns="{XMLA_NS}" SessionId="{}" /></soap:Header>"#,
-                escape_xml(sid)
-            ),
-            None => format!(r#"<soap:Header><BeginSession xmlns="{XMLA_NS}" /></soap:Header>"#),
-        };
+        let header = self.session_header_xml();
         let envelope = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="{SOAP_ENV_NS}">
@@ -603,12 +697,12 @@ impl LocalPbiTcpClient {
         Ok(parsed.result_sets)
     }
 
-    /// List catalogs (auto-discovers the GUID-named tabular database inside the open `.pbix`/`.pbip`).
     pub async fn list_catalogs(&mut self) -> Result<Vec<String>, String> {
+        let header = self.session_header_xml();
         let envelope = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="{SOAP_ENV_NS}">
-  <soap:Header><BeginSession xmlns="{XMLA_NS}" /></soap:Header>
+  {header}
   <soap:Body>
     <Discover xmlns="{XMLA_NS}">
       <RequestType>DBSCHEMA_CATALOGS</RequestType>
@@ -639,6 +733,32 @@ impl LocalPbiTcpClient {
         Ok(names)
     }
 
+    /// Gracefully close the XMLA session on `msmdsrv.exe`.
+    pub async fn end_session(&mut self) {
+        let Some(sid) = self.session_id.take() else {
+            return;
+        };
+        let sid_esc = escape_xml(&sid);
+        let envelope = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="{SOAP_ENV_NS}">
+  <soap:Header><EndSession xmlns="{XMLA_NS}" SessionId="{sid_esc}" /></soap:Header>
+  <soap:Body><Execute xmlns="{XMLA_NS}"><Command><Statement /></Command><Properties><PropertyList /></Properties></Execute></soap:Body>
+</soap:Envelope>"#
+        );
+        let _ = self.send_dime_xmla(&envelope).await;
+    }
+
+    fn session_header_xml(&self) -> String {
+        match &self.session_id {
+            Some(sid) => format!(
+                r#"<soap:Header><Session xmlns="{XMLA_NS}" SessionId="{}" /></soap:Header>"#,
+                escape_xml(sid)
+            ),
+            None => format!(r#"<soap:Header><BeginSession xmlns="{XMLA_NS}" /></soap:Header>"#),
+        }
+    }
+
     async fn send_dime_xmla(&mut self, soap_xml: &str) -> Result<String, String> {
         let rec = DimeRecord {
             message_begin: true,
@@ -649,29 +769,44 @@ impl LocalPbiTcpClient {
             content_type: "text/xml".to_string(),
             payload: soap_xml.as_bytes().to_vec(),
         };
+        let frame = rec.encode()?;
         self.stream
-            .write_all(&rec.encode())
+            .write_all(&frame)
             .await
             .map_err(|e| format!("Local PBI Desktop TCP write failed: {}", e))?;
 
-        // Reassemble multi-chunk DIME response under a single total deadline & 64 MB cumulative cap
-        const MAX_TOTAL_DIME_BYTES: usize = 64 * 1024 * 1024;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut full_payload = Vec::new();
-        loop {
-            let chunk = tokio::time::timeout_at(deadline, DimeRecord::read_from(&mut self.stream))
-                .await
-                .map_err(|_| {
-                    "Timed out waiting for local Power BI Desktop XMLA response.".to_string()
-                })??;
+        let mut primary_content_type = String::new();
+        let mut chunks_seen = 0usize;
 
-            if full_payload.len().saturating_add(chunk.payload.len()) > MAX_TOTAL_DIME_BYTES {
-                return Err("Local Power BI Desktop DIME response exceeded 64 MB limit.".to_string());
+        loop {
+            chunks_seen += 1;
+            if chunks_seen > MAX_DIME_CHUNKS {
+                return Err("Local Power BI Desktop DIME stream exceeded max chunk count.".to_string());
+            }
+            let remaining = MAX_DIME_PAYLOAD_BYTES.saturating_sub(full_payload.len());
+            let chunk = tokio::time::timeout_at(
+                deadline,
+                DimeRecord::read_from(&mut self.stream, remaining),
+            )
+            .await
+            .map_err(|_| "Timed out waiting for local Power BI Desktop XMLA response.".to_string())??;
+
+            if primary_content_type.is_empty() && !chunk.content_type.is_empty() {
+                primary_content_type = chunk.content_type.to_ascii_lowercase();
             }
             full_payload.extend_from_slice(&chunk.payload);
             if chunk.message_end && !chunk.chunked {
                 break;
             }
+        }
+
+        if primary_content_type.contains("xpress") {
+            return Err(format!(
+                "Local Power BI Desktop returned compressed '{}' payload (XPRESS decompression not negotiated).",
+                primary_content_type
+            ));
         }
 
         decode_binxml_or_utf8(&full_payload)
@@ -693,48 +828,56 @@ mod tests {
             content_type: "text/xml".into(),
             payload: b"<Envelope/>".to_vec(),
         };
-        let encoded = rec.encode();
+        let encoded = rec.encode().unwrap();
         assert_eq!(encoded.len() % 4, 0);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let decoded = rt.block_on(async {
             let mut cursor = std::io::Cursor::new(encoded);
-            DimeRecord::read_from(&mut cursor).await.unwrap()
+            DimeRecord::read_from(&mut cursor, 1024 * 1024).await.unwrap()
         });
         assert_eq!(decoded, rec);
     }
 
     #[test]
-    fn decodes_ms_binxml_token_stream_to_xml() {
-        // Construct a valid [MS-BINXML] stream: <row><Val>42</Val></row>
+    fn decodes_ms_binxml_qnames_attrs_and_sql_int() {
+        // Construct a valid [MS-BINXML] stream with NAMEDEF (incl URI), QNAMEDEF, Attr, ENDATTRIBUTES, SQL_INT:
+        // <soap:row id="7"><Val>42</Val></soap:row>
         let mut bin: Vec<u8> = vec![0xDF, 0xFF, 0x01, 0xB0, 0x04];
-        // Name 1: "row"
-        bin.push(0xF0);
-        bin.push(3);
-        for c in "row".encode_utf16() {
-            bin.extend_from_slice(&c.to_le_bytes());
-        }
-        // Name 2: "Val"
-        bin.push(0xF0);
-        bin.push(3);
-        for c in "Val".encode_utf16() {
-            bin.extend_from_slice(&c.to_le_bytes());
-        }
-        // <row>
-        bin.push(0xF8);
-        bin.push(1);
+        let push_name = |b: &mut Vec<u8>, s: &str| {
+            b.push(0xF0);
+            b.push(s.encode_utf16().count() as u8);
+            for c in s.encode_utf16() {
+                b.extend_from_slice(&c.to_le_bytes());
+            }
+        };
+        // 1: URI, 2: "soap", 3: "row", 4: "id", 5: "Val"
+        push_name(&mut bin, "http://schemas.xmlsoap.org/soap/envelope/");
+        push_name(&mut bin, "soap");
+        push_name(&mut bin, "row");
+        push_name(&mut bin, "id");
+        push_name(&mut bin, "Val");
+
+        // QNames: 1 = soap:row (ns=1, pfx=2, local=3), 2 = id (ns=0, pfx=0, local=4), 3 = Val (ns=0, pfx=0, local=5)
+        bin.extend_from_slice(&[0xEF, 1, 2, 3]);
+        bin.extend_from_slice(&[0xEF, 0, 0, 4]);
+        bin.extend_from_slice(&[0xEF, 0, 0, 5]);
+
+        // <soap:row id="7">
+        bin.extend_from_slice(&[0xF8, 1]);
+        bin.extend_from_slice(&[0xF6, 2, 0x02]); // attr id = SQL_INT(7)
+        bin.extend_from_slice(&7i32.to_le_bytes());
+        bin.push(0xF5); // ENDATTRIBUTES
         // <Val>42</Val>
-        bin.push(0xF8);
-        bin.push(2);
-        bin.push(0x05); // INT32
+        bin.extend_from_slice(&[0xF8, 3, 0x02]);
         bin.extend_from_slice(&42i32.to_le_bytes());
         bin.push(0xF7);
-        // </row>
+        // </soap:row>
         bin.push(0xF7);
         bin.push(0xFF);
 
         let xml = decode_binxml_or_utf8(&bin).unwrap();
-        assert_eq!(xml, "<row><Val>42</Val></row>");
+        assert_eq!(xml, "<soap:row id=\"7\"><Val>42</Val></soap:row>");
     }
 
     #[test]
@@ -743,7 +886,6 @@ mod tests {
         let data_dir = root.join("AnalysisServicesWorkspace12345").join("Data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        // Write UTF-16LE with BOM like Windows Power BI Desktop does
         let mut port_bytes = vec![0xFF, 0xFE];
         for c in "54321".encode_utf16() {
             port_bytes.extend_from_slice(&c.to_le_bytes());

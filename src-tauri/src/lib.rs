@@ -1,6 +1,7 @@
 pub use streamline_core::*;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use streamline_core::models::{
     ActiveSessionItem, ColumnItem, ConnectionProfile, DiffReport, DiffRequest, EngineKind, ErGraph,
@@ -11,7 +12,8 @@ use tauri::State;
 use tokio::task::AbortHandle;
 
 struct AppState {
-    active_queries: Mutex<HashMap<String, AbortHandle>>,
+    active_queries: Mutex<HashMap<String, (u64, AbortHandle)>>,
+    next_run_id: AtomicU64,
 }
 
 #[tauri::command]
@@ -94,9 +96,10 @@ async fn execute_query(
     estimated_plan: Option<bool>,
     actual_plan: Option<bool>,
 ) -> Result<QueryResultPayload, String> {
-    let limit = max_rows.unwrap_or(50_000);
+    let limit = max_rows.unwrap_or(50_000).clamp(1, 200_000);
     let est_plan = estimated_plan.unwrap_or(false);
     let act_plan = actual_plan.unwrap_or(false);
+    let my_run_id = state.next_run_id.fetch_add(1, Ordering::Relaxed);
 
     let handle = tokio::spawn(async move {
         dispatcher::execute_query(&profile, database.as_deref(), &sql, limit, est_plan, act_plan)
@@ -105,7 +108,7 @@ async fn execute_query(
 
     {
         let mut map = state.active_queries.lock().map_err(|e| e.to_string())?;
-        if let Some(prev) = map.insert(tab_id.clone(), handle.abort_handle()) {
+        if let Some((_, prev)) = map.insert(tab_id.clone(), (my_run_id, handle.abort_handle())) {
             prev.abort();
         }
     }
@@ -113,7 +116,9 @@ async fn execute_query(
     let result = handle.await;
 
     if let Ok(mut map) = state.active_queries.lock() {
-        map.remove(&tab_id);
+        if map.get(&tab_id).map(|(id, _)| *id) == Some(my_run_id) {
+            map.remove(&tab_id);
+        }
     }
 
     match result {
@@ -126,7 +131,7 @@ async fn execute_query(
 #[tauri::command]
 fn cancel_query(state: State<'_, AppState>, tab_id: String) -> bool {
     if let Ok(mut map) = state.active_queries.lock() {
-        if let Some(handle) = map.remove(&tab_id) {
+        if let Some((_, handle)) = map.remove(&tab_id) {
             handle.abort();
             return true;
         }
@@ -183,6 +188,7 @@ async fn google_sso_login(profile: ConnectionProfile) -> Result<String, String> 
 #[tauri::command]
 fn refresh_azure_token() -> Result<String, String> {
     mssql::clear_azure_token_cache();
+    powerbi::clear_powerbi_az_token_cache();
     let _ = mssql::fetch_azure_cli_token()?;
     Ok("Azure Entra ID access token refreshed!".to_string())
 }
@@ -196,6 +202,7 @@ async fn azure_cli_login() -> Result<String, String> {
             match platform::run_cli_output(bin, &["login"]) {
                 Ok(out) if out.status.success() => {
                     mssql::clear_azure_token_cache();
+                    powerbi::clear_powerbi_az_token_cache();
                     let _ = mssql::fetch_azure_cli_token();
                     return Ok("Azure CLI login succeeded!".to_string());
                 }
@@ -487,15 +494,21 @@ async fn dax_vertipaq(
     with_data_stats: Option<bool>,
     export_vpax_path: Option<String>,
 ) -> Result<streamline_dax::models::VertiPaqReport, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("VertiPaq Analyzer is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    let path = export_vpax_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref p) = path {
+        streamline_dax::safety::validate_vpax_output_path(p)?;
+    }
     let opts = streamline_dax::models::VertiPaqOptions {
         read_stats_from_data: with_data_stats.unwrap_or(false),
         stats_column_batch_size: 25,
         sample_referential_integrity_violations: 5,
     };
-    let path = export_vpax_path
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from);
     powerbi::analyze_vertipaq(&profile, database.as_deref(), &opts, path.as_deref()).await
 }
 
@@ -509,6 +522,9 @@ async fn dax_benchmark(
     warm_runs: Option<usize>,
     collect_server_timings: Option<bool>,
 ) -> Result<streamline_dax::models::BenchmarkReport, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("DAX Benchmarking is only supported on Power BI / Semantic Model connections.".to_string());
+    }
     let cfg = streamline_dax::models::BenchmarkConfig {
         cold_runs: cold_runs.unwrap_or(2).min(20),
         warm_runs: warm_runs.unwrap_or(3).min(20),
@@ -530,6 +546,9 @@ async fn dax_schema(
     profile: ConnectionProfile,
     database: String,
 ) -> Result<streamline_dax::models::ModelSchema, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("DAX Schema inspection is only supported on Power BI / Semantic Model connections.".to_string());
+    }
     powerbi::load_schema(&profile, &database).await
 }
 
@@ -549,7 +568,14 @@ async fn dax_refresh(
     database: Option<String>,
     refresh_type: Option<String>,
     tables: Option<Vec<String>>,
+    confirm_write: Option<bool>,
 ) -> Result<String, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("Model refresh is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    if !confirm_write.unwrap_or(false) {
+        return Err("Model refresh requires explicit confirm_write: true.".to_string());
+    }
     powerbi::refresh_model(
         &profile,
         database.as_deref(),
@@ -565,6 +591,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             active_queries: Mutex::new(HashMap::new()),
+            next_run_id: AtomicU64::new(1),
         })
         .invoke_handler(tauri::generate_handler![
             get_connections,

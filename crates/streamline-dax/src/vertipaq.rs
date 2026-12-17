@@ -127,7 +127,7 @@ pub fn build_vertipaq_report(
             continue;
         }
         // Main data table starts with the table name (not H$ hierarchy or R$ relationship)
-        if !tbl_id.starts_with("H$") && !tbl_id.starts_with("R$") {
+        if !tbl_id.starts_with("H$") && !tbl_id.starts_with("R$") && !tbl_id.starts_with("U$") {
             let entry = table_rows.entry(dim.to_ascii_lowercase()).or_insert(0);
             *entry = (*entry).max(rows_count);
         }
@@ -179,7 +179,8 @@ pub fn build_vertipaq_report(
             "USER_HIERARCHY" | "ATTRIBUTE_HIERARCHY" | "RELATIONSHIP" => {
                 let sz = parse_u64(row, "USED_SIZE").max(dict_bytes);
                 if col_type == "RELATIONSHIP" {
-                    *rel_sizes.entry(dim.to_ascii_lowercase()).or_insert(0) += sz;
+                    let e = rel_sizes.entry(dim.to_ascii_lowercase()).or_insert(0);
+                    *e = e.saturating_add(sz);
                 } else {
                     acc.hierarchy_bytes = acc.hierarchy_bytes.saturating_add(sz);
                 }
@@ -190,51 +191,51 @@ pub fn build_vertipaq_report(
         }
     }
 
-    // 3. Extract compressed column data bytes & segment count from DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS
+    // 3. Extract compressed column data bytes, hierarchy bytes & segment count from DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS
     for row in storage_segments {
         let dim = get_str(row, "DIMENSION_NAME");
         let table_id = get_str(row, "TABLE_ID");
         let col_id = get_str(row, "COLUMN_ID");
         let used_size = parse_u64(row, "USED_SIZE");
-        let seg_rows = parse_u64(row, "SEGMENT_ROWS");
-        let attr_name = extract_column_name_from_segment(&col_id);
 
         if dim.is_empty() {
             continue;
         }
 
         if table_id.starts_with("R$") {
-            *rel_sizes.entry(dim.to_ascii_lowercase()).or_insert(0) += used_size;
+            let e = rel_sizes.entry(dim.to_ascii_lowercase()).or_insert(0);
+            *e = e.saturating_add(used_size);
             continue;
         }
 
+        if table_id.starts_with("H$") || table_id.starts_with("U$") {
+            // In Analysis Services H$ segments, COLUMN_ID is POS_TO_ID / ID_TO_POS — extract real column from TABLE_ID!
+            if let Some(col_from_tbl) = extract_hierarchy_column_name(&table_id, &dim) {
+                let key = (dim.to_ascii_lowercase(), col_from_tbl.to_ascii_lowercase());
+                let acc = col_stats.entry(key).or_default();
+                acc.hierarchy_bytes = acc.hierarchy_bytes.saturating_add(used_size);
+            }
+            continue;
+        }
+
+        let attr_name = extract_column_name_from_segment(&col_id);
         if attr_name.is_empty() {
             continue;
         }
 
         let key = (dim.to_ascii_lowercase(), attr_name.to_ascii_lowercase());
         let acc = col_stats.entry(key).or_default();
-        if table_id.starts_with("H$") {
-            acc.hierarchy_bytes = acc.hierarchy_bytes.saturating_add(used_size);
-        } else {
-            acc.data_bytes = acc.data_bytes.saturating_add(used_size);
-            acc.segments = acc.segments.saturating_add(1);
-            if acc.cardinality == 0 && seg_rows > 0 {
-                // If DMV omitted cardinality, track segment rows as upper bound fallback only when needed
-            }
-        }
+        acc.data_bytes = acc.data_bytes.saturating_add(used_size);
+        acc.segments = acc.segments.saturating_add(1);
     }
 
-    // Also pull hierarchy row counts from DISCOVER_STORAGE_TABLES (`H$Table$Column`) as exact column cardinality!
+    // Also pull hierarchy row counts from DISCOVER_STORAGE_TABLES (`H$<Table>$<Column> (<id>)`) as exact column cardinality!
     for row in storage_tables {
         let dim = get_str(row, "DIMENSION_NAME");
         let tbl_id = get_str(row, "TABLE_ID");
         let rows_count = parse_u64(row, "ROWS_COUNT");
-        if let Some(rest) = tbl_id.strip_prefix("H$") {
-            // Format: H$<TableName>$<ColumnName> (<id>)
-            if let Some(dollar_idx) = rest.find('$') {
-                let col_part = &rest[dollar_idx + 1..];
-                let col_clean = strip_internal_guid_suffix(col_part);
+        if tbl_id.starts_with("H$") {
+            if let Some(col_clean) = extract_hierarchy_column_name(&tbl_id, &dim) {
                 if !dim.is_empty() && !col_clean.is_empty() {
                     let key = (dim.to_ascii_lowercase(), col_clean.to_ascii_lowercase());
                     let acc = col_stats.entry(key).or_default();
@@ -619,7 +620,29 @@ fn map_encoding(raw: &str) -> String {
     }
 }
 
-/// Extract clean column name from `COLUMN_ID` like `Amount (1234)` -> `Amount`.
+/// Extract clean column name from `H$<TableName>$<ColumnName> (<digits>)` or `U$...`.
+fn extract_hierarchy_column_name(table_id: &str, dim_name: &str) -> Option<String> {
+    let rest = table_id
+        .strip_prefix("H$")
+        .or_else(|| table_id.strip_prefix("U$"))?;
+    let prefix = format!("{}$", dim_name);
+    let col_part = if rest.len() > prefix.len()
+        && rest[..prefix.len()].eq_ignore_ascii_case(&prefix)
+    {
+        &rest[prefix.len()..]
+    } else {
+        rest.split_once('$')?.1
+    };
+    let clean = strip_internal_guid_suffix(col_part);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Extract clean column name from `COLUMN_ID` like `Amount (1234)` -> `Amount`,
+/// preserving legitimate parenthetical names like `Revenue (USD)`.
 fn extract_column_name_from_segment(col_id: &str) -> String {
     strip_internal_guid_suffix(col_id)
 }
@@ -628,7 +651,10 @@ fn strip_internal_guid_suffix(s: &str) -> String {
     let trimmed = s.trim();
     if let Some(idx) = trimmed.rfind(" (") {
         if trimmed.ends_with(')') {
-            return trimmed[..idx].trim().to_string();
+            let inside = &trimmed[idx + 2..trimmed.len() - 1];
+            if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
+                return trimmed[..idx].trim().to_string();
+            }
         }
     }
     trimmed.to_string()
@@ -725,7 +751,7 @@ mod tests {
         let mut seg_hier = HashMap::new();
         seg_hier.insert("DIMENSION_NAME".into(), "Sales".into());
         seg_hier.insert("TABLE_ID".into(), "H$Sales$OrderTimestamp (10)".into());
-        seg_hier.insert("COLUMN_ID".into(), "OrderTimestamp (10)".into());
+        seg_hier.insert("COLUMN_ID".into(), "POS_TO_ID (10)".into());
         seg_hier.insert("USED_SIZE".into(), "3000000".into());
 
         let report = build_vertipaq_report(

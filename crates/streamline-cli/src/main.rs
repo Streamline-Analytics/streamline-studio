@@ -876,8 +876,12 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let db = params.get("database").and_then(|v| v.as_str());
             let sql = params.get("sql").and_then(|v| v.as_str()).unwrap_or("");
             let read_only = params.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
-            if read_only && !ai::is_read_only_sql(sql) {
-                return Err("Safety gate blocked non-read-only SQL in read-only mode.".to_string());
+            if read_only {
+                if p.engine == streamline_core::models::EngineKind::PowerBi {
+                    streamline_dax::safety::validate_read_only_dax(sql)?;
+                } else if !ai::is_read_only_sql(sql) {
+                    return Err("Safety gate blocked non-read-only SQL in read-only mode.".to_string());
+                }
             }
             let max_rows = params.get("maxRows").and_then(|v| v.as_u64()).unwrap_or(50_000) as usize;
             let est = params.get("estimatedPlan").and_then(|v| v.as_bool()).unwrap_or(false);

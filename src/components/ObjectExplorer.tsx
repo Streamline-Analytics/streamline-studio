@@ -21,6 +21,7 @@ import {
   Copy,
   BarChart3,
   Network,
+  Gauge,
 } from "lucide-react";
 import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
 
@@ -38,6 +39,7 @@ interface Props {
   onDiagramObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onScriptObject: (conn: ConnectionProfile, db: string, obj: ObjectItem, asAlter?: boolean) => void;
   onNewQueryInDb: (conn: ConnectionProfile, db: string) => void;
+  onVertipaqDatabase?: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
   onSchemaLoaded?: (objects: ObjectItem[]) => void;
 }
@@ -67,6 +69,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   onDiagramObject,
   onScriptObject,
   onNewQueryInDb,
+  onVertipaqDatabase,
   onCopyText,
   onSchemaLoaded,
 }) => {
@@ -292,11 +295,20 @@ export const ObjectExplorer: React.FC<Props> = ({
                   const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
                   const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
 
-                  const folders: FolderGroup[] = [
-                    { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
-                    { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
-                  ];
-                  if (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks")) {
+                  const folders: FolderGroup[] =
+                    conn.engine === "power_bi"
+                      ? [
+                          { id: "tables", label: "Tables", color: "var(--accent-power_bi)", items: tableItems },
+                          { id: "funcs", label: "Measures", color: "var(--dax-fe)", items: funcItems },
+                        ]
+                      : [
+                          { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
+                          { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
+                        ];
+                  if (
+                    conn.engine !== "power_bi" &&
+                    (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks"))
+                  ) {
                     folders.push({
                       id: "procs",
                       label: "Stored Procedures",
@@ -304,7 +316,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                       items: procItems,
                     });
                   }
-                  if (funcItems.length > 0 || conn.engine !== "athena") {
+                  if (conn.engine !== "power_bi" && (funcItems.length > 0 || conn.engine !== "athena")) {
                     folders.push({
                       id: "funcs",
                       label: "Functions",
@@ -383,8 +395,14 @@ export const ObjectExplorer: React.FC<Props> = ({
                                   const oKey = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
                                   const oOpen = !!expanded[oKey];
                                   const cols = columns[oKey] || [];
+                                  const isPbiMeasure =
+                                    conn.engine === "power_bi" && obj.kind === "FUNCTION";
                                   const display =
-                                    conn.engine === "athena"
+                                    conn.engine === "power_bi"
+                                      ? isPbiMeasure
+                                        ? `[${obj.name}]`
+                                        : obj.name
+                                      : conn.engine === "athena"
                                       ? obj.name
                                       : `${obj.schema}.${obj.name}`;
                                   return (
@@ -421,10 +439,15 @@ export const ObjectExplorer: React.FC<Props> = ({
                                         )}
                                         <span
                                           style={{ overflow: "hidden", textOverflow: "ellipsis" }}
-                                          title={display}
+                                          title={isPbiMeasure && obj.schema ? `${obj.schema}[${obj.name}]` : display}
                                         >
                                           {display}
                                         </span>
+                                        {isPbiMeasure && obj.schema && (
+                                          <span className="tree-meta" style={{ fontSize: 10 }}>
+                                            {obj.schema}
+                                          </span>
+                                        )}
                                         <span
                                           className="tree-actions"
                                           onClick={(e) => e.stopPropagation()}
@@ -500,8 +523,19 @@ export const ObjectExplorer: React.FC<Props> = ({
                   setCtxMenu(null);
                 }}
               >
-                <Plus size={13} /> New Query in {ctxMenu.db}
+                <Plus size={13} /> New {ctxMenu.conn.engine === "power_bi" ? "DAX" : "SQL"} Query in {ctxMenu.db}
               </button>
+              {ctxMenu.conn.engine === "power_bi" && onVertipaqDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onVertipaqDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Gauge size={13} /> VertiPaq Analyzer
+                </button>
+              )}
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -592,7 +626,11 @@ export const ObjectExplorer: React.FC<Props> = ({
                 className="ctx-item"
                 onClick={() => {
                   const qualified =
-                    ctxMenu.conn.engine === "athena"
+                    ctxMenu.conn.engine === "power_bi"
+                      ? ctxMenu.obj.kind === "FUNCTION"
+                        ? `[${ctxMenu.obj.name.replace(/\]/g, "]]")}]`
+                        : `'${ctxMenu.obj.name.replace(/'/g, "''")}'`
+                      : ctxMenu.conn.engine === "athena"
                       ? `"${ctxMenu.db}"."${ctxMenu.obj.name}"`
                       : ctxMenu.conn.engine === "snowflake"
                       ? `"${ctxMenu.db}"."${ctxMenu.obj.schema}"."${ctxMenu.obj.name}"`

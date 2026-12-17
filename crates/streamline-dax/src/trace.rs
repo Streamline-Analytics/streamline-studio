@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 
 const ENGINE_NS: &str = "http://schemas.microsoft.com/analysisservices/2003/engine";
 
-/// Standard Microsoft Analysis Services Profiler Trace Event IDs
+/// Official Microsoft Analysis Services Profiler Trace Event IDs ([MS-SSAS] / AMO TraceEventClass)
 pub const EVT_QUERY_BEGIN: u32 = 9;
 pub const EVT_QUERY_END: u32 = 10;
-pub const EVT_VERTIPAQ_SE_BEGIN: u32 = 21;
-pub const EVT_VERTIPAQ_SE_END: u32 = 22;
-pub const EVT_VERTIPAQ_SE_CACHE_MATCH: u32 = 23;
-pub const EVT_DIRECT_QUERY_BEGIN: u32 = 39;
-pub const EVT_DIRECT_QUERY_END: u32 = 40;
-pub const EVT_DAX_QUERY_PLAN: u32 = 42;
+pub const EVT_VERTIPAQ_SE_BEGIN: u32 = 82;
+pub const EVT_VERTIPAQ_SE_END: u32 = 83;
+pub const EVT_VERTIPAQ_SE_CACHE_MATCH: u32 = 85;
+pub const EVT_DIRECT_QUERY_BEGIN: u32 = 98;
+pub const EVT_DIRECT_QUERY_END: u32 = 99;
+pub const EVT_DAX_QUERY_PLAN: u32 = 112;
 
 /// Parsed raw trace event row returned from an XMLA Trace subscription.
 #[derive(Debug, Clone)]
@@ -113,14 +113,20 @@ pub async fn execute_with_trace(
     });
 
     // Give the trace subscription a brief head-start to attach before firing the DAX query
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let started = Instant::now();
     let query_res = query_client.execute_statement(dax, max_rows).await;
     let wall_ms = started.elapsed().as_millis() as u64;
 
-    // Always delete the trace on a FRESH session so <Delete> never deadlocks behind
-    // an active <Subscribe> streaming on trace_client's SessionId!
+    if query_client.session_id.as_deref() != Some(target_session_id.as_str()) {
+        warnings.push("XMLA query session was renewed during execution; trace events may be incomplete.".to_string());
+    }
+
+    // Allow asynchronous Analysis Services trace ring-buffer to flush QueryEnd/DAXQueryPlan before <Delete>
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Delete the trace on a FRESH session so <Delete> never deadlocks behind <Subscribe>
     let delete_xml = build_delete_trace_xml(&trace_id);
     let mut delete_client = trace_client.clone();
     delete_client.session_id = None;
@@ -130,7 +136,6 @@ pub async fn execute_with_trace(
     )
     .await;
     delete_client.end_session().await;
-    trace_client.end_session().await;
 
     let sets = query_res?;
 
@@ -155,6 +160,9 @@ pub async fn execute_with_trace(
             warnings.push(format!("Trace task join error: {}", e));
         }
     }
+
+    // Close trace_client session ONLY after trace_handle finishes!
+    trace_client.end_session().await;
 
     let timings = if capture_timings {
         Some(aggregate_server_timings(&raw_events, wall_ms))
@@ -195,12 +203,12 @@ pub fn build_create_trace_xml(
         event_ids.push(EVT_DAX_QUERY_PLAN);
     }
 
-    // Standard columns: 0=EventClass, 1=EventSubclass, 2=TextData, 5=Duration, 6=CpuTime,
-    // 7=StartTime, 39=SessionID
+    // Official SSAS TraceColumn IDs:
+    // 0=EventClass, 1=EventSubclass, 3=StartTime, 4=EndTime, 5=Duration, 6=CpuTime, 39=SessionID, 42=TextData
     let mut events_xml = String::new();
     for eid in event_ids {
         events_xml.push_str(&format!(
-            r#"<Event><EventID>{eid}</EventID><Columns><ColumnID>0</ColumnID><ColumnID>1</ColumnID><ColumnID>2</ColumnID><ColumnID>5</ColumnID><ColumnID>6</ColumnID><ColumnID>7</ColumnID><ColumnID>39</ColumnID></Columns></Event>"#
+            r#"<Event><EventID>{eid}</EventID><Columns><ColumnID>0</ColumnID><ColumnID>1</ColumnID><ColumnID>3</ColumnID><ColumnID>4</ColumnID><ColumnID>5</ColumnID><ColumnID>6</ColumnID><ColumnID>39</ColumnID><ColumnID>42</ColumnID></Columns></Event>"#
         ));
     }
 
@@ -290,10 +298,10 @@ pub fn aggregate_server_timings(events: &[RawTraceEvent], fallback_wall_ms: u64)
                 // Subclass 0 = VertiPaqScan, 10 = VertiPaqScanInternal
                 let is_internal = ev.event_subclass == 10;
                 let has_cb = contains_callback_data_id(&ev.text_data);
-                if has_cb {
-                    callback_data_id_count += 1;
-                }
                 if !is_internal {
+                    if has_cb {
+                        callback_data_id_count += 1;
+                    }
                     se_ms = se_ms.saturating_add(ev.duration_ms);
                     se_cpu_ms = se_cpu_ms.saturating_add(ev.cpu_ms);
                     se_queries += 1;
@@ -364,13 +372,15 @@ pub fn aggregate_server_timings(events: &[RawTraceEvent], fallback_wall_ms: u64)
         }
     }
 
-    let total_ms = query_end_ms.unwrap_or(fallback_wall_ms).max(se_ms.saturating_add(dq_ms));
-    let non_fe = se_ms.saturating_add(dq_ms);
-    let fe_ms = total_ms.saturating_sub(non_fe);
+    // Keep true server QueryEnd total_ms without inflating it above QueryEnd when parallel SE queries overlap
+    let total_ms = query_end_ms.unwrap_or(fallback_wall_ms);
+    let non_fe_raw = se_ms.saturating_add(dq_ms);
+    let non_fe_clamped = non_fe_raw.min(total_ms);
+    let fe_ms = total_ms.saturating_sub(non_fe_clamped);
     let (fe_pct, se_pct) = if total_ms > 0 {
         (
             round2((fe_ms as f64 / total_ms as f64) * 100.0),
-            round2((non_fe as f64 / total_ms as f64) * 100.0),
+            round2((non_fe_clamped as f64 / total_ms as f64) * 100.0),
         )
     } else {
         (0.0, 0.0)
@@ -398,10 +408,25 @@ pub fn aggregate_server_timings(events: &[RawTraceEvent], fallback_wall_ms: u64)
     }
 }
 
-/// Detect `CALLBACKDATAID` inside xmSQL (solves DaxStudio#1498 — critical for diagnosing
-/// Formula Engine callbacks that kill Storage Engine cacheability and performance!).
+/// Detect Formula Engine callbacks (`CALLBACKDATAID(`, `EncodeCallback(`, `LogAbsValueCallback(`,
+/// `RoundValueCallback(`, `MinMaxColumnPositionCallback(`) outside quoted identifiers/strings.
 pub fn contains_callback_data_id(xmsql: &str) -> bool {
-    xmsql.to_ascii_uppercase().contains("CALLBACKDATAID")
+    let cleaned = crate::safety::strip_dax_comments_and_literals(xmsql).to_ascii_uppercase();
+    [
+        "CALLBACKDATAID",
+        "ENCODECALLBACK",
+        "LOGABSVALUECALLBACK",
+        "ROUNDVALUECALLBACK",
+        "MINMAXCOLUMNPOSITIONCALLBACK",
+    ]
+    .iter()
+    .any(|kw| {
+        cleaned.match_indices(kw).any(|(idx, _)| {
+            cleaned[idx + kw.len()..]
+                .trim_start()
+                .starts_with('(')
+        })
+    })
 }
 
 /// Clean internal VertiPaq `$Table` / numeric lineage noise from xmSQL while keeping
@@ -410,14 +435,18 @@ pub fn clean_xmsql(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-/// Extract estimated rows and KB from Analysis Services xmSQL footer comments when present,
-/// e.g. `.. Estimated size (volume, marshalling bytes): rows=1420, bytes=22720`.
+/// Extract estimated rows and KB from the trailing Analysis Services xmSQL footer comment
+/// (searches from the end via `rfind` so `WHERE` string predicates cannot spoof metrics).
 fn parse_xmsql_estimates(xmsql: &str) -> (Option<u64>, Option<u64>) {
     let mut rows = None;
     let mut kb = None;
     let lower = xmsql.to_ascii_lowercase();
-    if let Some(idx) = lower.find("rows=") {
-        let num: String = lower[idx + 5..]
+    let tail = lower
+        .rfind("estimated size")
+        .map(|i| &lower[i..])
+        .unwrap_or_else(|| lower.lines().last().unwrap_or(&lower));
+    if let Some(idx) = tail.rfind("rows=") {
+        let num: String = tail[idx + 5..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -425,8 +454,8 @@ fn parse_xmsql_estimates(xmsql: &str) -> (Option<u64>, Option<u64>) {
             rows = Some(v);
         }
     }
-    if let Some(idx) = lower.find("bytes=") {
-        let num: String = lower[idx + 6..]
+    if let Some(idx) = tail.rfind("bytes=") {
+        let num: String = tail[idx + 6..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -437,7 +466,7 @@ fn parse_xmsql_estimates(xmsql: &str) -> (Option<u64>, Option<u64>) {
     (rows, kb)
 }
 
-/// Extract Logical (Subclass 1) and Physical (Subclass 2) DAX Query Plans from trace events.
+/// Extract Logical (Subclass 1/3) and Physical (Subclass 2/4) DAX Query Plans from trace events.
 pub fn build_query_plan(events: &[RawTraceEvent]) -> Option<DaxQueryPlan> {
     let mut raw_logical = String::new();
     let mut raw_physical = String::new();
@@ -445,13 +474,13 @@ pub fn build_query_plan(events: &[RawTraceEvent]) -> Option<DaxQueryPlan> {
     for ev in events {
         if ev.event_class == EVT_DAX_QUERY_PLAN {
             match ev.event_subclass {
-                1 => {
+                1 | 3 => {
                     if !raw_logical.is_empty() {
                         raw_logical.push('\n');
                     }
                     raw_logical.push_str(ev.text_data.trim_end());
                 }
-                2 => {
+                2 | 4 => {
                     if !raw_physical.is_empty() {
                         raw_physical.push('\n');
                     }

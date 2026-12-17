@@ -457,14 +457,23 @@ pub async fn resolve_xmla_https_endpoint(
         .or_else(|| trimmed.strip_prefix("ASAZURE://"))
     {
         let mut parts = rest.splitn(2, '/');
-        let host = parts.next().unwrap_or("").trim();
+        let host = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let server = parts.next().unwrap_or("").trim().trim_end_matches('/');
-        if host.is_empty() || server.is_empty() {
-            return Err("Invalid asazure:// URI. Expected asazure://<region>.asazure.windows.net/<server>".to_string());
+        if host.is_empty()
+            || server.is_empty()
+            || !host.ends_with(".asazure.windows.net")
+            || host.contains(['@', '?', '#', '/', '\\'])
+        {
+            return Err(
+                "Invalid asazure:// URI. Expected asazure://<region>.asazure.windows.net/<server>"
+                    .to_string(),
+            );
         }
-        let url = format!("https://{}/webapi/xmla?server={}", host, server);
-        validate_microsoft_https_url(&url)?;
-        return Ok(url);
+        let mut url = validate_microsoft_https_url(&format!("https://{}/webapi/xmla", host))?;
+        url.query_pairs_mut().append_pair("server", server);
+        let final_url = url.to_string();
+        validate_microsoft_https_url(&final_url)?;
+        return Ok(final_url);
     }
 
     // 3. Power BI / Fabric (`powerbi://api.powerbi.com/v1.0/myorg/<Workspace>` or plain Workspace Name/GUID)

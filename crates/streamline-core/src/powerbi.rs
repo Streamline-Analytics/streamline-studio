@@ -5,6 +5,8 @@ use crate::models::{
     ActiveSessionItem, AuthMode, ColumnDef, ColumnItem, ConnectionProfile, ObjectItem,
     PlanOperator, QueryMessage, QueryResultPayload, ResultSetGrid,
 };
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,6 +17,8 @@ use streamline_dax::models::{
 use streamline_dax::DaxEngine;
 
 static PBI_AZ_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+type SchemaCacheMap = HashMap<(String, String), (ModelSchema, Instant)>;
+static SCHEMA_CACHE: Lazy<Mutex<SchemaCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Fetch a Power BI / Analysis Services Entra ID access token via `az` / `az.cmd`,
 /// cached in memory for 40 minutes.
@@ -77,6 +81,12 @@ pub fn clear_powerbi_az_token_cache() {
 
 /// Resolve a Power BI / Analysis Services Bearer token for a `ConnectionProfile`.
 pub async fn resolve_token(profile: &ConnectionProfile) -> Result<Option<String>, String> {
+    if profile.engine != crate::models::EngineKind::PowerBi {
+        return Err(format!(
+            "Refused to send credentials for '{}' engine to Power BI / XMLA.",
+            profile.engine.as_str()
+        ));
+    }
     if is_local_desktop(profile) {
         return Ok(None);
     }
@@ -251,10 +261,25 @@ pub async fn load_schema(
     } else {
         database.trim()
     };
+    let cache_key = (profile.host.trim().to_ascii_lowercase(), model.to_ascii_lowercase());
+    if let Ok(guard) = SCHEMA_CACHE.lock() {
+        if let Some((schema, fetched)) = guard.get(&cache_key) {
+            if fetched.elapsed() < Duration::from_secs(60) {
+                return Ok(schema.clone());
+            }
+        }
+    }
     let tok = resolve_token(profile)
         .await?
-        .ok_or_else(|| "Power BI token required for XMLA schema discovery.".to_string())?;
-    DaxEngine::load_schema(profile.host.trim(), model, &tok).await
+        .ok_or_else(|| "Power BI token required for XMLA/REST schema discovery.".to_string())?;
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    let schema =
+        DaxEngine::load_schema_with_ids(profile.host.trim(), ws_id, model, ds_id, &tok).await?;
+    if let Ok(mut guard) = SCHEMA_CACHE.lock() {
+        guard.insert(cache_key, (schema.clone(), Instant::now()));
+    }
+    Ok(schema)
 }
 
 pub async fn list_objects(
@@ -420,15 +445,31 @@ pub async fn execute_query(
         });
     }
 
-    // Map DAX Physical/Logical Query Plan into `PlanOperator` so Streamline Studio's
-    // existing Visual Execution Plan canvas renders DAX plans natively too!
     let plan_tree = resp.query_plan.as_ref().and_then(|qp| {
         let nodes = if !qp.physical_plan.is_empty() {
             &qp.physical_plan
         } else {
             &qp.logical_plan
         };
-        nodes.first().map(|root| dax_node_to_plan_op(root, 0))
+        if nodes.len() == 1 {
+            Some(dax_node_to_plan_op(&nodes[0], 0))
+        } else if nodes.len() > 1 {
+            Some(PlanOperator {
+                id: "dax-root".to_string(),
+                physical_op: "DAX Query Plan".to_string(),
+                logical_op: format!("{} root statements", nodes.len()),
+                estimated_cost_pct: 0.0,
+                subtree_cost: 0.0,
+                estimated_rows: 0.0,
+                actual_rows: None,
+                actual_elapsed_ms: None,
+                actual_cpu_ms: None,
+                object_name: None,
+                children: nodes.iter().map(|n| dax_node_to_plan_op(n, 1)).collect(),
+            })
+        } else {
+            None
+        }
     });
     let plan_xml = resp.query_plan.as_ref().map(|qp| {
         format!(
@@ -443,6 +484,7 @@ pub async fn execute_query(
         .map(|s| s.total_ms as i64)
         .or(Some(resp.execution_ms as i64));
 
+    let has_plan = resp.query_plan.is_some();
     Ok(QueryResultPayload {
         result_sets,
         messages,
@@ -451,7 +493,7 @@ pub async fn execute_query(
         data_scanned_bytes: None,
         plan_xml,
         plan_tree,
-        plan_mode: if capture_plan {
+        plan_mode: if has_plan {
             Some("actual".to_string())
         } else {
             None
@@ -499,6 +541,24 @@ pub async fn list_activity(
     let model = database
         .filter(|s| !s.is_empty())
         .unwrap_or(profile.database.trim());
+    if !profile.host.trim().to_ascii_lowercase().starts_with("asazure://") {
+        if let Some(ctx) = streamline_dax::resolve_pbi_context(
+            &tok,
+            profile.host.trim(),
+            Some(profile.warehouse.trim()).filter(|s| !s.is_empty()),
+            model,
+            Some(profile.catalog.trim()).filter(|s| !s.is_empty()),
+        )
+        .await
+        {
+            if !ctx.is_on_dedicated_capacity {
+                return Err(format!(
+                    "Activity Monitor ($SYSTEM.DISCOVER_SESSIONS) is not available on Power BI Pro workspace '{}' — Fabric / Premium capacity with XMLA endpoint is required.",
+                    ctx.workspace_name
+                ));
+            }
+        }
+    }
     let mut client =
         streamline_dax::xmla_http::XmlaHttpClient::connect(profile.host.trim(), model, &tok)
             .await?;
@@ -575,7 +635,18 @@ pub async fn analyze_vertipaq(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(profile.database.trim());
-    DaxEngine::analyze_vertipaq(profile.host.trim(), model, &tok, options, export_vpax_path).await
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    DaxEngine::analyze_vertipaq_with_ids(
+        profile.host.trim(),
+        ws_id,
+        model,
+        ds_id,
+        &tok,
+        options,
+        export_vpax_path,
+    )
+    .await
 }
 
 pub async fn benchmark_query(
@@ -592,7 +663,19 @@ pub async fn benchmark_query(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(profile.database.trim());
-    DaxEngine::benchmark_query(profile.host.trim(), model, &tok, query_name, dax, cfg).await
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    DaxEngine::benchmark_query_with_ids(
+        profile.host.trim(),
+        ws_id,
+        model,
+        ds_id,
+        &tok,
+        query_name,
+        dax,
+        cfg,
+    )
+    .await
 }
 
 pub async fn benchmark_group(
@@ -608,7 +691,18 @@ pub async fn benchmark_group(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(profile.database.trim());
-    DaxEngine::benchmark_group(profile.host.trim(), model, &tok, queries, cfg).await
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    DaxEngine::benchmark_group_with_ids(
+        profile.host.trim(),
+        ws_id,
+        model,
+        ds_id,
+        &tok,
+        queries,
+        cfg,
+    )
+    .await
 }
 
 pub async fn refresh_model(

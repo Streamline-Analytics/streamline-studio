@@ -59,6 +59,7 @@ pub fn load_secret(id: &str, field: &str) -> Option<String> {
 }
 
 pub fn delete_secrets(id: &str) {
+    crate::entra_sso::clear_cached_token(id);
     for field in [
         "password",
         "access_token",
@@ -67,6 +68,7 @@ pub fn delete_secrets(id: &str) {
         "google_refresh_token",
         "entra_refresh_sql",
         "entra_refresh_databricks",
+        "entra_refresh_powerbi",
         "aws_sso_access_token",
         "ssh_password",
         "ssh_passphrase",

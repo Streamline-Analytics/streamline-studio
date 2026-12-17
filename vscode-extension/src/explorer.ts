@@ -93,18 +93,25 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
           node.conn.name,
           vscode.TreeItemCollapsibleState.Collapsed
         );
-        item.description = node.conn.engine.toUpperCase();
-        item.tooltip = `${node.conn.name} (${node.conn.engine.toUpperCase()}) — ${
+        const engineLabel =
+          node.conn.engine === "power_bi" ? "DAX" : node.conn.engine.toUpperCase();
+        item.description = engineLabel;
+        item.tooltip = `${node.conn.name} (${engineLabel}) — ${
           node.conn.host || node.conn.file_path || node.conn.database || "local"
         }`;
-        item.contextValue = "connection";
+        item.contextValue =
+          node.conn.engine === "power_bi" ? "connection.power_bi" : "connection";
         item.iconPath = new vscode.ThemeIcon("database");
         return item;
       }
       case "database": {
         const item = new vscode.TreeItem(node.db, vscode.TreeItemCollapsibleState.Collapsed);
-        item.contextValue = "database";
-        item.tooltip = `Database: ${node.db} on ${node.conn.name}`;
+        item.contextValue =
+          node.conn.engine === "power_bi" ? "database.power_bi" : "database";
+        item.tooltip =
+          node.conn.engine === "power_bi"
+            ? `Semantic Model: ${node.db} on ${node.conn.name}`
+            : `Database: ${node.db} on ${node.conn.name}`;
         item.iconPath = new vscode.ThemeIcon("server");
         return item;
       }
@@ -114,6 +121,8 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             ? "Tables"
             : node.folderKind === "VIEW"
             ? "Views"
+            : node.conn.engine === "power_bi"
+            ? "Measures"
             : "Programmability";
         const countLabel =
           this.filterText && node.items.length !== node.totalCount
@@ -129,19 +138,26 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         return item;
       }
       case "object": {
-        const label =
-          node.obj.schema && node.obj.schema !== node.db
-            ? `${node.obj.schema}.${node.obj.name}`
-            : node.obj.name;
+        const isPowerBi = node.conn.engine === "power_bi";
         const isRoutine = node.obj.kind === "PROCEDURE" || node.obj.kind === "FUNCTION";
+        const label = isPowerBi
+          ? isRoutine
+            ? `[${node.obj.name}]`
+            : node.obj.name
+          : node.obj.schema && node.obj.schema !== node.db
+          ? `${node.obj.schema}.${node.obj.name}`
+          : node.obj.name;
         const item = new vscode.TreeItem(
           label,
           isRoutine
             ? vscode.TreeItemCollapsibleState.None
             : vscode.TreeItemCollapsibleState.Collapsed
         );
+        if (isPowerBi && isRoutine && node.obj.schema) {
+          item.description = node.obj.schema;
+        }
         item.contextValue = isRoutine ? "routine" : node.obj.kind.toLowerCase();
-        item.tooltip = `${node.obj.kind}: ${label} (${node.conn.name} / ${node.db})`;
+        item.tooltip = `${isPowerBi && isRoutine ? "MEASURE" : node.obj.kind}: ${label} (${node.conn.name} / ${node.db})`;
         item.iconPath = new vscode.ThemeIcon(
           node.obj.kind === "VIEW" ? "eye" : isRoutine ? "symbol-method" : "table"
         );

@@ -447,12 +447,28 @@ pub async fn load_model_schema_rest(
         if name.is_empty() {
             continue;
         }
+        // Normalize human-readable INFO.VIEW.COLUMNS() DataType labels to match TMSCHEMA_*
+        let norm_dtype = match get_view_str(&r, "DATATYPE").trim().to_ascii_lowercase().as_str() {
+            "date/time" | "datetime" => "datetime".to_string(),
+            "whole number" | "integer" | "int64" => "int64".to_string(),
+            "decimal number" | "double" | "number" => "double".to_string(),
+            "fixed decimal number" | "currency" | "decimal" => "decimal".to_string(),
+            "true/false" | "boolean" | "bool" => "boolean".to_string(),
+            "text" | "string" => "string".to_string(),
+            other => other.to_string(),
+        };
+        let tname = get_view_str(&r, "TABLE");
+        let tid = tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&tname))
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         columns.push(ModelColumn {
             id: get_view_str(&r, "ID"),
-            table_id: String::new(),
-            table_name: get_view_str(&r, "TABLE"),
+            table_id: tid,
+            table_name: tname,
             name,
-            data_type: get_view_str(&r, "DATATYPE").to_ascii_lowercase(),
+            data_type: norm_dtype,
             column_type: if col_type.is_empty() {
                 "Data".to_string()
             } else {
@@ -515,6 +531,13 @@ pub async fn load_model_schema_rest(
 
     let mut relationships = Vec::with_capacity(rel_rows.len());
     for r in rel_rows {
+        let cf_raw = get_view_str(&r, "CROSSFILTERINGBEHAVIOR");
+        let cf_norm = match cf_raw.trim().to_ascii_lowercase().as_str() {
+            "both" | "bothdirections" => "BothDirections".to_string(),
+            "single" | "singledirection" | "onedirection" => "SingleDirection".to_string(),
+            "automatic" => "Automatic".to_string(),
+            _ => cf_raw,
+        };
         relationships.push(ModelRelationship {
             id: get_view_str(&r, "ID"),
             name: get_view_str(&r, "NAME"),
@@ -523,7 +546,7 @@ pub async fn load_model_schema_rest(
             to_table: get_view_str(&r, "TOTABLE"),
             to_column: get_view_str(&r, "TOCOLUMN"),
             is_active: get_view_bool(&r, "ISACTIVE", true),
-            cross_filtering: get_view_str(&r, "CROSSFILTERINGBEHAVIOR"),
+            cross_filtering: cf_norm,
             from_cardinality: get_view_str(&r, "FROMCARDINALITY"),
             to_cardinality: get_view_str(&r, "TOCARDINALITY"),
         });

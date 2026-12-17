@@ -177,6 +177,11 @@ export interface LocalPbiInstance {
   pid?: number | null;
 }
 
+export interface DaxQueryPlan {
+  physical_plan?: string | null;
+  logical_plan?: string | null;
+}
+
 export interface QueryResultPayload {
   result_sets: ResultSetGrid[];
   messages: { level: string; text: string }[];
@@ -186,6 +191,7 @@ export interface QueryResultPayload {
   plan_tree?: PlanOperator | null;
   plan_mode?: string | null;
   server_timings?: ServerTimings | null;
+  dax_plan?: DaxQueryPlan | null;
 }
 
 export interface TopValueItem {

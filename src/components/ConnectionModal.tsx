@@ -304,12 +304,19 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
               <select
                 className="select-input"
                 value={form.auth_mode}
-                onChange={(e) => setForm({ ...form, auth_mode: e.target.value as AuthMode })}
+                onChange={(e) => {
+                  const nextAuth = e.target.value as AuthMode;
+                  setForm((f) => ({
+                    ...f,
+                    auth_mode: nextAuth,
+                    port: nextAuth === "local_desktop" ? 0 : 443,
+                  }));
+                }}
               >
                 <option value="entra_sso">Microsoft Entra ID — Browser SSO (MFA)</option>
-                <option value="azure_cli">Azure CLI (`az login`)</option>
+                <option value="azure_cli">Azure CLI (az login)</option>
                 <option value="access_token">Raw Power BI / XMLA Bearer Token</option>
-                <option value="local_desktop">Local Power BI Desktop (`msmdsrv.exe` TCP)</option>
+                <option value="local_desktop">Local Power BI Desktop (msmdsrv.exe TCP · Windows)</option>
               </select>
             ) : (
               <select
@@ -327,11 +334,33 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
 
           {form.engine === "power_bi" && (
             <>
+              <div
+                className="form-field full"
+                style={{
+                  display: "block",
+                  padding: "9px 11px",
+                  borderRadius: 6,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border)",
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                  lineHeight: 1.5,
+                }}
+              >
+                <div>
+                  <strong style={{ color: "var(--text-primary)" }}>Fabric / Premium / PPU:</strong> Full XMLA endpoint
+                  (Server Timings, Query Plans, VertiPaq byte metrics &amp; ClearCache).
+                </div>
+                <div style={{ marginTop: 3 }}>
+                  <strong style={{ color: "var(--text-primary)" }}>Power BI Pro:</strong> Automatically routes to Power BI REST (
+                  <code>executeQueries</code> + <code>INFO.VIEW.*()</code>) — no XMLA endpoint required.
+                </div>
+              </div>
               {form.auth_mode === "local_desktop" ? (
                 <>
                   <div className="form-field full">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <label>Local Power BI Desktop Host &amp; Port</label>
+                      <label>Local Power BI Desktop Host &amp; Port (Windows only)</label>
                       <button
                         type="button"
                         className="btn"
@@ -345,6 +374,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                                 ...f,
                                 host: `127.0.0.1:${found[0].port}`,
                                 port: found[0].port,
+                                database: found[0].database_name || f.database,
                               }));
                               setTestMsg({
                                 ok: true,
@@ -353,7 +383,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                             } else {
                               setTestMsg({
                                 ok: false,
-                                text: "No local Power BI Desktop instances detected. Open a .pbix/.pbip first or enter localhost:<port>.",
+                                text: "No local Power BI Desktop instances detected. Open a .pbix/.pbip on Windows first or enter 127.0.0.1:<port>.",
                               });
                             }
                           } catch (e) {
@@ -374,9 +404,18 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       <select
                         className="select-input"
                         style={{ marginTop: 6 }}
+                        value={form.port}
                         onChange={(e) => {
                           const p = Number(e.target.value);
-                          if (p > 0) setForm((f) => ({ ...f, host: `127.0.0.1:${p}`, port: p }));
+                          const chosen = localInstances.find((x) => x.port === p);
+                          if (p > 0) {
+                            setForm((f) => ({
+                              ...f,
+                              host: `127.0.0.1:${p}`,
+                              port: p,
+                              database: chosen?.database_name || f.database,
+                            }));
+                          }
                         }}
                       >
                         {localInstances.map((inst) => (
@@ -391,7 +430,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
               ) : (
                 <>
                   <div className="form-field full">
-                    <label>Workspace Name, GUID, or XMLA Endpoint (`powerbi://...` / `asazure://...`)</label>
+                    <label>Workspace Name, GUID, or XMLA Endpoint (powerbi://... or asazure://...)</label>
                     <input
                       className="text-input"
                       placeholder="powerbi://api.powerbi.com/v1.0/myorg/MyWorkspace  or  My Workspace"
@@ -409,7 +448,9 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                     />
                   </div>
                   <div className="form-field">
-                    <label>Dataset GUID (optional — disambiguates duplicates)</label>
+                    <label title="Optional dataset GUID to disambiguate duplicate semantic model names">
+                      Dataset GUID (optional)
+                    </label>
                     <input
                       className="text-input"
                       placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"

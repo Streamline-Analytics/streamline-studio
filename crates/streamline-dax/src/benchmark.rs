@@ -92,8 +92,10 @@ async fn execute_single_run(
     warnings: &mut Vec<String>,
 ) -> Result<BenchmarkRunSample, String> {
     if cfg.collect_server_timings {
+        let started = Instant::now();
         match trace::execute_with_trace(client, dax, cfg.max_rows, true, false).await {
             Ok((sets, timings_opt, _plan_opt, trace_warns)) => {
+                let wall_ms = started.elapsed().as_millis() as u64;
                 for w in trace_warns {
                     if !warnings.contains(&w) {
                         warnings.push(w);
@@ -115,9 +117,26 @@ async fn execute_single_run(
                         rows_returned,
                     });
                 }
+                // Query already ran once inside execute_with_trace — return immediately so we never double-execute a cold run!
+                return Ok(BenchmarkRunSample {
+                    iteration,
+                    cache_state: cache_state.to_string(),
+                    total_ms: wall_ms,
+                    fe_ms: None,
+                    se_ms: None,
+                    se_cpu_ms: None,
+                    se_queries: None,
+                    se_cache_hits: None,
+                    dq_ms: None,
+                    callback_data_id_count: None,
+                    rows_returned,
+                });
             }
             Err(e) => {
-                let msg = format!("Server Timings trace unavailable, falling back to wall-clock timing: {}", e);
+                let msg = format!(
+                    "Server Timings trace unavailable, falling back to wall-clock timing: {}",
+                    e
+                );
                 if !warnings.contains(&msg) {
                     warnings.push(msg);
                 }
