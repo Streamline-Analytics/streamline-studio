@@ -2,6 +2,14 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 0.6.6
+
+### Full Pure-Rust Fabric / Power BI Premium XMLA, Live Server Timings & Cross-Platform Updater
+- **Full 5-Step Fabric / Power BI Premium XMLA Handshake:** Native pure-Rust `wabi-*` home-cluster routing, `getDatabaseName`, `generateastoken` (`MwcToken`), `clusterResolve`, and PaaS XMLA capability negotiation (`pbidedicated.windows.net/webapi/xmla`) — unlocking byte-level **VertiPaq Analyzer**, **Measure DAX expressions**, **Live Profiler Server Timings (FE / SE / xmSQL / Cache)**, and **`<ClearCache>` Cold/Warm Benchmarks** natively on macOS, Windows, and Linux with zero `.NET` or `ADOMD.NET`.
+- **Microsoft Power BI Public Client Entra SSO:** Upgraded Power BI / Fabric browser SSO to Microsoft's first-party Power BI public client with full delegated XMLA scopes, hardened `GET`/`POST` loopback callback, and `Test Connection` SSO trigger before saving.
+- **DAX UX & Workspace Polish:** Click any measure in Object Explorer to open its `.dax` script, resizable/maximizable VertiPaq modal, zero-tab empty workspace & `Close All` tabs, scrollable Messages pane, and DAX-aware AI Copilot rewriting.
+- **Cross-Platform Update Checker (Desktop + CLI + Extension):** Silent startup update checks + `Streamline: Check for Updates` command, `streamline update [--download]`, and exact OS/arch/Portable ZIP asset selection for macOS Universal, Windows x64/ARM64 (Installer & Portable), and Linux x64/ARM64.
+
 ## 0.6.5
 
 ### Pure-Rust DAX Studio & Power BI Semantic Model Engine (13th Engine)
