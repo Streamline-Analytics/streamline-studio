@@ -743,18 +743,14 @@ async fn resolve_powerbi_xmla_connection(
                                 .to_string(),
                         );
                     }
-                    if let Some(db_guid) = entry
-                        .get("databaseName")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        as_catalog = db_guid.to_string();
-                    }
+                    // Power BI / Fabric XMLA expects the friendly dataset display name in `<Catalog>`
+                    // (not the internal `databaseName` GUID returned by `getDatabaseName`).
                     if let Some(ds_name) = entry
                         .get("datasetName")
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                     {
+                        as_catalog = ds_name.to_string();
                         resolved_dataset_name = Some(ds_name.to_string());
                     }
                 }

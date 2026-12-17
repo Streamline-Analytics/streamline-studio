@@ -112,8 +112,8 @@ pub async fn execute_with_trace(
         .await
     });
 
-    // Give the trace subscription a brief head-start to attach before firing the DAX query
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Give the trace subscription time to attach over cloud HTTPS before firing the DAX query
+    tokio::time::sleep(Duration::from_millis(800)).await;
 
     let started = Instant::now();
     let query_res = query_client.execute_statement(dax, max_rows).await;
@@ -124,7 +124,7 @@ pub async fn execute_with_trace(
     }
 
     // Allow asynchronous Analysis Services trace ring-buffer to flush QueryEnd/DAXQueryPlan before <Delete>
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
 
     // Delete the trace on a FRESH session so <Delete> never deadlocks behind <Subscribe>
     let delete_xml = build_delete_trace_xml(&trace_id);
@@ -205,10 +205,22 @@ pub fn build_create_trace_xml(
 
     // Official SSAS TraceColumn IDs:
     // 0=EventClass, 1=EventSubclass, 3=StartTime, 4=EndTime, 5=Duration, 6=CpuTime, 39=SessionID, 42=TextData
+    // Only *End events support EndTime(4)/Duration(5)/CpuTime(6); QueryBegin(9) has StartTime(3)
+    // but not EndTime/Duration/CpuTime; CacheMatch(85) and DAXQueryPlan(112) have neither StartTime nor EndTime!
     let mut events_xml = String::new();
     for eid in event_ids {
+        let cols: &[u32] = match eid {
+            EVT_QUERY_END | EVT_VERTIPAQ_SE_END => &[0, 1, 3, 4, 5, 6, 39, 42],
+            EVT_DIRECT_QUERY_END => &[0, 3, 4, 5, 39, 42],
+            EVT_QUERY_BEGIN => &[0, 1, 3, 39, 42],
+            _ => &[0, 1, 39, 42],
+        };
+        let cols_xml: String = cols
+            .iter()
+            .map(|c| format!("<ColumnID>{c}</ColumnID>"))
+            .collect();
         events_xml.push_str(&format!(
-            r#"<Event><EventID>{eid}</EventID><Columns><ColumnID>0</ColumnID><ColumnID>1</ColumnID><ColumnID>3</ColumnID><ColumnID>4</ColumnID><ColumnID>5</ColumnID><ColumnID>6</ColumnID><ColumnID>39</ColumnID><ColumnID>42</ColumnID></Columns></Event>"#
+            r#"<Event><EventID>{eid}</EventID><Columns>{cols_xml}</Columns></Event>"#
         ));
     }
 
