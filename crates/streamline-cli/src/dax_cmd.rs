@@ -1064,6 +1064,13 @@ pub async fn try_handle_dax_rpc(
             let p = require_pbi(params)?;
             let db = params.get("database").and_then(|v| v.as_str());
             let dax = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            if params
+                .get("readOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                streamline_dax::safety::validate_read_only_dax(dax)?;
+            }
             let qname = params.get("queryName").and_then(|v| v.as_str()).unwrap_or("Query");
             let cfg = BenchmarkConfig {
                 cold_runs: params.get("coldRuns").and_then(|v| v.as_u64()).unwrap_or(2).min(20) as usize,

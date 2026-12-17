@@ -20,6 +20,7 @@ import {
   SavedSnippet,
   StreamlineRpcClient,
   TableProfileReport,
+  VertiPaqReport,
 } from "./rpcClient";
 import {
   openDaxBenchmarkPanel,
@@ -1534,6 +1535,102 @@ export function activate(context: vscode.ExtensionContext): void {
             readOnly: true,
           });
           return wrapText(JSON.stringify(res, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_vertipaq", {
+        invoke: async ({ input }) => {
+          const conn = await findConn(String(input.connection || ""));
+          if (conn.engine !== "power_bi") {
+            throw new Error(
+              `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+            );
+          }
+          const rep = await rpc.call<VertiPaqReport>("dax_vertipaq", {
+            profile: conn,
+            database: input.database ? String(input.database) : conn.database || "",
+            withDataStats: Boolean(input.with_data_stats),
+            exportVpaxPath: "",
+          });
+          // Keep payload LLM-context friendly while preserving full summary, tables, relationships & diagnostics
+          const compact = {
+            summary: rep.summary,
+            diagnostics: rep.diagnostics,
+            tables: rep.tables,
+            relationships: rep.relationships,
+            top_columns: rep.columns.slice(0, 100),
+            total_columns_count: rep.columns.length,
+          };
+          return wrapText(JSON.stringify(compact, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_server_timings", {
+        invoke: async ({ input }) => {
+          const conn = await findConn(String(input.connection || ""));
+          if (conn.engine !== "power_bi") {
+            throw new Error(
+              `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+            );
+          }
+          const query = String(input.query || "").trim();
+          if (!query) {
+            throw new Error("DAX query is required.");
+          }
+          const rawMax = Number(input.max_rows);
+          const safeMaxRows =
+            Number.isFinite(rawMax) && rawMax > 0 ? Math.min(Math.floor(rawMax), 2000) : 200;
+          const res = await rpc.call("execute_query", {
+            profile: conn,
+            database: input.database ? String(input.database) : conn.database || null,
+            sql: query,
+            maxRows: safeMaxRows,
+            estimatedPlan: false,
+            actualPlan: true,
+            readOnly: true,
+          });
+          return wrapText(JSON.stringify(res, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_benchmark", {
+        invoke: async ({ input }) => {
+          const conn = await findConn(String(input.connection || ""));
+          if (conn.engine !== "power_bi") {
+            throw new Error(
+              `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+            );
+          }
+          const query = String(input.query || "").trim();
+          if (!query) {
+            throw new Error("DAX query is required.");
+          }
+          const rawCold = Number(input.cold_runs);
+          const rawWarm = Number(input.warm_runs);
+          const coldRuns = Number.isFinite(rawCold)
+            ? Math.max(0, Math.min(Math.floor(rawCold), 5))
+            : 2;
+          const warmRuns = Number.isFinite(rawWarm)
+            ? Math.max(1, Math.min(Math.floor(rawWarm), 10))
+            : 3;
+          const rep = await rpc.call<BenchmarkReport>("dax_benchmark", {
+            profile: conn,
+            database: input.database ? String(input.database) : conn.database || "",
+            queryName: String(input.query_name || "LM_Query.dax"),
+            query,
+            coldRuns,
+            warmRuns,
+            collectServerTimings: true,
+            readOnly: true,
+          });
+          return wrapText(JSON.stringify(rep, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_format", {
+        invoke: async ({ input }) => {
+          const query = String(input.query || "");
+          if (!query.trim()) {
+            throw new Error("DAX query is required.");
+          }
+          const formatted = await rpc.call<string>("dax_format", { query });
+          return wrapText(formatted);
         },
       })
     );

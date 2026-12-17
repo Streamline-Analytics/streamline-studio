@@ -479,8 +479,8 @@
     "languageModelTools": [
       {
         "name": "streamline_list_connections",
-        "displayName": "Streamline: List Database Connections",
-        "modelDescription": "List all saved Streamline Studio database connections (Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite).",
+        "displayName": "Streamline: List Database & Power BI Connections",
+        "modelDescription": "List all saved Streamline Studio database and Power BI / Fabric Semantic Model connections (Power BI / DAX, Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite).",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -488,13 +488,13 @@
       },
       {
         "name": "streamline_list_objects",
-        "displayName": "Streamline: List Tables & Views",
-        "modelDescription": "List tables, views, procedures, and functions in a Streamline Studio database connection.",
+        "displayName": "Streamline: List Tables, Views & Measures",
+        "modelDescription": "List tables, views, procedures, functions, or Power BI Semantic Model tables & DAX measures in a Streamline Studio connection.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "connection": { "type": "string", "description": "Connection name or ID" },
-            "database": { "type": "string", "description": "Database / dataset / schema name" }
+            "database": { "type": "string", "description": "Database / semantic model / dataset / schema name" }
           },
           "required": ["connection", "database"]
         }
@@ -516,8 +516,8 @@
       },
       {
         "name": "streamline_explain_query",
-        "displayName": "Streamline: Dry-Run / Explain SQL",
-        "modelDescription": "Validate SQL syntax and estimate execution cost with a zero-scan EXPLAIN / SHOWPLAN / BigQuery dryRun.",
+        "displayName": "Streamline: Dry-Run / Explain SQL or DAX",
+        "modelDescription": "Validate SQL/DAX syntax and inspect execution plan (zero-scan EXPLAIN / SHOWPLAN / BigQuery dryRun for SQL, or Physical/Logical DAX Query Plan via XMLA for Power BI).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -530,8 +530,8 @@
       },
       {
         "name": "streamline_execute_query",
-        "displayName": "Streamline: Execute Read-Only SQL",
-        "modelDescription": "Execute a read-only SELECT/WITH SQL query against any saved Streamline Studio database connection and return rows as JSON.",
+        "displayName": "Streamline: Execute Read-Only SQL or DAX",
+        "modelDescription": "Execute a read-only SELECT/WITH SQL query or EVALUATE/DEFINE DAX query against any saved Streamline Studio connection (including Power BI Pro & Fabric Semantic Models) and return rows as JSON.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -541,6 +541,64 @@
             "max_rows": { "type": "number" }
           },
           "required": ["connection", "sql"]
+        }
+      },
+      {
+        "name": "streamline_dax_vertipaq",
+        "displayName": "Streamline DAX: VertiPaq Analyzer",
+        "modelDescription": "Run the pure-Rust VertiPaq Analyzer on a Power BI / Fabric Semantic Model connection to inspect table & column memory size, cardinality, encoding, relationships, RI violations, and bloat diagnostics (e.g. AutoDateTime LocalDateTable, bi-di relationships, high-cardinality columns). Works on both Fabric/Premium XMLA and Power BI Pro REST.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved Power BI connection name or ID" },
+            "database": { "type": "string", "description": "Semantic model / dataset name (optional if set on connection)" },
+            "with_data_stats": { "type": "boolean", "description": "Include referential integrity (RI) violation counts (slower on huge models; default false)" }
+          },
+          "required": ["connection"]
+        }
+      },
+      {
+        "name": "streamline_dax_server_timings",
+        "displayName": "Streamline DAX: Server Timings & Query Plan",
+        "modelDescription": "Execute a read-only DAX query on a Power BI / Fabric XMLA Semantic Model or Local Power BI Desktop and capture Formula Engine (FE) vs Storage Engine (SE) split, xmSQL scans, cache hits, CALLBACKDATAID warnings, and Physical/Logical Query Plans.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved Power BI connection name or ID" },
+            "database": { "type": "string", "description": "Semantic model / dataset name" },
+            "query": { "type": "string", "description": "Read-only DAX query (EVALUATE / DEFINE)" },
+            "max_rows": { "type": "number", "description": "Max result rows to return (default 200, max 2000)" }
+          },
+          "required": ["connection", "query"]
+        }
+      },
+      {
+        "name": "streamline_dax_benchmark",
+        "displayName": "Streamline DAX: Cold/Warm Benchmark",
+        "modelDescription": "Benchmark a read-only DAX query with Cold (ClearCache on XMLA) and Warm runs, returning Min / Median / P95 / Max latency, average FE/SE milliseconds, and CALLBACKDATAID counts.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved Power BI connection name or ID" },
+            "database": { "type": "string", "description": "Semantic model / dataset name" },
+            "query": { "type": "string", "description": "Read-only DAX query (EVALUATE / DEFINE)" },
+            "query_name": { "type": "string", "description": "Optional benchmark label" },
+            "cold_runs": { "type": "number", "description": "Number of cold cache runs (0-5, default 2)" },
+            "warm_runs": { "type": "number", "description": "Number of warm cache runs (1-10, default 3)" }
+          },
+          "required": ["connection", "query"]
+        }
+      },
+      {
+        "name": "streamline_dax_format",
+        "displayName": "Streamline DAX: Format Query Offline",
+        "modelDescription": "Format a DAX query or measure expression offline using Streamline's pure-Rust DAX formatter (zero external API calls).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string", "description": "Raw DAX query or measure expression to format" }
+          },
+          "required": ["query"]
         }
       }
     ],
