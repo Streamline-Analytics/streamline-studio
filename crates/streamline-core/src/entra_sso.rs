@@ -14,27 +14,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Microsoft's official first-party public client ID supporting `http://localhost:<port>`
-/// loopback redirects on all Entra ID tenants without requiring custom app registration.
+/// loopback redirects with `response_mode=query` + PKCE on all Entra ID tenants without requiring
+/// custom app registration.
 const ENTRA_PUBLIC_CLIENT_ID: &str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
-
-/// Microsoft's official first-party Power BI / Power Query public client ID supporting
-/// `http://localhost:<port>` loopback + PKCE AND pre-authorized for both Power BI REST
-/// and Fabric / Premium XMLA (`*.pbidedicated.windows.net/webapi/xmla`).
-const POWERBI_PUBLIC_CLIENT_ID: &str = "a672d62c-fc7b-4e81-a576-e60dc46e951d";
 
 pub const SCOPE_SQL: &str = "https://database.windows.net//.default offline_access";
 pub const SCOPE_DATABRICKS: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default offline_access";
 pub const SCOPE_POWERBI: &str = "https://analysis.windows.net/powerbi/api/.default offline_access";
 pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
-pub const TAG_POWERBI: &str = "entra_refresh_powerbi_v2";
+pub const TAG_POWERBI: &str = "entra_refresh_powerbi";
 
-fn client_id_for_tag(resource_tag: &str) -> &'static str {
-    if resource_tag == TAG_POWERBI {
-        POWERBI_PUBLIC_CLIENT_ID
-    } else {
-        ENTRA_PUBLIC_CLIENT_ID
-    }
+fn client_id_for_tag(_resource_tag: &str) -> &'static str {
+    ENTRA_PUBLIC_CLIENT_ID
 }
 
 static ACCESS_TOKEN_CACHE: Lazy<Mutex<HashMap<(String, String), (String, Instant)>>> =
