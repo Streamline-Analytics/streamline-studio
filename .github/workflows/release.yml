@@ -468,7 +468,7 @@ jobs:
 
             url "https://github.com/Streamline-Analytics/streamline-studio/releases/download/v#{version}/Streamline.Studio_#{version}_universal.dmg"
             name "Streamline Studio"
-            desc "Native 12-engine SQL Management Studio (Fabric, SQL Server, Athena, Snowflake, Databricks, Postgres, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite)"
+            desc "Native 13-engine SQL & DAX Management Studio (Power BI / DAX Studio, VertiPaq Analyzer, Fabric, SQL Server, Athena, Snowflake, Databricks, Postgres, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite)"
             homepage "https://www.streamlineanalytics.ai/streamline-studio"
 
             livecheck do
@@ -489,7 +489,7 @@ jobs:
 
           cat > Formula/streamline.rb <<EOF
           class Streamline < Formula
-            desc "Pure-Rust 12-engine SQL CLI & MCP Server for Streamline Studio"
+            desc "Pure-Rust 13-engine SQL & DAX Studio CLI & MCP Server for Streamline Studio"
             homepage "https://www.streamlineanalytics.ai/streamline-studio"
             version "${VER}"
             license "MIT"
