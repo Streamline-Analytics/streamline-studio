@@ -13,8 +13,10 @@ One pure-Rust **SQL & DAX Management Studio** extension covering **13 cloud & lo
 
 - **Native `.dax` Editor & CodeLens:** `▶ Execute` (`⌘↵` / `F5`), `Query Plan`, `Server Timings`, `Format DAX` (100% offline), and `Benchmark` right at the top of every `.dax` file.
 - **Power BI Pro + Fabric Smart Routing:** Power BI Pro workspaces without XMLA endpoints automatically route to Power BI REST (`executeQueries` + `INFO.VIEW.*()`); Fabric / Premium / PPU & Local Power BI Desktop automatically unlock full XMLA traces, byte-level VertiPaq metrics, and `<ClearCache>`.
+- **All Queries Live Multi-Session Trace:** Capture live DAX/MDX queries from Power BI Service reports, Excel, and external clients over XMLA with Stop/Cancel, Copy Query, and Open in New Tab.
+- **Define Measure + All Dependencies & Calculation Groups:** Right-click any measure to recursively script it with all transitive measure dependencies, and browse/script **Calculation Groups**, Calculated Columns, and Calculated Tables directly from Object Explorer.
 - **Server Timings & Query Plans:** Formula Engine (FE) vs. Storage Engine (SE) split, xmSQL scans with `CALLBACKDATAID` warnings, cache hits, and Physical / Logical Query Plans.
-- **VertiPaq Analyzer & `.vpax` Export:** Right-click any Power BI connection or Semantic Model in Object Explorer to inspect Table & Column memory, cardinality, encoding, Relationships, Referential Integrity violations, automated bloat diagnostics (`LocalDateTable_*`, bi-di joins, high-cardinality columns), and export `.vpax`.
+- **VertiPaq Analyzer & Offline `.vpax` Viewer:** Right-click any Power BI connection or Semantic Model to inspect Table & Column memory, cardinality, encoding, Relationships, Referential Integrity violations, automated bloat diagnostics (`LocalDateTable_*`, bi-di joins, high-cardinality columns), export `.vpax`, or open existing `.vpax` archives offline (Streamline Studio, DAX Studio, and Bravo).
 - **Cold / Warm DAX Benchmarks:** Automated Cold (`<ClearCache>`) + Warm runs with Min / Median / P95 / Max latency and average FE / SE timings.
 
 ## Core SQL & AI Features

@@ -13,30 +13,133 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+pub fn validate_export_output_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Export path cannot be empty.".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Invalid export path: parent directory traversal ('..') is not allowed.".to_string());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refused symlink export directory '{}'.", parent.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("Export parent '{}' is not a directory.", parent.display()));
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refused overwriting symlink '{}'.", path.display()));
+        }
+        if meta.is_dir() {
+            return Err(format!("Export path '{}' is a directory.", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_csv_formula_cell(s: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed_start = s.trim_start_matches([' ', '\t', '\r', '\n']);
+    let first_raw = s.chars().next();
+    let first_trimmed = trimmed_start.chars().next();
+    let needs_quote = match first_trimmed {
+        Some('=' | '+' | '@') => true,
+        Some('-') => trimmed_start.trim().parse::<f64>().map(|f| !f.is_finite()).unwrap_or(true),
+        _ => matches!(first_raw, Some('\t' | '\r')),
+    };
+    if needs_quote {
+        std::borrow::Cow::Owned(format!("'{}", s))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub fn export_result_set(grid: &ResultSetGrid, path: &str, format: &str) -> Result<usize, String> {
+    validate_export_output_path(Path::new(path))?;
     match format.to_ascii_lowercase().as_str() {
-        "csv" => export_csv(grid, path),
+        "csv" => export_csv(grid, path, false),
+        "csv_bom" | "csv-bom" => export_csv(grid, path, true),
         "xlsx" | "excel" => export_xlsx(grid, path),
         "parquet" => export_parquet(grid, path),
         other => Err(format!("Unsupported export format: {}", other)),
     }
 }
 
-fn export_csv(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
-    let mut wtr = csv::Writer::from_path(path).map_err(|e| format!("CSV create failed: {}", e))?;
-    let headers: Vec<&str> = grid.columns.iter().map(|c| c.name.as_str()).collect();
-    wtr.write_record(&headers)
+fn export_csv(grid: &ResultSetGrid, path: &str, with_bom: bool) -> Result<usize, String> {
+    use std::io::Write;
+    let mut file = File::create(path).map_err(|e| format!("CSV create failed: {}", e))?;
+    if with_bom {
+        file.write_all(&[0xEF, 0xBB, 0xBF])
+            .map_err(|e| format!("CSV BOM write failed: {}", e))?;
+    }
+    let mut wtr = csv::Writer::from_writer(file);
+    let headers: Vec<std::borrow::Cow<'_, str>> = grid
+        .columns
+        .iter()
+        .map(|c| sanitize_csv_formula_cell(&c.name))
+        .collect();
+    wtr.write_record(headers.iter().map(|h| h.as_ref()))
         .map_err(|e| format!("CSV header write failed: {}", e))?;
     for row in &grid.rows {
-        let cells: Vec<&str> = row.iter().map(|c| c.as_deref().unwrap_or("")).collect();
-        wtr.write_record(&cells)
+        let cells: Vec<std::borrow::Cow<'_, str>> = row
+            .iter()
+            .map(|c| sanitize_csv_formula_cell(c.as_deref().unwrap_or("")))
+            .collect();
+        wtr.write_record(cells.iter().map(|c| c.as_ref()))
             .map_err(|e| format!("CSV row write failed: {}", e))?;
     }
     wtr.flush().map_err(|e| format!("CSV flush failed: {}", e))?;
     Ok(grid.rows.len())
 }
 
+fn is_safe_xlsx_number(val: &str) -> Option<f64> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed != val {
+        return None;
+    }
+    // Preserve leading '+' or leading zeros ('00123', '-00123') and >15-digit IDs (IEEE 754 precision limit)
+    if trimmed.starts_with('+') {
+        return None;
+    }
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if unsigned.starts_with('0') && unsigned.len() > 1 && !unsigned.starts_with("0.") {
+        return None;
+    }
+    let digit_count = unsigned.chars().filter(|c| c.is_ascii_digit()).count();
+    if digit_count > 15 {
+        return None;
+    }
+    let num = trimmed.parse::<f64>().ok()?;
+    if num.is_finite() {
+        Some(num)
+    } else {
+        None
+    }
+}
+
 fn export_xlsx(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
+    const EXCEL_MAX_DATA_ROWS: usize = 1_048_575;
+    const EXCEL_MAX_COLS: usize = 16_384;
+    if grid.rows.len() > EXCEL_MAX_DATA_ROWS {
+        return Err(format!(
+            "Excel (.xlsx) supports at most {} data rows (got {}). Export as CSV or Parquet instead.",
+            EXCEL_MAX_DATA_ROWS,
+            grid.rows.len()
+        ));
+    }
+    if grid.columns.len() > EXCEL_MAX_COLS {
+        return Err(format!(
+            "Excel (.xlsx) supports at most {} columns (got {}).",
+            EXCEL_MAX_COLS,
+            grid.columns.len()
+        ));
+    }
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
     let header_fmt = Format::new().set_bold();
@@ -52,13 +155,20 @@ fn export_xlsx(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
         let row_idx = (r + 1) as u32;
         for (c, cell) in row.iter().enumerate() {
             if let Some(val) = cell {
-                if let Ok(num) = val.parse::<f64>() {
-                    if num.is_finite() && !val.starts_with('0') || val == "0" || val.starts_with("0.") {
-                        let _ = sheet.write_number(row_idx, c as u16, num);
-                        continue;
-                    }
+                if let Some(num) = is_safe_xlsx_number(val) {
+                    sheet
+                        .write_number(row_idx, c as u16, num)
+                        .map_err(|e| format!("XLSX write number failed at row {}: {}", row_idx, e))?;
+                } else {
+                    let truncated: std::borrow::Cow<'_, str> = if val.chars().count() > 32_767 {
+                        std::borrow::Cow::Owned(val.chars().take(32_767).collect())
+                    } else {
+                        std::borrow::Cow::Borrowed(val)
+                    };
+                    sheet
+                        .write_string(row_idx, c as u16, truncated.as_ref())
+                        .map_err(|e| format!("XLSX write string failed at row {}: {}", row_idx, e))?;
                 }
-                let _ = sheet.write_string(row_idx, c as u16, val);
             }
         }
     }
@@ -71,6 +181,9 @@ fn export_xlsx(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
 }
 
 fn export_parquet(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
+    if grid.columns.is_empty() {
+        return Err("Cannot export a 0-column result set to Parquet.".to_string());
+    }
     let fields: Vec<Field> = grid
         .columns
         .iter()
@@ -81,7 +194,7 @@ fn export_parquet(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
     let nrows = grid.rows.len();
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(grid.columns.len());
     for ci in 0..grid.columns.len() {
-        let mut b = StringBuilder::with_capacity(nrows, nrows * 12);
+        let mut b = StringBuilder::with_capacity(nrows, nrows.saturating_mul(12));
         for row in &grid.rows {
             match row.get(ci).and_then(|o| o.as_deref()) {
                 Some(v) => b.append_value(v),
@@ -109,7 +222,21 @@ fn export_parquet(grid: &ResultSetGrid, path: &str) -> Result<usize, String> {
 }
 
 pub fn read_import_file(path: &str) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
-    let ext = Path::new(path)
+    let p = Path::new(path);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Invalid import path ('..' not allowed).".to_string());
+    }
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("Cannot inspect import file '{}': {}", path, e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("Refused symlink or non-regular import file '{}'.", path));
+    }
+    if meta.len() > 256 * 1024 * 1024 {
+        return Err("Refused import file larger than 256 MB.".to_string());
+    }
+    let ext = p
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -126,7 +253,14 @@ pub fn read_import_file(path: &str) -> Result<(Vec<String>, Vec<Vec<Option<Strin
                 .headers()
                 .map_err(|e| format!("CSV headers error: {}", e))?
                 .iter()
-                .map(|h| h.trim().to_string())
+                .enumerate()
+                .map(|(idx, h)| {
+                    if idx == 0 {
+                        h.trim_start_matches('\u{FEFF}').trim().to_string()
+                    } else {
+                        h.trim().to_string()
+                    }
+                })
                 .collect();
             let mut rows = Vec::new();
             for rec in rdr.records() {

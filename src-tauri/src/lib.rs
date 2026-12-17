@@ -1,19 +1,82 @@
 pub use streamline_core::*;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use streamline_core::models::{
     ActiveSessionItem, ColumnItem, ConnectionProfile, DiffReport, DiffRequest, EngineKind, ErGraph,
     FederationRequest, ImportColumnSpec, ImportPreview, ObjectItem, QueryResultPayload,
     ResultSetGrid, SavedSnippet, TableProfileReport,
 };
+#[cfg(target_os = "macos")]
+use tauri::{Emitter, Manager};
 use tauri::State;
 use tokio::task::AbortHandle;
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct LaunchArgs {
+    server: Option<String>,
+    database: Option<String>,
+    vpax_path: Option<String>,
+}
 
 struct AppState {
     active_queries: Mutex<HashMap<String, (u64, AbortHandle)>>,
     next_run_id: AtomicU64,
+    all_queries_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    launch_args: Mutex<LaunchArgs>,
+}
+
+fn sanitize_launch_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("%server%")
+        || trimmed.eq_ignore_ascii_case("%database%")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_launch_args() -> LaunchArgs {
+    let args: Vec<String> = std::env::args().collect();
+    let mut server = None;
+    let mut database = None;
+    let mut vpax_path = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--server" | "-s" => {
+                if let Some(val) = args.get(i + 1) {
+                    server = sanitize_launch_arg(val);
+                    i += 1;
+                }
+            }
+            "--database" | "-d" => {
+                if let Some(val) = args.get(i + 1) {
+                    database = sanitize_launch_arg(val);
+                    i += 1;
+                }
+            }
+            other if other.starts_with("--server=") => {
+                server = sanitize_launch_arg(other.trim_start_matches("--server="));
+            }
+            other if other.starts_with("--database=") => {
+                database = sanitize_launch_arg(other.trim_start_matches("--database="));
+            }
+            other if !other.starts_with('-') && other.to_ascii_lowercase().ends_with(".vpax") => {
+                vpax_path = sanitize_launch_arg(other);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    LaunchArgs {
+        server,
+        database,
+        vpax_path,
+    }
 }
 
 #[tauri::command]
@@ -596,6 +659,116 @@ async fn dax_refresh(
 }
 
 #[tauri::command]
+fn get_launch_args(state: State<'_, AppState>) -> LaunchArgs {
+    state
+        .launch_args
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(LaunchArgs {
+            server: None,
+            database: None,
+            vpax_path: None,
+        })
+}
+
+#[tauri::command]
+async fn dax_import_vpax(path: String) -> Result<streamline_dax::models::VertiPaqReport, String> {
+    tokio::task::spawn_blocking(move || powerbi::import_vpax(&path))
+        .await
+        .map_err(|e| format!("Failed reading .vpax file: {}", e))?
+}
+
+#[tauri::command]
+async fn dax_all_queries_capture(
+    state: State<'_, AppState>,
+    profile: ConnectionProfile,
+    database: Option<String>,
+    duration_secs: Option<u64>,
+    max_events: Option<usize>,
+    filter_to_model: Option<bool>,
+    clear_cache_on_start: Option<bool>,
+) -> Result<Vec<streamline_dax::models::AllQueriesEvent>, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("All Queries trace is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .all_queries_cancel
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+    let dur = duration_secs.unwrap_or(30).clamp(3, 90);
+    let max_ev = max_events.unwrap_or(200).clamp(1, 2000);
+    let filter = filter_to_model.unwrap_or(true);
+    let clear_cache = clear_cache_on_start.unwrap_or(false);
+    let res = powerbi::capture_all_queries(
+        &profile,
+        database.as_deref(),
+        dur,
+        max_ev,
+        filter,
+        clear_cache,
+        cancel.clone(),
+    )
+    .await;
+    if let Ok(mut guard) = state.all_queries_cancel.lock() {
+        if guard.as_ref().map(|c| Arc::ptr_eq(c, &cancel)).unwrap_or(false) {
+            *guard = None;
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn dax_all_queries_stop(state: State<'_, AppState>) -> bool {
+    if let Ok(mut guard) = state.all_queries_cancel.lock() {
+        if let Some(cancel) = guard.take() {
+            cancel.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn dax_export_data(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    tables: Vec<powerbi::DaxExportTableSpec>,
+    format: String,
+    output_dir: Option<String>,
+    target_sql_profile: Option<ConnectionProfile>,
+    target_sql_database: Option<String>,
+    target_sql_schema: Option<String>,
+    max_rows_per_table: Option<usize>,
+    confirm_write: Option<bool>,
+) -> Result<Vec<powerbi::DaxExportTableOutcome>, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("Export Data Wizard is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    if format.trim().eq_ignore_ascii_case("sql") && !confirm_write.unwrap_or(false) {
+        return Err("Direct SQL / Fabric table export writes data and requires confirm_write: true.".to_string());
+    }
+    powerbi::export_model_tables(
+        &profile,
+        database.as_deref(),
+        &tables,
+        &format,
+        output_dir.as_deref(),
+        target_sql_profile.as_ref(),
+        target_sql_database.as_deref(),
+        target_sql_schema.as_deref(),
+        max_rows_per_table,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<streamline_core::updater::AppUpdateInfo, String> {
     streamline_core::updater::check_for_update(env!("CARGO_PKG_VERSION")).await
 }
@@ -617,9 +790,12 @@ pub fn run() {
         .manage(AppState {
             active_queries: Mutex::new(HashMap::new()),
             next_run_id: AtomicU64::new(1),
+            all_queries_cancel: Mutex::new(None),
+            launch_args: Mutex::new(parse_launch_args()),
         })
         .invoke_handler(tauri::generate_handler![
             get_connections,
+            get_launch_args,
             save_connection,
             delete_connection,
             test_connection,
@@ -661,10 +837,45 @@ pub fn run() {
             dax_list_workspaces,
             dax_discover_local,
             dax_refresh,
+            dax_import_vpax,
+            dax_all_queries_capture,
+            dax_all_queries_stop,
+            dax_export_data,
             check_app_update,
             download_and_open_update,
             open_release_page,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Streamline Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building Streamline Studio")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                for url in urls {
+                    if let Ok(path) = url.to_file_path() {
+                        if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("vpax"))
+                            .unwrap_or(false)
+                        {
+                            let p = path.to_string_lossy().to_string();
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                if let Ok(mut guard) = st.launch_args.lock() {
+                                    guard.vpax_path = Some(p.clone());
+                                }
+                            }
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app_handle.emit("open-vpax", p);
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }

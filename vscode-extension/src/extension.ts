@@ -9,6 +9,7 @@ import { ResultsPanelManager } from "./resultsPanel";
 import {
   AiConfigSummary,
   AiSqlResponse,
+  AllQueriesEvent,
   AppUpdateInfo,
   BenchmarkReport,
   ConnectionProfile,
@@ -24,7 +25,9 @@ import {
   VertiPaqReport,
 } from "./rpcClient";
 import {
+  openAllQueriesPanel,
   openDaxBenchmarkPanel,
+  openOfflineVpaxPanel,
   openVertiPaqPanel,
   showActivityPanel,
   showDiffPanel,
@@ -423,15 +426,22 @@ export function activate(context: vscode.ExtensionContext): void {
     const sql = !sel.isEmpty ? editor.document.getText(sel) : editor.document.getText();
     if (!sql.trim()) return;
 
+    const isDax = ctx.conn.engine === "power_bi" || editor.document.languageId === "dax";
     const maxRows = vscode.workspace.getConfiguration("streamline").get<number>("maxRows", 5000);
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
         title: `Streamline (${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""}): ${
           planMode === "estimated"
-            ? "Generating Estimated Plan..."
+            ? isDax
+              ? "Capturing DAX Query Plan..."
+              : "Generating Estimated Plan..."
             : planMode === "actual"
-            ? "Generating Actual Plan..."
+            ? isDax
+              ? "Capturing DAX Server Timings..."
+              : "Generating Actual Plan..."
+            : isDax
+            ? "Executing DAX..."
             : "Executing SQL..."
         }`,
       },
@@ -746,27 +756,41 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     vscode.commands.registerCommand("streamline.viewDefinition", async (node: ExplorerNode) => {
-      if (!node || node.kind !== "object") return;
+      if (!node || (node.kind !== "object" && node.kind !== "column")) return;
+      const isTableMeasure =
+        node.kind === "column" && node.conn.engine === "power_bi" && node.col.data_type === "measure";
+      if (node.kind === "column" && !isTableMeasure) return;
+      const targetSchema = node.kind === "column" ? node.obj.name : node.obj.schema;
+      const targetName =
+        node.kind === "column"
+          ? node.col.name.replace(/^\[/, "").replace(/\]$/, "")
+          : node.obj.name;
+      const targetKind = node.kind === "column" ? "FUNCTION" : node.obj.kind;
+      const label =
+        targetKind === "CALC_GROUP"
+          ? targetName
+          : node.conn.engine === "power_bi" && targetKind === "FUNCTION"
+          ? `[${targetName}]`
+          : `${targetSchema}.${targetName}`;
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `Scripting ${node.obj.schema}.${node.obj.name}...`,
+          title: `Scripting ${label}...`,
         },
         async () => {
           try {
             const ddl = await rpc.call<string>("script_object", {
               profile: node.conn,
               database: node.db,
-              schema: node.obj.schema,
-              name: node.obj.name,
-              kind: node.obj.kind,
+              schema: targetSchema,
+              name: targetName,
+              kind: targetKind,
             });
-            await openBoundSqlEditor(
-              ddl,
-              node.conn,
-              node.db,
-              `${node.obj.schema ? `${node.obj.schema}_` : ""}${node.obj.name}_ddl`
-            );
+            const fileHint =
+              targetKind === "CALC_GROUP" || node.conn.engine === "power_bi"
+                ? `${targetName}_dax`
+                : `${targetSchema ? `${targetSchema}_` : ""}${targetName}_ddl`;
+            await openBoundSqlEditor(ddl, node.conn, node.db, fileHint);
           } catch (err) {
             vscode.window.showErrorMessage(
               `View Definition failed: ${err instanceof Error ? err.message : String(err)}`
@@ -953,7 +977,14 @@ export function activate(context: vscode.ExtensionContext): void {
       if (node.kind === "object") {
         text = quoteObject(node.conn, node.db, node.obj);
       } else if (node.kind === "column") {
-        text = node.col.name;
+        if (node.conn.engine === "power_bi") {
+          text =
+            node.col.data_type === "measure"
+              ? `[${node.col.name.replace(/^\[/, "").replace(/\]$/, "").replace(/\]/g, "]]")}]`
+              : `'${node.obj.name.replace(/'/g, "''")}'[${node.col.name.replace(/\]/g, "]]")}]`;
+        } else {
+          text = node.col.name;
+        }
       } else if (node.kind === "database") {
         text = node.db;
       }
@@ -1430,6 +1461,112 @@ export function activate(context: vscode.ExtensionContext): void {
       } catch (err) {
         vscode.window.showErrorMessage(`Local PBI discovery failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+    }),
+
+    vscode.commands.registerCommand("streamline.daxOpenVpax", async () => {
+      const uris = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        filters: { "VertiPaq Analyzer Archive": ["vpax"] },
+        openLabel: "Open .vpax Archive",
+      });
+      if (!uris || uris.length === 0) return;
+      const vpaxPath = uris[0].fsPath;
+      try {
+        const rep = await rpc.call<VertiPaqReport>("dax_import_vpax", { path: vpaxPath });
+        openOfflineVpaxPanel(rep, path.basename(vpaxPath));
+      } catch (err) {
+        vscode.window.showErrorMessage(`Open .vpax failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("streamline.daxDefineMeasureWithDeps", async (node?: ExplorerNode) => {
+      if (!node || (node.kind !== "object" && node.kind !== "column") || node.conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Right-click a Power BI measure in Object Explorer to define it with dependencies.");
+        return;
+      }
+      const targetSchema = node.kind === "column" ? node.obj.name : node.obj.schema;
+      const targetName =
+        node.kind === "column"
+          ? node.col.name.replace(/^\[/, "").replace(/\]$/, "")
+          : node.obj.name;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Resolving dependencies for [${targetName}]...`,
+        },
+        async () => {
+          try {
+            const dax = await rpc.call<string>("script_object", {
+              profile: node.conn,
+              database: node.db,
+              schema: targetSchema,
+              name: targetName,
+              kind: "MEASURE_DEPS",
+            });
+            await openBoundSqlEditor(dax, node.conn, node.db, `${targetName}_deps`);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Define Measure + Dependencies failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxAllQueries", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      if (!conn || conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      const durPick = await vscode.window.showQuickPick(
+        [
+          { label: "15 seconds", secs: 15 },
+          { label: "30 seconds", secs: 30 },
+          { label: "60 seconds", secs: 60 },
+        ],
+        { placeHolder: `Capture window for All Queries Live Trace on ${db || conn.database}` }
+      );
+      if (!durPick) return;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          cancellable: true,
+          title: `All Queries Live Trace on ${db || conn.database} (${durPick.secs}s — click Cancel to stop & collect early)...`,
+        },
+        async (_progress, token) => {
+          const cancelSub = token.onCancellationRequested(() => {
+            void rpc.call<boolean>("dax_all_queries_stop", {}).catch(() => {});
+          });
+          try {
+            const events = await rpc.call<AllQueriesEvent[]>("dax_all_queries", {
+              profile: conn,
+              database: db || conn!.database,
+              durationSecs: durPick.secs,
+              maxEvents: 150,
+              filterToModel: true,
+            });
+            openAllQueriesPanel(events, db || conn!.database, (dax) => {
+              void openBoundSqlEditor(dax, conn, db || conn!.database, "traced_query");
+            });
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `All Queries Trace failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          } finally {
+            cancelSub.dispose();
+          }
+        }
+      );
     })
   );
 

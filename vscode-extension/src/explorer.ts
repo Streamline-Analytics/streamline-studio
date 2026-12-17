@@ -8,7 +8,7 @@ export type ExplorerNode =
       kind: "folder";
       conn: ConnectionProfile;
       db: string;
-      folderKind: "TABLE" | "VIEW" | "ROUTINE";
+      folderKind: "TABLE" | "VIEW" | "ROUTINE" | "CALC_GROUP";
       items: ObjectItem[];
       totalCount: number;
     }
@@ -121,6 +121,8 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             ? "Tables"
             : node.folderKind === "VIEW"
             ? "Views"
+            : node.folderKind === "CALC_GROUP"
+            ? "Calculation Groups"
             : node.conn.engine === "power_bi"
             ? "Measures"
             : "Programmability";
@@ -140,6 +142,7 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
       case "object": {
         const isPowerBi = node.conn.engine === "power_bi";
         const isRoutine = node.obj.kind === "PROCEDURE" || node.obj.kind === "FUNCTION";
+        const isCalcGroup = node.obj.kind === "CALC_GROUP";
         const label = isPowerBi
           ? isRoutine
             ? `[${node.obj.name}]`
@@ -149,27 +152,43 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
           : node.obj.name;
         const item = new vscode.TreeItem(
           label,
-          isRoutine
+          isRoutine || isCalcGroup
             ? vscode.TreeItemCollapsibleState.None
             : vscode.TreeItemCollapsibleState.Collapsed
         );
-        if (isPowerBi && isRoutine && node.obj.schema) {
+        if (isPowerBi && (isRoutine || isCalcGroup) && node.obj.schema) {
           item.description = node.obj.schema;
         }
-        item.contextValue = isRoutine ? "routine" : node.obj.kind.toLowerCase();
+        item.contextValue =
+          isPowerBi && isRoutine
+            ? "measure"
+            : isCalcGroup
+            ? "routine"
+            : isRoutine
+            ? "routine"
+            : node.obj.kind.toLowerCase();
         item.tooltip = `${isPowerBi && isRoutine ? "MEASURE" : node.obj.kind}: ${label} (${node.conn.name} / ${node.db})`;
         item.iconPath = new vscode.ThemeIcon(
-          node.obj.kind === "VIEW" ? "eye" : isRoutine ? "symbol-method" : "table"
+          node.obj.kind === "VIEW"
+            ? "eye"
+            : isCalcGroup
+            ? "layers"
+            : isRoutine
+            ? "symbol-method"
+            : "table"
         );
         return item;
       }
       case "column": {
+        const isPbiMeasure = node.conn.engine === "power_bi" && node.col.data_type === "measure";
         const item = new vscode.TreeItem(node.col.name, vscode.TreeItemCollapsibleState.None);
         item.description = `${node.col.data_type}${node.col.is_primary_key ? " PK" : ""}${
           node.col.nullable ? "" : " NOT NULL"
         }`;
-        item.contextValue = "column";
-        item.iconPath = new vscode.ThemeIcon(node.col.is_primary_key ? "key" : "symbol-field");
+        item.contextValue = isPbiMeasure ? "measure" : "column";
+        item.iconPath = new vscode.ThemeIcon(
+          node.col.is_primary_key ? "key" : isPbiMeasure ? "symbol-method" : "symbol-field"
+        );
         return item;
       }
     }
@@ -195,9 +214,11 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         const allTables = objs.filter((o) => o.kind === "TABLE");
         const allViews = objs.filter((o) => o.kind === "VIEW");
         const allRoutines = objs.filter((o) => o.kind === "PROCEDURE" || o.kind === "FUNCTION");
+        const allCalcGroups = objs.filter((o) => o.kind === "CALC_GROUP");
         const tables = allTables.filter(matchesFilter);
         const views = allViews.filter(matchesFilter);
         const routines = allRoutines.filter(matchesFilter);
+        const calcGroups = allCalcGroups.filter(matchesFilter);
 
         const folders: ExplorerNode[] = [];
         if (tables.length > 0) {
@@ -228,6 +249,16 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             folderKind: "ROUTINE",
             items: routines,
             totalCount: allRoutines.length,
+          });
+        }
+        if (calcGroups.length > 0) {
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "CALC_GROUP",
+            items: calcGroups,
+            totalCount: allCalcGroups.length,
           });
         }
         return folders;

@@ -311,15 +311,428 @@ fn escape_dax_string(s: &str) -> String {
     s.replace('"', "\"\"")
 }
 
-/// Generate a readable DAX / TMDL definition script for a table or measure (used by "View Definition"
-/// in Streamline Studio Desktop & VS Code/Cursor Object Explorer).
-pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> String {
-    if kind.eq_ignore_ascii_case("MEASURE") || kind.eq_ignore_ascii_case("FUNCTION") {
-        if let Some(m) = schema
-            .measures
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name) || format!("{}[{}]", m.table_name, m.name).eq_ignore_ascii_case(name))
+/// Extract referenced measure names `[MeasureName]` from a DAX expression while safely
+/// ignoring comments (`--`, `//`, `/* ... */`), double-quoted string literals, and
+/// table-qualified column references (`'Table'[Col]` or `Table[Col]`).
+pub fn extract_measure_references(dax_expr: &str) -> Vec<String> {
+    let bytes = dax_expr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    while i < len {
+        // Line comments: `--` or `//`
+        if (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/')
         {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: `/* ... */`
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // String literal: `"..."` (escaped `""`)
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Quoted table name `'Table Name'` followed by `[ColOrMeasure]`
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut tbl_name = String::new();
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        tbl_name.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let Some(ch) = dax_expr[i..].chars().next() else {
+                    break;
+                };
+                tbl_name.push(ch);
+                i += ch.len_utf8();
+            }
+            // If immediately followed by `[Ident]`, preserve the table qualifier so caller
+            // can distinguish table-qualified columns from measures.
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                i = j + 1;
+                let mut ident = String::new();
+                while i < len {
+                    if bytes[i] == b']' {
+                        if i + 1 < len && bytes[i + 1] == b']' {
+                            ident.push(']');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    let Some(ch) = dax_expr[i..].chars().next() else {
+                        break;
+                    };
+                    ident.push(ch);
+                    i += ch.len_utf8();
+                }
+                let trimmed = ident.trim();
+                let t_trimmed = tbl_name.trim();
+                if !trimmed.is_empty() {
+                    let qualified = format!("{}[{}]", t_trimmed, trimmed);
+                    if seen.insert(qualified.to_ascii_lowercase()) {
+                        out.push(qualified);
+                    }
+                }
+            }
+            continue;
+        }
+        // Unquoted table identifier `Sales[Column]` followed immediately by `[`
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start_id = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'[' {
+                let tbl_name = &dax_expr[start_id..i];
+                i += 1;
+                let mut ident = String::new();
+                while i < len {
+                    if bytes[i] == b']' {
+                        if i + 1 < len && bytes[i + 1] == b']' {
+                            ident.push(']');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    let Some(ch) = dax_expr[i..].chars().next() else {
+                        break;
+                    };
+                    ident.push(ch);
+                    i += ch.len_utf8();
+                }
+                let trimmed = ident.trim();
+                if !trimmed.is_empty() {
+                    let qualified = format!("{}[{}]", tbl_name, trimmed);
+                    if seen.insert(qualified.to_ascii_lowercase()) {
+                        out.push(qualified);
+                    }
+                }
+            }
+            continue;
+        }
+        // Bracketed identifier `[Name]` (with escaped `]]`)
+        if bytes[i] == b'[' {
+            i += 1;
+            let mut ident = String::new();
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        ident.push(']');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let Some(ch) = dax_expr[i..].chars().next() else {
+            break;
+        };
+                ident.push(ch);
+                i += ch.len_utf8();
+            }
+            let trimmed = ident.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    out
+}
+
+fn normalize_measure_lookup(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    // If single-quoted table prefix `'Sales [FY26]'[Revenue]`, scan past closing `'` (skipping `''`)
+    // before looking for `[` so brackets inside the table name do not corrupt parsing.
+    let open_b_opt = if trimmed.starts_with('\'') {
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'[' {
+            Some(i)
+        } else {
+            None
+        }
+    } else {
+        trimmed.find('[')
+    };
+
+    if let Some(open_b) = open_b_opt {
+        if trimmed.ends_with(']') && open_b + 1 < trimmed.len() - 1 {
+            let inner = trimmed[open_b + 1..trimmed.len() - 1]
+                .replace("]]", "]")
+                .trim()
+                .to_string();
+            let prefix = trimmed[..open_b].trim();
+            if prefix.is_empty() {
+                return (None, inner);
+            }
+            let tbl = prefix
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"))
+                .unwrap_or_else(|| prefix.to_string());
+            return (Some(tbl), inner);
+        }
+    }
+    if let Some((t, m)) = trimmed.split_once('.') {
+        let t_clean = t.trim().trim_matches('\'').replace("''", "'");
+        let m_clean = m
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .replace("]]", "]");
+        if !t_clean.is_empty() && !m_clean.is_empty() {
+            return (Some(t_clean), m_clean);
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn find_measure_in_schema<'a>(schema: &'a ModelSchema, target: &str) -> Option<&'a ModelMeasure> {
+    let (tbl_opt, meas_name) = normalize_measure_lookup(target);
+    if let Some(tbl) = tbl_opt {
+        // Qualified reference `'T'[X]`: only match measure if table `T` actually owns measure `X`
+        // (prevents false-positive dependency when `'Orders'[Margin]` is a column and `'Metrics'[Margin]` is a measure)
+        if let Some(found) = schema.measures.iter().find(|m| {
+            m.table_name.eq_ignore_ascii_case(&tbl) && m.name.eq_ignore_ascii_case(&meas_name)
+        }) {
+            return Some(found);
+        }
+        // If `target` had no `[` (so it came from a `.` inside an unbracketed measure name like
+        // `Avg. Order Value`), fall back to exact measure name lookup.
+        if !target.contains('[') {
+            return schema
+                .measures
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(target.trim()));
+        }
+        return None;
+    }
+    schema
+        .measures
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(&meas_name))
+}
+
+/// Recursively resolve a measure and all of its transitive dependent measures into a single
+/// runnable `DEFINE ... EVALUATE` DAX script (parity with DAX Studio's "Define Dependent Measures").
+/// Cycle-safe via DFS visited set.
+pub fn script_measure_with_dependencies(schema: &ModelSchema, measure_name: &str) -> String {
+    let Some(root) = find_measure_in_schema(schema, measure_name) else {
+        return script_model_object(schema, measure_name, "MEASURE");
+    };
+
+    let mut visited = std::collections::HashSet::new();
+    let mut ordered: Vec<&ModelMeasure> = Vec::new();
+    let mut stack: Vec<&ModelMeasure> = vec![root];
+    visited.insert(root.name.to_ascii_lowercase());
+
+    while let Some(curr) = stack.pop() {
+        ordered.push(curr);
+        for ref_name in extract_measure_references(&curr.expression) {
+            if let Some(dep) = find_measure_in_schema(schema, &ref_name) {
+                let key = dep.name.to_ascii_lowercase();
+                if visited.insert(key) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+
+    let dep_count = ordered.len().saturating_sub(1);
+    let mut out = format!(
+        "-- Measure + Dependent Measures ({} total, {} dependenc{})\n",
+        ordered.len(),
+        dep_count,
+        if dep_count == 1 { "y" } else { "ies" }
+    );
+    if !root.description.trim().is_empty() {
+        out.push_str(&format!(
+            "-- Description: {}\n",
+            sanitize_comment_line(&root.description)
+        ));
+    }
+
+    let any_expr = ordered
+        .iter()
+        .any(|m| !m.expression.trim().is_empty() && !m.table_name.trim().is_empty());
+    if any_expr {
+        out.push_str("DEFINE\n");
+        for (idx, m) in ordered.iter().enumerate() {
+            let t_esc = escape_dax_table(&m.table_name);
+            let m_esc = escape_dax_bracket(&m.name);
+            let expr = m.expression.trim();
+            if idx == 1 {
+                out.push_str("\n    -- Referenced Dependencies\n");
+            }
+            if !m.format_string.is_empty() {
+                out.push_str(&format!(
+                    "    -- FormatString: {}\n",
+                    sanitize_comment_line(&m.format_string)
+                ));
+            }
+            if expr.is_empty() {
+                out.push_str(&format!(
+                    "    -- Note: '{}'[{}] expression unavailable (requires XMLA metadata access)\n",
+                    sanitize_comment_line(&m.table_name),
+                    sanitize_comment_line(&m.name)
+                ));
+            } else if m.table_name.trim().is_empty() {
+                out.push_str(&format!(
+                    "    -- Note: Measure [{}] has no owning table in schema metadata\n",
+                    sanitize_comment_line(&m.name)
+                ));
+            } else {
+                let indented = expr.replace('\n', "\n        ");
+                out.push_str(&format!(
+                    "    MEASURE '{}'[{}] =\n        {}\n",
+                    t_esc, m_esc, indented
+                ));
+            }
+        }
+        out.push('\n');
+    } else {
+        out.push_str(
+            "-- Note: Measure DAX expressions require XMLA metadata access; Power BI REST INFO.VIEW.MEASURES() omits expressions.\n",
+        );
+    }
+
+    let s_esc = escape_dax_string(&root.name);
+    let m_esc = escape_dax_bracket(&root.name);
+    out.push_str(&format!("EVALUATE\n    ROW(\"{}\", [{}])\n", s_esc, m_esc));
+    out
+}
+
+/// Generate a readable DAX / TMDL definition script for a table, measure (with or without
+/// dependencies), calculated column, or calculation group (used by "View Definition" /
+/// right-click scripting in Streamline Studio Desktop & VS Code/Cursor Object Explorer).
+pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> String {
+    if kind.eq_ignore_ascii_case("MEASURE_DEPS") {
+        return script_measure_with_dependencies(schema, name);
+    }
+
+    if kind.eq_ignore_ascii_case("CALC_COLUMN") || kind.eq_ignore_ascii_case("COLUMN") {
+        let matched = schema.columns.iter().find(|c| {
+            format!("{}.{}", c.table_name, c.name).eq_ignore_ascii_case(name)
+                || format!("{}[{}]", c.table_name, c.name).eq_ignore_ascii_case(name)
+                || format!("'{}'[{}]", c.table_name, c.name).eq_ignore_ascii_case(name)
+                || c.name.eq_ignore_ascii_case(name)
+        });
+        if let Some(c) = matched {
+            let t_esc = escape_dax_table(&c.table_name);
+            let c_esc = escape_dax_bracket(&c.name);
+            let mut out = format!(
+                "-- Column: '{}'[{}] ({}, {})\n",
+                sanitize_comment_line(&c.table_name),
+                sanitize_comment_line(&c.name),
+                sanitize_comment_line(&c.data_type),
+                sanitize_comment_line(&c.column_type)
+            );
+            if !c.description.trim().is_empty() {
+                out.push_str(&format!(
+                    "-- Description: {}\n",
+                    sanitize_comment_line(&c.description)
+                ));
+            }
+            if !c.expression.trim().is_empty() {
+                let indented = c.expression.trim().replace('\n', "\n        ");
+                out.push_str(&format!(
+                    "DEFINE\n    COLUMN '{}'[{}] =\n        {}\n\nEVALUATE\n    TOPN(100, VALUES('{}'[{}]))\n",
+                    t_esc, c_esc, indented, t_esc, c_esc
+                ));
+            } else {
+                out.push_str(&format!(
+                    "EVALUATE\n    TOPN(100, VALUES('{}'[{}]))\n",
+                    t_esc, c_esc
+                ));
+            }
+            return out;
+        }
+    }
+
+    if kind.eq_ignore_ascii_case("CALC_GROUP") {
+        if let Some(cg) = schema
+            .calculation_groups
+            .iter()
+            .find(|g| g.table_name.eq_ignore_ascii_case(name))
+        {
+            let mut out = format!(
+                "-- Calculation Group: '{}' (Precedence: {})\n",
+                sanitize_comment_line(&cg.table_name),
+                cg.precedence
+            );
+            for item in &cg.items {
+                out.push_str(&format!(
+                    "-- Item [{}] (Ordinal {}): {}\n",
+                    sanitize_comment_line(&item.name),
+                    item.ordinal,
+                    sanitize_comment_line(item.expression.trim())
+                ));
+            }
+            out.push_str(&format!(
+                "\nEVALUATE\n    '{}'\n",
+                escape_dax_table(&cg.table_name)
+            ));
+            return out;
+        }
+    }
+
+    if kind.eq_ignore_ascii_case("MEASURE") || kind.eq_ignore_ascii_case("FUNCTION") {
+        if let Some(m) = find_measure_in_schema(schema, name) {
             let t_esc = escape_dax_table(&m.table_name);
             let m_esc = escape_dax_bracket(&m.name);
             let s_esc = escape_dax_string(&m.name);
@@ -338,10 +751,12 @@ pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> Stri
                 out.push_str(&format!("-- DisplayFolder: {}\n", sanitize_comment_line(&m.display_folder)));
             }
             let expr = m.expression.trim();
-            if expr.is_empty() {
-                out.push_str(
-                    "-- Note: Measure DAX expression requires XMLA metadata access; Power BI REST INFO.VIEW.MEASURES() omits expressions.\n",
-                );
+            if expr.is_empty() || m.table_name.trim().is_empty() {
+                out.push_str(if expr.is_empty() {
+                    "-- Note: Measure DAX expression requires XMLA metadata access; Power BI REST INFO.VIEW.MEASURES() omits expressions.\n"
+                } else {
+                    "-- Note: Measure has no owning table in schema metadata; emitting EVALUATE only.\n"
+                });
                 out.push_str(&format!(
                     "EVALUATE\n    ROW(\"{}\", [{}])\n",
                     s_esc,
@@ -396,6 +811,25 @@ pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> Stri
                     sanitize_comment_line(&m.name),
                     sanitize_comment_line(first_line)
                 ));
+            }
+        }
+    }
+    // Include calculated-table / partition expression if present (DaxStudio#1504 parity)
+    let table_parts: Vec<&ModelPartition> = schema
+        .partitions
+        .iter()
+        .filter(|p| p.table_name.eq_ignore_ascii_case(name) && !p.query_definition.trim().is_empty())
+        .collect();
+    if !table_parts.is_empty() {
+        out.push_str(&format!("-- Partitions / Table Definition ({}):\n", table_parts.len()));
+        for p in &table_parts {
+            out.push_str(&format!(
+                "--   Partition '{}' [{}]:\n",
+                sanitize_comment_line(&p.name),
+                sanitize_comment_line(&p.mode)
+            ));
+            for line in p.query_definition.trim().lines().take(20) {
+                out.push_str(&format!("--     {}\n", sanitize_comment_line(line)));
             }
         }
     }
@@ -736,5 +1170,110 @@ mod tests {
         let dax = script_model_object(&schema, "Revenue", "MEASURE");
         assert!(dax.contains("DEFINE\n    MEASURE 'Sales'[Revenue] =\n        SUM('Sales'[Amount])"));
         assert!(dax.contains("EVALUATE\n    ROW(\"Revenue\", [Revenue])"));
+    }
+
+    #[test]
+    fn resolves_transitive_measure_dependencies_and_handles_cycles() {
+        let schema = ModelSchema {
+            database_name: "Demo".to_string(),
+            tables: vec![],
+            columns: vec![ModelColumn {
+                id: "c1".into(),
+                table_id: "t1".into(),
+                table_name: "Sales".into(),
+                name: "ProfitCalc".into(),
+                data_type: "double".into(),
+                column_type: "Calculated".into(),
+                expression: "'Sales'[Rev] - 'Sales'[Cost]".into(),
+                format_string: String::new(),
+                display_folder: String::new(),
+                is_hidden: false,
+                is_key: false,
+                is_available_in_mdx: true,
+                description: String::new(),
+            }],
+            measures: vec![
+                ModelMeasure {
+                    id: "1".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "Margin %".into(),
+                    expression: "/* [IgnoredInComment] */ DIVIDE([Gross Margin], [Net Sales]) -- [AlsoIgnored]".into(),
+                    format_string: "0.0%".into(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    description: String::new(),
+                },
+                ModelMeasure {
+                    id: "2".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "Gross Margin".into(),
+                    expression: "[Net Sales] - [Total Cost] + IF(\"[InString]\" = \"x\", 0, 0)".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    description: String::new(),
+                },
+                ModelMeasure {
+                    id: "3".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "Net Sales".into(),
+                    expression: "SUM('Sales'[Amount])".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    description: String::new(),
+                },
+                ModelMeasure {
+                    id: "4".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "Total Cost".into(),
+                    expression: "SUM('Sales'[Cost]) + 0 * [Margin %]".into(), // deliberate cycle
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    description: String::new(),
+                },
+            ],
+            relationships: vec![],
+            partitions: vec![],
+            calculation_groups: vec![],
+        };
+
+        let refs = extract_measure_references(&schema.measures[0].expression);
+        assert_eq!(refs, vec!["Gross Margin".to_string(), "Net Sales".to_string()]);
+        let refs_gm = extract_measure_references(&schema.measures[1].expression);
+        assert_eq!(refs_gm, vec!["Net Sales".to_string(), "Total Cost".to_string()]);
+
+        let dax = script_model_object(&schema, "Margin %", "MEASURE_DEPS");
+        assert!(dax.contains("4 total, 3 dependencies"));
+        assert!(dax.contains("MEASURE 'Sales'[Margin %] ="));
+        assert!(dax.contains("MEASURE 'Sales'[Gross Margin] ="));
+        assert!(dax.contains("MEASURE 'Sales'[Net Sales] ="));
+        assert!(dax.contains("MEASURE 'Sales'[Total Cost] ="));
+
+        let col_dax = script_model_object(&schema, "Sales.ProfitCalc", "CALC_COLUMN");
+        assert!(col_dax.contains("DEFINE\n    COLUMN 'Sales'[ProfitCalc] ="));
+
+        // Regression test: dotted measure name (`Avg. Order Value`) & bracketed table (`'Sales [FY26]'[Revenue]`)
+        let mut dotted_schema = schema.clone();
+        dotted_schema.measures.push(ModelMeasure {
+            id: "5".into(),
+            table_id: "t2".into(),
+            table_name: "Sales [FY26]".into(),
+            name: "Avg. Order Value".into(),
+            expression: "DIVIDE([Net Sales], COUNTROWS('Sales'))".into(),
+            format_string: String::new(),
+            display_folder: String::new(),
+            is_hidden: false,
+            description: String::new(),
+        });
+        let dotted_dax = script_model_object(&dotted_schema, "Avg. Order Value", "MEASURE");
+        assert!(dotted_dax.contains("MEASURE 'Sales [FY26]'[Avg. Order Value] ="));
+        let bracket_tbl_dax = script_model_object(&dotted_schema, "'Sales [FY26]'[Avg. Order Value]", "MEASURE");
+        assert!(bracket_tbl_dax.contains("MEASURE 'Sales [FY26]'[Avg. Order Value] ="));
     }
 }

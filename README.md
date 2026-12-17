@@ -19,7 +19,7 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 
 | Engine | Protocol (Pure Rust / Embedded) | Authentication | Execution Plans & Diagnostics |
 | :--- | :--- | :--- | :--- |
-| **Power BI / Fabric Semantic Models (DAX)** | Pure-Rust `[MS-XMLA]` SOAP over HTTPS, Power BI REST `executeQueries` + `INFO.VIEW.*()`, and Local Power BI Desktop `[MS-SSAS-T]` / `[MS-BINXML]` TCP | **Entra ID Browser SSO (MFA)**, Azure CLI (`az login`), Bearer Token, Local PBI Desktop auto-attach | **Server Timings** (FE / SE / DirectQuery / xmSQL / `CALLBACKDATAID`), Logical & Physical **DAX Query Plans**, **VertiPaq Analyzer** (`.vpax` export), Cold/Warm Benchmarks & Offline Rust DAX Formatter |
+| **Power BI / Fabric Semantic Models (DAX)** | Pure-Rust `[MS-XMLA]` SOAP over HTTPS, Power BI REST `executeQueries` + `INFO.VIEW.*()`, and Local Power BI Desktop `[MS-SSAS-T]` / `[MS-BINXML]` TCP | **Entra ID Browser SSO (MFA)**, Azure CLI (`az login`), Bearer Token, Local PBI Desktop auto-attach & External Tools | **Server Timings** (FE / SE / DirectQuery / xmSQL / `CALLBACKDATAID` + JSON/CSV export), Searchable Collapsible **DAX Query Plans**, **All Queries Live Trace**, **VertiPaq Analyzer** (export & offline `.vpax` viewer), **Visual Query Builder**, **Export Data Wizard** (CSV/BOM/XLSX/Parquet/SQL), Define Measure + Dependencies, Calculation Groups, Cold/Warm Benchmarks & Offline Rust DAX Formatter |
 | **Microsoft Fabric Lakehouse / DW** | Async TDS 7.4 (`tiberius`) + gateway routing | **Entra ID Browser SSO (MFA)**, Azure CLI (`az login`), Bearer Token | Visual `SHOWPLAN_XML` + Actual Stats + Missing Indexes |
 | **SQL Server / Azure SQL** | Async TDS 7.4 (`tiberius`) | **Entra ID Browser SSO (MFA)**, SQL Auth, Azure CLI, Bearer Token | Visual `SHOWPLAN_XML` + Actual Stats + Missing Indexes |
 | **Amazon Athena** | Native SigV4 + Glue + S3 CSV / Arrow Parquet `UNLOAD` ([`athena-odbc-rs`](https://github.com/Streamline-Analytics/athena-odbc-rs)) | **Native AWS IAM Identity Center Browser SSO**, `~/.aws` profiles, Access Keys | Visual `EXPLAIN (FORMAT JSON)` (zero-scan) + `EXPLAIN ANALYZE` |
@@ -40,7 +40,7 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
    - **Standard Installers:** Windows `.msi` / `.exe`, Linux `.deb` / `.AppImage`.
 2. **VS Code / Antigravity / Cursor Extension (`.vsix`):**
-   - Unified Activity Bar Object Explorer across all 12 engines, `.sql` CodeLens (`Execute` / `Est. Plan` / `Act. Plan`), results grid with XLSX/CSV/Parquet export, and built-in **Language Model Tools (`streamline_*`)** so your editor's existing AI login works immediately.
+   - Unified Activity Bar Object Explorer across all 13 engines, `.sql` & `.dax` CodeLens (`Execute` / `Est. Plan` / `Act. Plan` / `Server Timings` / `Format DAX` / `Benchmark`), offline `.vpax` viewer, All Queries Live Trace, Define Measure + Dependencies, Calculation Groups, results grid with XLSX/CSV/Parquet export, and built-in **Language Model Tools (`streamline_*`)** so your editor's existing AI login works immediately.
 3. **`streamline` CLI & MCP Server (`streamline mcp`):**
    - Install via Homebrew (`brew install streamline-analytics/tap/streamline`) or GitHub Releases. Replace `pyodbc`, ODBC Driver 18, and ad-hoc Python query scripts with one single native binary sharing your Streamline Studio connections & OS Keychain SSO auth:
    ```bash
@@ -50,6 +50,9 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
    streamline deploy --conn "Prod Fabric" --db Analytics --mode view "views/vw_sales.sql"
    streamline dax models --workspace "Sales Analytics"
    streamline dax vertipaq --workspace "Sales Analytics" --model "Sales Model" --export-vpax sales.vpax
+   streamline dax import-vpax --file sales.vpax
+   streamline dax all-queries --workspace "Sales Analytics" --model "Sales Model" --duration 30
+   streamline dax export-data --workspace "Sales Analytics" --model "Sales Model" --tables "Sales,DimDate" --format parquet --output-dir ./export
    streamline dax query --workspace "Sales Analytics" --model "Sales Model" --query "EVALUATE TOPN(10, 'Sales')" --timings --plan
    streamline dax benchmark --workspace "Sales Analytics" --model "Sales Model" --file query.dax --cold 3 --warm 5
    streamline dax format --file measure.dax
@@ -61,9 +64,10 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 
 - **SSMS-style Object Explorer:** Hierarchical Databases/Datasets/Schemas with separate **Tables**, **Views**, **Stored Procedures**, and **Functions** folders, instant search, right-click `Select Top 1000`, `View Definition`, `Script as CREATE OR ALTER`, `Count Rows`, and column/PK inspection.
 - **Offline Monaco SQL Editor:** Bundled locally (zero CDN calls), alias-aware IntelliSense (toggleable in Settings), SQL Formatter (`⇧⌥F`), Open/Save `.sql` (`⌘O`/`⌘S`), searchable Query History (`⌘H`), multi-tab workspace (`⌘T`), `⌘↵`/`F5` run selection, multi-batch `GO` splitting, and cancellation.
-- **Estimated & Actual Execution Plan Viewer:** Unified visual operator tree across all 12 engines with Actual Rows & Elapsed Time, Missing Index recommendations, click-and-drag pan, zoom, and Raw XML/JSON/Text toggle.
-- **Bring-Your-Own-AI SQL Copilot (`⌘K`):** Connect your own **OpenAI**, **Google Gemini**, **Azure OpenAI / Microsoft Foundry** (API Key or Entra ID Browser SSO), or **Local / OpenAI-Compatible** (Ollama, LM Studio, vLLM) model directly from Rust. Metadata-only (0 rows sent), automatic zero-scan `Est. Plan` dry-run validation & self-healing, **Explain Plan**, and strict read-only safety gate.
-- **Power-User Analytics Suite (All 12 Engines):**
+- **Estimated & Actual Execution Plan Viewer:** Unified visual operator tree across all 13 engines with Actual Rows & Elapsed Time, Missing Index recommendations, click-and-drag pan, zoom, and Raw XML/JSON/Text toggle.
+- **Full Pure-Rust DAX Studio Parity (Power BI / Fabric / Local PBI Desktop):** Offline `.vpax` archive viewer (with native OS `.vpax` file association & double-click open), **All Queries Live Multi-Session Trace** (`<Subscribe>` + Test Ping + opt-in Clear Cache on Start), **Export Data Wizard** (multi-table + column cherry-picking to CSV, CSV UTF-8 BOM, Excel `.xlsx`, Parquet, or direct SQL Server / Fabric Table), **Visual DAX Query Builder**, **Define Measure + All Dependencies**, **Calculation Groups**, collapsible/searchable Query Plans, Server Timings JSON/CSV export, and automatic Windows Power BI Desktop External Tools registration.
+- **Bring-Your-Own-AI SQL & DAX Copilot (`⌘K`):** Connect your own **OpenAI**, **Google Gemini**, **Azure OpenAI / Microsoft Foundry** (API Key or Entra ID Browser SSO), or **Local / OpenAI-Compatible** (Ollama, LM Studio, vLLM) model directly from Rust. Metadata-only (0 rows sent), automatic zero-scan `Est. Plan` dry-run validation & self-healing, **Explain Plan**, DAX measure rewriting, and strict read-only safety gate.
+- **Power-User Analytics Suite (All 13 Engines):**
   - **Instant Column Data Profiler:** 1-click Null %, Distincts, Min/Max/Avg, and Top-5 distribution bars on any result grid or table.
   - **Cross-Engine Schema & Data Diff:** Compare any two tables across environments or clouds with generated `ALTER TABLE` migration SQL and key-based row/cell diffs.
   - **Cross-Engine Federation (Embedded DuckDB):** Pull tables/queries from multiple engines and `JOIN` them locally inside embedded DuckDB in milliseconds.
@@ -86,7 +90,7 @@ Prerequisites: [Rust](https://rustup.rs/) (stable) and Node.js 20+.
 ```bash
 npm install
 npm run build
-cargo test --workspace            # All 12 engines + CLI/MCP unit & mock-HTTP tests
+cargo test --workspace            # All 13 engines + CLI/MCP unit & mock-HTTP tests
 cargo build --release -p streamline-cli
 npx tauri build --bundles app     # Native macOS Streamline Studio.app
 ```

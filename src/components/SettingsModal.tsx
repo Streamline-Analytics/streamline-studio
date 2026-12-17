@@ -67,6 +67,14 @@ export const SettingsModal: React.FC<Props> = ({
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     onChange({ ...settings, [key]: val });
   };
@@ -100,8 +108,13 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal settings-modal" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal settings-modal" onMouseDown={(e) => e.stopPropagation()}>
         <div className="settings-header">
           <div>
             <h3 style={{ margin: 0 }}>Settings</h3>
@@ -244,6 +257,46 @@ export const SettingsModal: React.FC<Props> = ({
                   type="checkbox"
                   checked={settings.minimap}
                   onChange={(e) => update("minimap", e.target.checked)}
+                />
+              </label>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-section-title">DAX &amp; Semantic Models</div>
+
+              <label className="settings-row settings-toggle-row">
+                <div>
+                  <div className="settings-row-label">Enable Server Timings by Default</div>
+                  <div className="settings-row-desc">Capture FE / SE / xmSQL timings automatically on DAX Execute (⌘↵ / F5)</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={!!settings.defaultDaxTimings}
+                  onChange={(e) => update("defaultDaxTimings", e.target.checked)}
+                />
+              </label>
+
+              <label className="settings-row settings-toggle-row">
+                <div>
+                  <div className="settings-row-label">Enable Query Plan by Default</div>
+                  <div className="settings-row-desc">Capture Physical &amp; Logical DAX Query Plans automatically on Execute</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={!!settings.defaultDaxPlan}
+                  onChange={(e) => update("defaultDaxPlan", e.target.checked)}
+                />
+              </label>
+
+              <label className="settings-row settings-toggle-row">
+                <div>
+                  <div className="settings-row-label">Disable Query Builder Comments</div>
+                  <div className="settings-row-desc">Omit /* START QUERY BUILDER */ wrapper comments in generated DAX</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={!!settings.disableQueryBuilderComments}
+                  onChange={(e) => update("disableQueryBuilderComments", e.target.checked)}
                 />
               </label>
             </div>

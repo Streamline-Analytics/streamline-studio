@@ -565,6 +565,96 @@ impl DaxEngine {
         let ds = rest_fallback::resolve_model_from_list(&models, target_key)?;
         rest_fallback::refresh_dataset_rest(token, &ws.id, &ds.id, refresh_type, tables).await
     }
+
+    /// Import an existing `.vpax` ZIP archive (Streamline Studio, DAX Studio, or Bravo)
+    /// into a `VertiPaqReport` for offline viewing.
+    pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
+        vertipaq::import_vpax(input_path)
+    }
+
+    /// Capture live multi-session queries (`All Queries` server trace) on a Fabric / Premium
+    /// or Azure Analysis Services XMLA endpoint for up to `duration_secs` seconds.
+    pub async fn capture_all_queries(
+        endpoint: &str,
+        workspace_id: Option<&str>,
+        model: &str,
+        dataset_id: Option<&str>,
+        token: &str,
+        duration_secs: u64,
+        max_events: usize,
+        filter_to_model: bool,
+        clear_cache_on_start: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<crate::models::AllQueriesEvent>, String> {
+        let is_aas = endpoint.trim().to_ascii_lowercase().starts_with("asazure://");
+        let ctx = if is_aas {
+            None
+        } else {
+            resolve_pbi_context(token, endpoint, workspace_id, model, dataset_id).await
+        };
+        if let Some(ref c) = ctx {
+            if !c.is_on_dedicated_capacity {
+                return Err(format!(
+                    "Workspace '{}' is Power BI Pro (no XMLA endpoint). All Queries live tracing requires a Fabric / Premium / PPU capacity with XMLA enabled.",
+                    c.workspace_name
+                ));
+            }
+        }
+        let catalog = ctx
+            .as_ref()
+            .and_then(|c| c.model_name.as_deref())
+            .unwrap_or(model);
+        let mut client = xmla_http::XmlaHttpClient::connect(endpoint, catalog, token).await?;
+        let res = trace::capture_all_queries(
+            &mut client,
+            duration_secs,
+            max_events,
+            filter_to_model,
+            clear_cache_on_start,
+            cancel,
+        )
+        .await;
+        client.end_session().await;
+        res
+    }
+
+    /// Build a safe DAX `EVALUATE` query to export a full Semantic Model table or a subset
+    /// of specific columns (DaxStudio#1345 parity), with optional row cap.
+    pub fn build_export_table_dax(
+        table: &str,
+        columns: &[String],
+        max_rows: Option<usize>,
+    ) -> String {
+        let clean_table = table
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>();
+        let t_esc = clean_table.replace('\'', "''");
+        let base_expr = if columns.is_empty() {
+            format!("'{}'", t_esc)
+        } else {
+            let pairs: Vec<String> = columns
+                .iter()
+                .map(|c| c.trim().chars().filter(|ch| !ch.is_control()).collect::<String>())
+                .filter(|c| !c.is_empty())
+                .map(|c| {
+                    let alias = c.replace('"', "\"\"");
+                    let col_esc = c.replace(']', "]]");
+                    format!("\"{}\", '{}'[{}]", alias, t_esc, col_esc)
+                })
+                .collect();
+            if pairs.is_empty() {
+                format!("'{}'", t_esc)
+            } else {
+                format!("SELECTCOLUMNS('{}', {})", t_esc, pairs.join(", "))
+            }
+        };
+        match max_rows {
+            Some(n) if n > 0 => format!("EVALUATE\nTOPN({}, {})", n, base_expr),
+            _ => format!("EVALUATE\n{}", base_expr),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

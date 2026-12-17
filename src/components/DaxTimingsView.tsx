@@ -1,13 +1,45 @@
-import React, { useEffect, useState } from "react";
-import { AlertTriangle, Copy, Cpu, Database, Sparkles, Zap } from "lucide-react";
-import { DaxQueryPlan, ServerTimings } from "../types";
+import React, { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  Search,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { DaxPlanNode, DaxQueryPlan, ServerTimings } from "../types";
 
 interface Props {
+  tabId?: string;
+  preferredSubTab?: "se" | "physical" | "logical";
   timings: ServerTimings | null | undefined;
   daxPlan: DaxQueryPlan | null | undefined;
   messages?: { level: string; text: string }[];
   onToast?: (msg: string) => void;
   onOptimizeWithAi?: () => void;
+}
+
+// WeakMap keyed by DaxQueryPlan preserves expand/collapse state across tab switches (DaxStudio#1474),
+// separates Physical vs Logical plans, and auto-GCs when tabs close or queries re-run.
+const collapsedByPlan = new WeakMap<
+  DaxQueryPlan,
+  { physical: Set<number>; logical: Set<number> }
+>();
+
+function getPlanCollapsedSets(plan: DaxQueryPlan | null | undefined) {
+  if (!plan) return null;
+  let entry = collapsedByPlan.get(plan);
+  if (!entry) {
+    entry = { physical: new Set<number>(), logical: new Set<number>() };
+    collapsedByPlan.set(plan, entry);
+  }
+  return entry;
 }
 
 const XMSQL_TOKEN_RE =
@@ -36,23 +68,159 @@ function renderHighlightedXmSql(text: string): React.ReactNode {
   });
 }
 
-export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, onToast, onOptimizeWithAi }) => {
-  const [selectedLine, setSelectedLine] = useState<number>(0);
-  const [subTab, setSubTab] = useState<"se" | "physical" | "logical">(
-    timings ? "se" : "physical"
+function highlightPlanMatch(text: string, q: string): React.ReactNode {
+  if (!q) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
+  return parts.map((part, idx) =>
+    part.toLowerCase() === q.toLowerCase() ? (
+      <mark
+        key={idx}
+        style={{
+          background: "rgba(250, 204, 21, 0.35)",
+          color: "inherit",
+          borderRadius: 2,
+          padding: "0 1px",
+        }}
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
   );
+}
+
+function nodeTextMatches(node: DaxPlanNode, lowQ: string): boolean {
+  if (
+    node.operator.toLowerCase().includes(lowQ) ||
+    node.detail.toLowerCase().includes(lowQ)
+  ) {
+    return true;
+  }
+  if (
+    node.records != null &&
+    (`#records=${node.records}`.includes(lowQ) ||
+      node.records.toLocaleString().toLowerCase().includes(lowQ))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function countPlanMatches(nodes: DaxPlanNode[], q: string): number {
+  if (!q) return 0;
+  const low = q.toLowerCase();
+  let total = 0;
+  const walk = (arr: DaxPlanNode[]) => {
+    for (const n of arr) {
+      if (nodeTextMatches(n, low)) {
+        total += 1;
+      }
+      if (n.children?.length) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return total;
+}
+
+function nodeMatchesQuery(node: DaxPlanNode, lowQ: string): boolean {
+  if (!lowQ) return true;
+  if (nodeTextMatches(node, lowQ)) return true;
+  return (node.children || []).some((ch) => nodeMatchesQuery(ch, lowQ));
+}
+
+function safeCsvCell(v: unknown): string {
+  const s = String(v ?? "");
+  const trimmed = s.replace(/^[ \t\r\n]+/, "");
+  const needsQuote = /^[=+\-@]/.test(trimmed) || /^[\t\r]/.test(s);
+  const safe = needsQuote ? `'${s}` : s;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export const DaxTimingsView: React.FC<Props> = ({
+  tabId = "default",
+  preferredSubTab,
+  timings,
+  daxPlan,
+  messages,
+  onToast,
+  onOptimizeWithAi,
+}) => {
+  const [selectedLine, setSelectedLine] = useState<number>(0);
+  const [subTab, setSubTab] = useState<"se" | "physical" | "logical">(() => {
+    if (preferredSubTab === "physical" && daxPlan) return "physical";
+    if (preferredSubTab === "logical" && daxPlan) return "logical";
+    return timings ? "se" : "physical";
+  });
+  const [planSearch, setPlanSearch] = useState("");
+  const [planViewMode, setPlanViewMode] = useState<"tree" | "raw">("tree");
+  const [, setCollapseVersion] = useState(0);
+
+  useEffect(() => {
+    setPlanSearch("");
+  }, [tabId]);
 
   useEffect(() => {
     setSelectedLine(0);
-    if (!timings && daxPlan) {
+    if (preferredSubTab === "physical" && daxPlan) {
+      setSubTab("physical");
+    } else if (preferredSubTab === "logical" && daxPlan) {
+      setSubTab("logical");
+    } else if (!timings && daxPlan) {
       setSubTab("physical");
     } else if (timings) {
       setSubTab("se");
     }
-  }, [timings, daxPlan]);
+  }, [timings, daxPlan, preferredSubTab]);
+
+  const currentCollapsedSet: Set<number> = useMemo(() => {
+    const entry = getPlanCollapsedSets(daxPlan);
+    if (!entry) return new Set<number>();
+    return subTab === "logical" ? entry.logical : entry.physical;
+  }, [daxPlan, subTab]);
+
+  const toggleNode = (line: number) => {
+    const entry = getPlanCollapsedSets(daxPlan);
+    if (!entry) return;
+    const set = subTab === "logical" ? entry.logical : entry.physical;
+    if (set.has(line)) {
+      set.delete(line);
+    } else {
+      set.add(line);
+    }
+    setCollapseVersion((v) => v + 1);
+  };
+
+  const activePlanNodes = useMemo(() => {
+    if (!daxPlan) return [];
+    return subTab === "logical" ? daxPlan.logical_plan : daxPlan.physical_plan;
+  }, [daxPlan, subTab]);
+
+  const activePlanRaw = useMemo(() => {
+    if (!daxPlan) return "";
+    return subTab === "logical" ? daxPlan.raw_logical : daxPlan.raw_physical;
+  }, [daxPlan, subTab]);
+
+  const planMatchCount = useMemo(() => {
+    const q = planSearch.trim();
+    if (!q) return 0;
+    if (planViewMode === "tree" && activePlanNodes.length > 0) {
+      return countPlanMatches(activePlanNodes, q);
+    }
+    const low = q.toLowerCase();
+    return activePlanRaw
+      .split("\n")
+      .filter((l) => l.toLowerCase().includes(low)).length;
+  }, [activePlanNodes, activePlanRaw, planSearch, planViewMode]);
 
   if (!timings && !daxPlan) {
-    const warnMsgs = (messages ?? []).filter((m) => m.level === "warn" || m.level === "error");
+    const warnMsgs = (messages ?? []).filter(
+      (m) => m.level === "warn" || m.level === "warning" || m.level === "error"
+    );
     return (
       <div style={{ padding: 20, color: "var(--text-muted)" }}>
         {warnMsgs.length > 0 && (
@@ -88,7 +256,8 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
     );
   }
 
-  const activeEvent = timings?.events[selectedLine] ?? timings?.events[0] ?? null;
+  const effectiveSeIdx = timings && selectedLine < timings.events.length ? selectedLine : 0;
+  const activeEvent = timings?.events[effectiveSeIdx] ?? null;
 
   const copyText = async (txt: string, label: string) => {
     try {
@@ -98,6 +267,112 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
       onToast?.(`Clipboard copy failed: ${String(e)}`);
     }
   };
+
+  const exportTimings = async (format: "json" | "csv") => {
+    if (format === "csv" && !timings) return;
+    if (!timings && !daxPlan) return;
+    const dest = await save({
+      defaultPath: `server_timings.${format}`,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
+    if (!dest) return;
+    let content = "";
+    if (format === "json") {
+      content = JSON.stringify({ server_timings: timings ?? null, dax_plan: daxPlan ?? null }, null, 2);
+    } else if (timings) {
+      const header =
+        "Line,Subclass,DurationMs,CpuMs,Parallelism,EstimatedRows,EstimatedKB,CacheHit,CallbackDataID,QueryText";
+      const rows = timings.events.map((ev) =>
+        [
+          ev.line,
+          safeCsvCell(ev.subclass),
+          ev.duration_ms,
+          ev.cpu_ms,
+          ev.parallelism.toFixed(2),
+          ev.estimated_rows ?? "",
+          ev.estimated_kb ?? "",
+          ev.cache_hit,
+          ev.has_callback_data_id,
+          safeCsvCell(ev.query_text),
+        ].join(",")
+      );
+      content = "\uFEFF" + [header, ...rows].join("\r\n");
+    }
+    try {
+      await invoke("write_sql_file", { path: dest, content });
+      onToast?.(`Exported Server Timings (${format.toUpperCase()}) to ${dest}`);
+    } catch (e) {
+      onToast?.(`Export failed: ${String(e)}`);
+    }
+  };
+
+  const renderPlanNode = (node: DaxPlanNode, depth = 0): React.ReactNode => {
+    const lowQ = planSearch.trim().toLowerCase();
+    if (lowQ && !nodeMatchesQuery(node, lowQ)) return null;
+    const hasChildren = (node.children?.length ?? 0) > 0;
+    const isCollapsed = !lowQ && currentCollapsedSet.has(node.line);
+    return (
+      <div key={`${node.line}-${depth}`}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            gap: 4,
+            paddingLeft: depth * 16 + 4,
+            paddingTop: 2,
+            paddingBottom: 2,
+            fontFamily: "var(--font-mono)",
+            fontSize: 11.5,
+            lineHeight: 1.4,
+            borderBottom: "1px solid rgba(128, 128, 128, 0.08)",
+          }}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ height: 18, width: 18, padding: 0, justifyContent: "center", flexShrink: 0 }}
+              onClick={() => toggleNode(node.line)}
+              title={isCollapsed ? "Expand node" : "Collapse node"}
+            >
+              {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+            </button>
+          ) : (
+            <span style={{ width: 18, flexShrink: 0 }} />
+          )}
+          <span style={{ color: "var(--text-muted)", minWidth: 28, fontSize: 10.5 }}>
+            {node.line}
+          </span>
+          <span style={{ fontWeight: 700, color: "var(--dax-fe)", flexShrink: 0 }}>
+            {highlightPlanMatch(node.operator, planSearch.trim())}
+          </span>
+          {node.records != null && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "0 5px",
+                borderRadius: 3,
+                background: "rgba(59, 130, 246, 0.14)",
+                color: "var(--accent-fabric)",
+                flexShrink: 0,
+              }}
+            >
+              {highlightPlanMatch(`#Records=${node.records.toLocaleString()}`, planSearch.trim())}
+            </span>
+          )}
+          <span style={{ color: "var(--text-secondary)", wordBreak: "break-word" }}>
+            {highlightPlanMatch(node.detail, planSearch.trim())}
+          </span>
+        </div>
+        {hasChildren && !isCollapsed && node.children.map((ch) => renderPlanNode(ch, depth + 1))}
+      </div>
+    );
+  };
+
+  const renderedTreeNodes =
+    planViewMode === "tree" && activePlanNodes.length > 0
+      ? activePlanNodes.map((n) => renderPlanNode(n, 0)).filter(Boolean)
+      : [];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
@@ -151,16 +426,36 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
         ) : (
           <span style={{ fontWeight: 700, fontSize: 13 }}>DAX Query Plan</span>
         )}
-        {onOptimizeWithAi && (
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
           <button
             className="btn"
-            style={{ marginLeft: "auto", height: 24, fontSize: 11 }}
-            onClick={onOptimizeWithAi}
-            title="Send FE/SE Server Timings, CALLBACKDATAID & xmSQL to AI Copilot to rewrite & optimize your DAX"
+            style={{ height: 24, fontSize: 11 }}
+            onClick={() => void exportTimings("json")}
+            title="Export Server Timings & Query Plan as JSON"
           >
-            <Sparkles size={11} /> Optimize DAX with AI
+            <Download size={11} /> JSON
           </button>
-        )}
+          {timings && (
+            <button
+              className="btn"
+              style={{ height: 24, fontSize: 11 }}
+              onClick={() => void exportTimings("csv")}
+              title="Export Storage Engine Events as CSV"
+            >
+              <Download size={11} /> CSV
+            </button>
+          )}
+          {onOptimizeWithAi && (
+            <button
+              className="btn"
+              style={{ height: 24, fontSize: 11 }}
+              onClick={onOptimizeWithAi}
+              title="Send FE/SE Server Timings, CALLBACKDATAID & xmSQL to AI Copilot to rewrite & optimize your DAX"
+            >
+              <Sparkles size={11} /> Optimize DAX with AI
+            </button>
+          )}
+        </div>
       </div>
 
       {(timings || daxPlan) && (
@@ -168,6 +463,7 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
           style={{
             display: "flex",
             alignItems: "center",
+            flexWrap: "wrap",
             gap: 4,
             padding: "4px 10px",
             borderBottom: "1px solid var(--border)",
@@ -197,6 +493,62 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
                 Logical Plan
               </button>
             </>
+          )}
+          {(subTab === "physical" || subTab === "logical") && daxPlan && (
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                <Search
+                  size={12}
+                  style={{ position: "absolute", left: 7, color: "var(--text-muted)", pointerEvents: "none" }}
+                />
+                <input
+                  className="text-input"
+                  style={{ height: 24, width: 195, paddingLeft: 24, fontSize: 11.5 }}
+                  placeholder="Search operators / columns..."
+                  value={planSearch}
+                  onChange={(e) => setPlanSearch(e.target.value)}
+                />
+              </div>
+              {planSearch.trim() && (
+                <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  {planMatchCount} match{planMatchCount === 1 ? "" : "es"}
+                </span>
+              )}
+              {activePlanNodes.length > 0 && (
+                <button
+                  className="btn"
+                  style={{ height: 24, fontSize: 11 }}
+                  onClick={() => setPlanViewMode((m) => (m === "tree" ? "raw" : "tree"))}
+                  title="Switch between collapsible tree view and raw text"
+                >
+                  {planViewMode === "tree" ? "Raw Text" : "Tree View"}
+                </button>
+              )}
+              {planViewMode === "tree" && activePlanNodes.length > 0 && currentCollapsedSet.size > 0 && (
+                <button
+                  className="btn"
+                  style={{ height: 24, fontSize: 11 }}
+                  onClick={() => {
+                    currentCollapsedSet.clear();
+                    setCollapseVersion((v) => v + 1);
+                  }}
+                >
+                  Expand All
+                </button>
+              )}
+              <button
+                className="btn"
+                style={{ height: 24, fontSize: 11 }}
+                onClick={() =>
+                  void copyText(
+                    activePlanRaw,
+                    subTab === "logical" ? "Logical Plan" : "Physical Plan"
+                  )
+                }
+              >
+                <Copy size={11} /> Copy Plan
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -234,12 +586,10 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
                 ) : (
                   timings.events.map((ev, idx) => (
                     <tr
-                      key={ev.line}
+                      key={`${ev.line}-${idx}`}
+                      className={idx === effectiveSeIdx ? "row-selected" : undefined}
                       onClick={() => setSelectedLine(idx)}
-                      style={{
-                        cursor: "pointer",
-                        background: idx === selectedLine ? "var(--active-row-bg)" : undefined,
-                      }}
+                      style={{ cursor: "pointer" }}
                     >
                       <td>{ev.line}</td>
                       <td>{ev.subclass}</td>
@@ -309,35 +659,25 @@ export const DaxTimingsView: React.FC<Props> = ({ timings, daxPlan, messages, on
         </div>
       )}
 
-      {subTab === "physical" && daxPlan && (
-        <div style={{ display: "flex", flexDirection: "column", flex: 1, overflow: "hidden", padding: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-            <strong style={{ fontSize: 12 }}>Physical Query Plan</strong>
-            <button
-              className="btn"
-              style={{ height: 24, fontSize: 11 }}
-              onClick={() => void copyText(daxPlan.raw_physical, "Physical Plan")}
-            >
-              <Copy size={11} /> Copy Plan
-            </button>
-          </div>
-          <pre className="dax-pre">{daxPlan.raw_physical || "No physical plan captured."}</pre>
-        </div>
-      )}
-
-      {subTab === "logical" && daxPlan && (
-        <div style={{ display: "flex", flexDirection: "column", flex: 1, overflow: "hidden", padding: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-            <strong style={{ fontSize: 12 }}>Logical Query Plan</strong>
-            <button
-              className="btn"
-              style={{ height: 24, fontSize: 11 }}
-              onClick={() => void copyText(daxPlan.raw_logical, "Logical Plan")}
-            >
-              <Copy size={11} /> Copy Plan
-            </button>
-          </div>
-          <pre className="dax-pre">{daxPlan.raw_logical || "No logical plan captured."}</pre>
+      {(subTab === "physical" || subTab === "logical") && daxPlan && (
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, overflow: "hidden", padding: 8 }}>
+          {planViewMode === "tree" && activePlanNodes.length > 0 ? (
+            <div style={{ flex: 1, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6, padding: 6 }}>
+              {renderedTreeNodes.length > 0 ? (
+                renderedTreeNodes
+              ) : (
+                <div style={{ padding: 14, fontSize: 12, color: "var(--text-muted)" }}>
+                  No matching plan operators for &ldquo;{planSearch.trim()}&rdquo;.
+                </div>
+              )}
+            </div>
+          ) : (
+            <pre className="dax-pre" style={{ flex: 1, margin: 0, overflow: "auto" }}>
+              {activePlanRaw
+                ? highlightPlanMatch(activePlanRaw, planSearch.trim())
+                : `No ${subTab} plan captured.`}
+            </pre>
+          )}
         </div>
       )}
     </div>

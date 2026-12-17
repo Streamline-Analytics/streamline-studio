@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Copy, Download, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { AlertTriangle, Copy, Download, FolderOpen, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, VertiPaqReport } from "../types";
 
 interface Props {
-  profile: ConnectionProfile;
-  database: string;
+  profile?: ConnectionProfile | null;
+  database?: string;
+  initialVpaxPath?: string | null;
   onClose: () => void;
   onToast: (msg: string) => void;
 }
@@ -22,22 +23,36 @@ function safeTsvCell(v: unknown): string {
   return /^[=+\-@]/.test(s) ? `'${s}` : s;
 }
 
-export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onToast }) => {
+export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxPath, onClose, onToast }) => {
   const [report, setReport] = useState<VertiPaqReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [importedFile, setImportedFile] = useState<string | null>(initialVpaxPath ?? null);
   const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics">("tables");
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [modalSize, setModalSize] = useState<{ w: number; h: number } | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const rect = modalRef.current?.getBoundingClientRect();
     if (!rect) return;
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startY = e.clientY;
     const startW = rect.width;
@@ -48,17 +63,22 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
       const nextH = Math.max(480, Math.min(window.innerHeight - 24, startH + (ev.clientY - startY) * 2));
       setModalSize({ w: nextW, h: nextH });
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const loadReport = async (exportPath?: string, includeDataStats = withDataStats) => {
+    if (!profile) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
+    setImportedFile(null);
     try {
       const rep = await invoke<VertiPaqReport>("dax_vertipaq", {
         profile,
@@ -66,20 +86,59 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
         withDataStats: includeDataStats,
         exportVpaxPath: exportPath ?? null,
       });
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setReport(rep);
       if (exportPath) {
         onToast(`Exported .vpax archive to ${exportPath}`);
       }
     } catch (e) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const loadVpaxFile = async (vpaxPath: string) => {
+    const seq = ++reqSeqRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const rep = await invoke<VertiPaqReport>("dax_import_vpax", { path: vpaxPath });
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setReport(rep);
+      setImportedFile(vpaxPath);
+      const base = vpaxPath.split(/[\\/]/).pop() || vpaxPath;
+      onToast(`Opened ${base} (${rep.tables.length} tables, ${rep.columns.length} columns)`);
+    } catch (e) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setError(String(e));
+    } finally {
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleOpenVpax = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "VertiPaq Analyzer Archive (.vpax)", extensions: ["vpax"] }],
+    });
+    if (selected && typeof selected === "string") {
+      await loadVpaxFile(selected);
     }
   };
 
   useEffect(() => {
-    void loadReport();
-  }, []);
+    if (initialVpaxPath) {
+      void loadVpaxFile(initialVpaxPath);
+    } else if (profile) {
+      void loadReport();
+    }
+  }, [initialVpaxPath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -183,6 +242,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   };
 
   const handleExportVpax = async () => {
+    if (!profile) return;
     const safeBase = (database || profile.database || "model").replace(/[^a-zA-Z0-9._-]/g, "_");
     const dest = await save({
       defaultPath: `${safeBase}.vpax`,
@@ -196,7 +256,12 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
   const isRestMode = report && !report.summary.dmv_only && report.summary.total_size_bytes === 0;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         ref={modalRef}
         className="modal dax-select-text"
@@ -218,7 +283,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
           flexDirection: "column",
           overflow: "hidden",
         }}
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div
           style={{
@@ -233,31 +298,56 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
           <div style={{ minWidth: 0 }}>
             <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
               <span className="badge badge-power_bi">DAX</span>
-              <span>VertiPaq Analyzer — {database || profile.database || profile.name}</span>
+              <span>
+                VertiPaq Analyzer —{" "}
+                {importedFile
+                  ? report?.summary.model_name || importedFile.split(/[\\/]/).pop()
+                  : database || profile?.database || profile?.name || "Offline .vpax"}
+              </span>
             </h3>
             {report && (
               <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-                Collected in {report.summary.collection_ms} ms (
-                {isRestMode
-                  ? "Power BI REST INFO.VIEW.*() schema + rowcounts — XMLA capacity required for byte metrics"
-                  : report.summary.dmv_only
-                  ? "XMLA DMV-only fast scan"
-                  : "XMLA DMV + RI data stats"}
-                )
+                {importedFile ? (
+                  <>
+                    Offline archive: <strong>{importedFile.split(/[\\/]/).pop()}</strong> · Collected {report.summary.collected_at_utc || "from .vpax"}
+                  </>
+                ) : (
+                  <>
+                    Collected in {report.summary.collection_ms} ms (
+                    {isRestMode
+                      ? "Power BI REST INFO.VIEW.*() schema + rowcounts — XMLA capacity required for byte metrics"
+                      : report.summary.dmv_only
+                      ? "XMLA DMV-only fast scan"
+                      : "XMLA DMV + RI data stats"}
+                    )
+                  </>
+                )}
               </div>
             )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={withDataStats}
-                onChange={(e) => setWithDataStats(e.target.checked)}
-              />
-              Include RI Data Stats
-            </label>
-            <button className="btn" onClick={() => void loadReport()} disabled={loading}>
-              <RefreshCw size={13} /> {loading ? "Scanning..." : "Refresh"}
+            {profile && (
+              <>
+                <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={withDataStats}
+                    onChange={(e) => setWithDataStats(e.target.checked)}
+                  />
+                  Include RI Data Stats
+                </label>
+                <button className="btn" onClick={() => void loadReport()} disabled={loading}>
+                  <RefreshCw size={13} /> {loading ? "Scanning..." : "Refresh"}
+                </button>
+              </>
+            )}
+            <button
+              className="btn"
+              onClick={() => void handleOpenVpax()}
+              disabled={loading}
+              title="Open an existing .vpax archive offline (Streamline Studio, DAX Studio, or Bravo)"
+            >
+              <FolderOpen size={13} /> Open .vpax
             </button>
             <button
               className="btn"
@@ -267,9 +357,11 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, onClose, onT
             >
               <Copy size={13} /> Copy TSV
             </button>
-            <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
-              <Download size={13} /> Export .vpax
-            </button>
+            {profile && !importedFile && (
+              <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
+                <Download size={13} /> Export .vpax
+              </button>
+            )}
             <button
               className="btn btn-ghost"
               onClick={() => setMaximized((m) => !m)}

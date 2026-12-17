@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronRight,
@@ -22,6 +22,11 @@ import {
   BarChart3,
   Network,
   Gauge,
+  Download,
+  Radio,
+  Blocks,
+  GitBranch,
+  Layers,
 } from "lucide-react";
 import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
 
@@ -40,12 +45,18 @@ interface Props {
   onScriptObject: (conn: ConnectionProfile, db: string, obj: ObjectItem, asAlter?: boolean) => void;
   onNewQueryInDb: (conn: ConnectionProfile, db: string) => void;
   onVertipaqDatabase?: (conn: ConnectionProfile, db: string) => void;
+  onQueryBuilderDatabase?: (conn: ConnectionProfile, db: string) => void;
+  onAllQueriesDatabase?: (conn: ConnectionProfile, db: string) => void;
+  onExportDataDatabase?: (conn: ConnectionProfile, db: string, preselectTable?: string) => void;
+  onDatabasesLoaded?: (connId: string, dbs: string[]) => void;
+  onSelectDatabase?: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
   onSchemaLoaded?: (objects: ObjectItem[]) => void;
 }
 
 type ContextTarget =
   | { kind: "object"; x: number; y: number; conn: ConnectionProfile; db: string; obj: ObjectItem }
+  | { kind: "column"; x: number; y: number; conn: ConnectionProfile; db: string; table: ObjectItem; col: ColumnItem }
   | { kind: "database"; x: number; y: number; conn: ConnectionProfile; db: string };
 
 interface FolderGroup {
@@ -70,6 +81,11 @@ export const ObjectExplorer: React.FC<Props> = ({
   onScriptObject,
   onNewQueryInDb,
   onVertipaqDatabase,
+  onQueryBuilderDatabase,
+  onAllQueriesDatabase,
+  onExportDataDatabase,
+  onDatabasesLoaded,
+  onSelectDatabase,
   onCopyText,
   onSchemaLoaded,
 }) => {
@@ -81,6 +97,21 @@ export const ObjectExplorer: React.FC<Props> = ({
   const [columns, setColumns] = useState<Record<string, ColumnItem[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [ctxMenu, setCtxMenu] = useState<ContextTarget | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxPos, setCtxPos] = useState<{ left: number; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!ctxMenu) {
+      setCtxPos(null);
+      return;
+    }
+    const el = ctxMenuRef.current;
+    const w = el ? el.offsetWidth : 260;
+    const h = el ? el.offsetHeight : 260;
+    const left = Math.max(8, Math.min(ctxMenu.x, window.innerWidth - w - 8));
+    const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - h - 8));
+    setCtxPos({ left, top });
+  }, [ctxMenu]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -111,6 +142,7 @@ export const ObjectExplorer: React.FC<Props> = ({
       try {
         const dbs = await invoke<string[]>("list_databases", { profile: conn });
         setDatabases((d) => ({ ...d, [conn.id]: dbs }));
+        onDatabasesLoaded?.(conn.id, dbs);
         if (conn.database && dbs.includes(conn.database)) {
           await toggleDb(conn, conn.database, true);
         }
@@ -123,6 +155,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   };
 
   const toggleDb = async (conn: ConnectionProfile, db: string, forceOpen = false) => {
+    onSelectDatabase?.(conn, db);
     const key = `db:${conn.id}:${db}`;
     const willOpen = forceOpen || !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
@@ -142,11 +175,11 @@ export const ObjectExplorer: React.FC<Props> = ({
   };
 
   const toggleObject = async (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
-    if (conn.engine === "power_bi" && obj.kind === "FUNCTION") {
+    if (conn.engine === "power_bi" && (obj.kind === "FUNCTION" || obj.kind === "CALC_GROUP")) {
       onScriptObject(conn, db, obj);
       return;
     }
-    const key = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
+    const key = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
     const willOpen = !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
     if (willOpen && !columns[key] && (obj.kind === "TABLE" || obj.kind === "VIEW")) {
@@ -298,12 +331,16 @@ export const ObjectExplorer: React.FC<Props> = ({
                   const viewItems = allObjs.filter((o) => o.kind === "VIEW");
                   const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
                   const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
+                  const calcGroupItems = allObjs.filter((o) => o.kind === "CALC_GROUP");
 
                   const folders: FolderGroup[] =
                     conn.engine === "power_bi"
                       ? [
                           { id: "tables", label: "Tables", color: "var(--accent-power_bi)", items: tableItems },
                           { id: "funcs", label: "Measures", color: "var(--dax-fe)", items: funcItems },
+                          ...(calcGroupItems.length > 0
+                            ? [{ id: "calc_groups", label: "Calculation Groups", color: "#a855f7", items: calcGroupItems }]
+                            : []),
                         ]
                       : [
                           { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
@@ -396,7 +433,7 @@ export const ObjectExplorer: React.FC<Props> = ({
 
                               {fOpen &&
                                 folder.items.map((obj) => {
-                                  const oKey = `obj:${conn.id}:${db}:${obj.schema}.${obj.name}`;
+                                  const oKey = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
                                   const oOpen = !!expanded[oKey];
                                   const cols = columns[oKey] || [];
                                   const isPbiMeasure =
@@ -441,6 +478,9 @@ export const ObjectExplorer: React.FC<Props> = ({
                                         {(obj.kind === "PROCEDURE" || obj.kind === "FUNCTION") && (
                                           <Code2 size={13} color="var(--accent-athena)" />
                                         )}
+                                        {obj.kind === "CALC_GROUP" && (
+                                          <Layers size={13} color="#a855f7" />
+                                        )}
                                         <span
                                           style={{ overflow: "hidden", textOverflow: "ellipsis" }}
                                           title={isPbiMeasure && obj.schema ? `${obj.schema}[${obj.name}]` : display}
@@ -448,7 +488,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                                           {display}
                                         </span>
                                         {isPbiMeasure && obj.schema && (
-                                          <span className="tree-meta" style={{ fontSize: 10 }}>
+                                          <span className="tree-meta hide-on-hover" style={{ fontSize: 10 }}>
                                             {obj.schema}
                                           </span>
                                         )}
@@ -495,9 +535,31 @@ export const ObjectExplorer: React.FC<Props> = ({
                                               fontSize: 11,
                                               color: "var(--text-secondary)",
                                             }}
+                                            onContextMenu={(e) => {
+                                              if (conn.engine !== "power_bi") return;
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              setCtxMenu({
+                                                kind: "column",
+                                                x: e.clientX,
+                                                y: e.clientY,
+                                                conn,
+                                                db,
+                                                table: obj,
+                                                col,
+                                              });
+                                            }}
+                                            onClick={() => {
+                                              if (conn.engine === "power_bi" && col.data_type === "measure") {
+                                                const mName = col.name.replace(/^\[/, "").replace(/\]$/, "");
+                                                onScriptObject(conn, db, { schema: obj.name, name: mName, kind: "FUNCTION" });
+                                              }
+                                            }}
                                           >
                                             {col.is_primary_key ? (
                                               <KeyRound size={11} color="var(--accent-warn)" />
+                                            ) : col.data_type === "measure" ? (
+                                              <Code2 size={11} color="var(--dax-fe)" />
                                             ) : (
                                               <Columns3 size={11} color="var(--text-muted)" />
                                             )}
@@ -521,10 +583,11 @@ export const ObjectExplorer: React.FC<Props> = ({
 
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
           className="ctx-menu"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 230),
-            top: Math.min(ctxMenu.y, window.innerHeight - 220),
+            left: ctxPos ? ctxPos.left : Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 280)),
+            top: ctxPos ? ctxPos.top : Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 280)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -550,6 +613,39 @@ export const ObjectExplorer: React.FC<Props> = ({
                   <Gauge size={13} /> VertiPaq Analyzer
                 </button>
               )}
+              {ctxMenu.conn.engine === "power_bi" && onQueryBuilderDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onQueryBuilderDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Blocks size={13} /> Visual DAX Query Builder
+                </button>
+              )}
+              {ctxMenu.conn.engine === "power_bi" && onAllQueriesDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onAllQueriesDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Radio size={13} /> All Queries Live Trace
+                </button>
+              )}
+              {ctxMenu.conn.engine === "power_bi" && onExportDataDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onExportDataDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Download size={13} /> Export Model Data...
+                </button>
+              )}
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -558,6 +654,69 @@ export const ObjectExplorer: React.FC<Props> = ({
                 }}
               >
                 <RefreshCw size={13} /> Refresh Objects
+              </button>
+            </>
+          ) : ctxMenu.kind === "column" ? (
+            <>
+              {ctxMenu.col.data_type === "measure" ? (
+                <>
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      const mName = ctxMenu.col.name.replace(/^\[/, "").replace(/\]$/, "");
+                      onScriptObject(ctxMenu.conn, ctxMenu.db, {
+                        schema: ctxMenu.table.name,
+                        name: mName,
+                        kind: "FUNCTION",
+                      });
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <FileCode2 size={13} /> Define Measure (DAX)
+                  </button>
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      const mName = ctxMenu.col.name.replace(/^\[/, "").replace(/\]$/, "");
+                      onScriptObject(ctxMenu.conn, ctxMenu.db, {
+                        schema: ctxMenu.table.name,
+                        name: mName,
+                        kind: "MEASURE_DEPS",
+                      });
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <GitBranch size={13} /> Define Measure + All Dependencies
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onScriptObject(ctxMenu.conn, ctxMenu.db, {
+                      schema: ctxMenu.table.name,
+                      name: `${ctxMenu.table.name}[${ctxMenu.col.name}]`,
+                      kind: "CALC_COLUMN",
+                    });
+                    setCtxMenu(null);
+                  }}
+                >
+                  <FileCode2 size={13} /> Script / Define Column (DAX)
+                </button>
+              )}
+              <div className="ctx-sep" />
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  const ref =
+                    ctxMenu.col.data_type === "measure"
+                      ? `[${ctxMenu.col.name.replace(/^\[/, "").replace(/\]$/, "").replace(/\]/g, "]]")}]`
+                      : `'${ctxMenu.table.name.replace(/'/g, "''")}'[${ctxMenu.col.name.replace(/\]/g, "]]")}]`;
+                  onCopyText(ref, "DAX reference");
+                  setCtxMenu(null);
+                }}
+              >
+                <Copy size={13} /> Copy Full Reference
               </button>
             </>
           ) : (
@@ -586,14 +745,43 @@ export const ObjectExplorer: React.FC<Props> = ({
                 <FileCode2 size={13} />{" "}
                 {ctxMenu.conn.engine === "power_bi"
                   ? ctxMenu.obj.kind === "TABLE"
-                    ? "Inspect Table Schema (DAX)"
-                    : "Script / Evaluate Measure (DAX)"
+                    ? "Inspect Table Schema / Calc Table (DAX)"
+                    : ctxMenu.obj.kind === "CALC_GROUP"
+                    ? "Script Calculation Group (DAX)"
+                    : "Define Measure (DAX)"
                   : ctxMenu.obj.kind === "VIEW"
                   ? "View Definition (CREATE)"
                   : ctxMenu.obj.kind === "TABLE"
                   ? "Script Table as CREATE"
                   : "Script as CREATE"}
               </button>
+              {ctxMenu.conn.engine === "power_bi" && ctxMenu.obj.kind === "FUNCTION" && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onScriptObject(
+                      ctxMenu.conn,
+                      ctxMenu.db,
+                      { ...ctxMenu.obj, kind: "MEASURE_DEPS" },
+                      false
+                    );
+                    setCtxMenu(null);
+                  }}
+                >
+                  <GitBranch size={13} /> Define Measure + All Dependencies
+                </button>
+              )}
+              {ctxMenu.conn.engine === "power_bi" && ctxMenu.obj.kind === "TABLE" && onExportDataDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onExportDataDatabase(ctxMenu.conn, ctxMenu.db, ctxMenu.obj.name);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Download size={13} /> Export Table Data...
+                </button>
+              )}
               {ctxMenu.obj.kind !== "TABLE" &&
                 (ctxMenu.conn.engine === "fabric" || ctxMenu.conn.engine === "sql_server") && (
                 <button

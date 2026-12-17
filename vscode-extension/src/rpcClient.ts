@@ -37,6 +37,20 @@ export interface AppUpdateInfo {
   platform_label: string;
 }
 
+export interface AllQueriesEvent {
+  start_time: string;
+  end_time: string;
+  duration_ms: number;
+  cpu_ms: number;
+  event_class: string;
+  event_subclass: string;
+  user: string;
+  application: string;
+  database_name: string;
+  session_id: string;
+  query_text: string;
+}
+
 export interface ColumnItem {
   name: string;
   data_type: string;
@@ -190,9 +204,20 @@ export interface LocalPbiInstance {
   pid?: number | null;
 }
 
+export interface DaxPlanNode {
+  line: number;
+  indent: number;
+  operator: string;
+  detail: string;
+  records?: number | null;
+  children: DaxPlanNode[];
+}
+
 export interface DaxQueryPlan {
-  physical_plan?: string | null;
-  logical_plan?: string | null;
+  logical_plan?: DaxPlanNode[];
+  physical_plan?: DaxPlanNode[];
+  raw_logical?: string;
+  raw_physical?: string;
 }
 
 export interface QueryResultPayload {

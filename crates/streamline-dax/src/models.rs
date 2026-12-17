@@ -479,3 +479,20 @@ pub struct LocalPbiInstance {
     #[serde(default)]
     pub database_name: Option<String>,
 }
+
+// ---------------- Phase 4: All Queries Multi-Session Trace ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllQueriesEvent {
+    pub start_time: String,
+    pub end_time: String,
+    pub duration_ms: u64,
+    pub cpu_ms: u64,
+    pub event_class: String,
+    pub event_subclass: String,
+    pub user: String,
+    pub application: String,
+    pub database_name: String,
+    pub session_id: String,
+    pub query_text: String,
+}

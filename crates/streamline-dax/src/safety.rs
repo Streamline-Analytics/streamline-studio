@@ -380,6 +380,47 @@ pub fn validate_vpax_output_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates an input `.vpax` archive path before opening:
+/// - Rejects parent traversal (`..`)
+/// - Enforces `.vpax` extension (case-insensitive)
+/// - Uses `symlink_metadata` (never follows symlinks; blocks FIFOs/sockets/devices)
+/// - Enforces <= 256 MB file size
+pub fn validate_vpax_input_path(path: &Path) -> Result<u64, String> {
+    if path.as_os_str().is_empty() {
+        return Err("VPAX file path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Invalid .vpax path: parent directory traversal ('..') is not allowed.".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "vpax" {
+        return Err(format!(
+            "Invalid .vpax file '{}': expected a '.vpax' archive extension.",
+            path.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect .vpax file '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refused symlink .vpax path '{}'.", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Refused non-regular file '{}' (expected a standard .vpax file).",
+            path.display()
+        ));
+    }
+    const MAX_VPAX_BYTES: u64 = 256 * 1024 * 1024;
+    if meta.len() > MAX_VPAX_BYTES {
+        return Err("Refused to open .vpax file larger than 256 MB.".to_string());
+    }
+    Ok(meta.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,7 +474,7 @@ mod tests {
 
     #[test]
     fn validates_guids_refresh_types_and_vpax_paths() {
-        assert!(validate_guid("3d14d3fe-865e-4da8-b4e8-88fda45218ee", "workspace").is_ok());
+        assert!(validate_guid("00000000-0000-4000-8000-000000000001", "workspace").is_ok());
         assert!(validate_guid("../../refreshes#foo", "dataset").is_err());
         assert_eq!(normalize_refresh_type("dataonly").unwrap(), "dataOnly");
         assert_eq!(normalize_refresh_type("CLEARVALUES").unwrap(), "clearValues");

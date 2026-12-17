@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
   "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC/AdomdClient, native Browser SSO, Power BI XMLA/VertiPaq Analyzer (.vpax)/Server Timings, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.6.7",
+  "version": "0.7.0",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
@@ -166,7 +166,7 @@
       },
       {
         "command": "streamline.viewDefinition",
-        "title": "View Definition (CREATE SQL)",
+        "title": "View Definition (SQL / DAX)",
         "icon": "$(file-code)"
       },
       {
@@ -188,6 +188,21 @@
         "command": "streamline.daxDiscoverLocal",
         "title": "Streamline DAX: Discover Local Power BI Desktop Instances",
         "icon": "$(plug)"
+      },
+      {
+        "command": "streamline.daxOpenVpax",
+        "title": "Streamline DAX: Open .vpax File (Offline VertiPaq Viewer)",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "streamline.daxDefineMeasureWithDeps",
+        "title": "Define Measure + All Dependencies (DAX)",
+        "icon": "$(references)"
+      },
+      {
+        "command": "streamline.daxAllQueries",
+        "title": "Streamline DAX: All Queries Live Trace",
+        "icon": "$(radio-tower)"
       },
       {
         "command": "streamline.profileTable",
@@ -335,6 +350,11 @@
           "group": "1_query@2"
         },
         {
+          "command": "streamline.daxAllQueries",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@3"
+        },
+        {
           "command": "streamline.testConnection",
           "when": "view == streamline.explorer && viewItem =~ /^connection/",
           "group": "2_manage@1"
@@ -356,7 +376,7 @@
         },
         {
           "command": "streamline.viewDefinition",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure)",
           "group": "inline@2"
         },
         {
@@ -376,8 +396,13 @@
         },
         {
           "command": "streamline.viewDefinition",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure)",
           "group": "2_inspect@1"
+        },
+        {
+          "command": "streamline.daxDefineMeasureWithDeps",
+          "when": "view == streamline.explorer && viewItem == measure",
+          "group": "2_inspect@2"
         },
         {
           "command": "streamline.profileTable",
@@ -396,7 +421,7 @@
         },
         {
           "command": "streamline.copyQualifiedName",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == column || viewItem =~ /^database/)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure || viewItem == column || viewItem =~ /^database/)",
           "group": "3_copy@1"
         },
         {

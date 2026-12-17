@@ -1,7 +1,10 @@
 import * as crypto from "crypto";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
 import {
   ActivitySession,
+  AllQueriesEvent,
   BenchmarkReport,
   ConnectionProfile,
   DiffReport,
@@ -32,7 +35,7 @@ function baseStyle(nonce: string, extraCss = ""): string {
   return `<style nonce="${nonce}">
     * { box-sizing: border-box; }
     body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; padding: 14px; font-size: 12px; }
-    .hdr { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--vscode-panel-border); }
+    .hdr { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--vscode-panel-border); flex-wrap: wrap; }
     .hdr h2 { margin: 0; font-size: 14px; }
     .pill { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); padding: 2px 8px; border-radius: 10px; font-size: 11px; }
     .btn { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; border-radius: 4px; padding: 4px 9px; cursor: pointer; font-size: 11px; }
@@ -560,8 +563,10 @@ export async function openVertiPaqPanel(
         vscode.window.showInformationMessage(`Copied ${lastReport.columns.length} columns to clipboard (TSV).`);
       } else if (msg.type === "exportVpax") {
         const safeName = (database || conn.database || "model").replace(/[^a-zA-Z0-9._-]/g, "_");
+        const baseDir =
+          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir();
         const uri = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(`${safeName}.vpax`),
+          defaultUri: vscode.Uri.file(path.join(baseDir, `${safeName}.vpax`)),
           filters: { "VertiPaq Analyzer Archive": ["vpax"] },
         });
         if (uri) {
@@ -610,4 +615,173 @@ export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
     </table>
     ${rep.warnings.length > 0 ? `<div class="muted warn-gap">${escapeHtml(rep.warnings.join(" | "))}</div>` : ""}
   </body></html>`;
+}
+
+export function openOfflineVpaxPanel(rep: VertiPaqReport, fileName: string): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.vpaxViewer",
+    `VPAX: ${rep.summary.model_name || fileName}`,
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const tableRows = rep.tables
+    .map(
+      (t) =>
+        `<tr><td><strong>${escapeHtml(t.table_name)}</strong></td><td>${t.row_count.toLocaleString()}</td><td>${t.columns_count}</td><td>${fmtBytesMb(t.data_size_bytes)}</td><td>${fmtBytesMb(t.dictionary_size_bytes)}</td><td>${fmtBytesMb(t.hierarchy_size_bytes)}</td><td><strong>${fmtBytesMb(t.total_size_bytes)}</strong></td><td>${t.pct_of_model.toFixed(1)}%</td><td>${t.ri_violations > 0 ? t.ri_violations.toLocaleString() : "0"}</td></tr>`
+    )
+    .join("");
+  const colRows = rep.columns
+    .slice(0, 300)
+    .map(
+      (c) =>
+        `<tr><td>${escapeHtml(c.table_name)}</td><td><strong>${escapeHtml(c.column_name)}</strong></td><td>${escapeHtml(c.data_type)}</td><td>${escapeHtml(c.encoding)}</td><td>${c.cardinality.toLocaleString()}</td><td><strong>${fmtBytesMb(c.total_size_bytes)}</strong></td><td>${c.pct_of_model.toFixed(1)}%</td></tr>`
+    )
+    .join("");
+  const relRows = rep.relationships
+    .map(
+      (r) =>
+        `<tr><td>${escapeHtml(r.from_table)}.${escapeHtml(r.from_column)}</td><td>${escapeHtml(r.to_table)}.${escapeHtml(r.to_column)}</td><td>${r.is_active ? "Active" : "Inactive"}</td><td>${escapeHtml(r.cross_filtering)}</td><td>${r.from_cardinality.toLocaleString()} → ${r.to_cardinality.toLocaleString()}</td><td>${r.missing_keys > 0 ? r.missing_keys.toLocaleString() : "0"}</td></tr>`
+    )
+    .join("");
+  const diagRows = rep.diagnostics
+    .map(
+      (d) =>
+        `<div class="diag-card"><strong>[${escapeHtml(d.severity.toUpperCase())}] ${escapeHtml(d.category)}: ${escapeHtml(d.object)}</strong><div>${escapeHtml(d.message)}</div><div class="muted">Fix: ${escapeHtml(d.recommendation)}</div></div>`
+    )
+    .join("");
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+    ${baseStyle(nonce, ".diag-card { padding: 8px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; margin-bottom: 6px; } .sec-gap { margin-top: 16px; }")}
+  </head><body>
+    <div class="hdr">
+      <h2>Offline .vpax: ${escapeHtml(rep.summary.model_name || fileName)}</h2>
+      <span class="pill">${fmtBytesMb(rep.summary.total_size_bytes)}</span>
+      <span class="pill">${rep.summary.table_count} tables · ${rep.summary.column_count} cols · ${rep.summary.measure_count} measures · ${rep.summary.relationship_count} rels</span>
+      <span class="pill">${escapeHtml(fileName)}</span>
+      <span class="spacer"></span>
+      <button class="btn" id="copyTsvBtn">Copy TSV</button>
+    </div>
+    <h3>Diagnostics (${rep.diagnostics.length})</h3>
+    ${diagRows || `<div class="muted">No VertiPaq diagnostics reported.</div>`}
+    <h3 class="sec-gap">Tables (${rep.tables.length})</h3>
+    <table><thead><tr><th>Table</th><th>Rows</th><th>Cols</th><th>Data</th><th>Dict</th><th>Hier</th><th>Total</th><th>% Model</th><th>RI Viol.</th></tr></thead><tbody>${tableRows}</tbody></table>
+    <h3 class="sec-gap">Top Columns (${Math.min(rep.columns.length, 300)} / ${rep.columns.length})</h3>
+    <table><thead><tr><th>Table</th><th>Column</th><th>Type</th><th>Encoding</th><th>Cardinality</th><th>Total</th><th>% Model</th></tr></thead><tbody>${colRows}</tbody></table>
+    <h3 class="sec-gap">Relationships (${rep.relationships.length})</h3>
+    ${
+      rep.relationships.length > 0
+        ? `<table><thead><tr><th>From</th><th>To</th><th>State</th><th>Cross-Filter</th><th>Cardinality</th><th>Missing Keys</th></tr></thead><tbody>${relRows}</tbody></table>`
+        : `<div class="muted">No relationships reported.</div>`
+    }
+    <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
+      document.getElementById("copyTsvBtn").addEventListener("click", () => vscode.postMessage({ type: "copyTsv" }));
+    </script>
+  </body></html>`;
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (msg?.type === "copyTsv") {
+      const lines = [
+        "Table\tColumn\tType\tEncoding\tCardinality\tTotalBytes\t%Model",
+        ...rep.columns.map(
+          (c) =>
+            `${safeTsvCell(c.table_name)}\t${safeTsvCell(c.column_name)}\t${safeTsvCell(c.data_type)}\t${safeTsvCell(c.encoding)}\t${c.cardinality}\t${c.total_size_bytes}\t${c.pct_of_model}%`
+        ),
+      ];
+      await vscode.env.clipboard.writeText(lines.join("\n"));
+      vscode.window.showInformationMessage(`Copied ${rep.columns.length} columns to clipboard (TSV).`);
+    }
+  });
+}
+
+export function openAllQueriesPanel(
+  events: AllQueriesEvent[],
+  modelName: string,
+  onOpenQuery: (dax: string) => void
+): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.daxAllQueries",
+    `All Queries Trace: ${modelName}`,
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const rows = events
+    .map(
+      (ev, i) =>
+        `<tr data-idx="${i}" data-search="${escapeHtml(`${ev.query_text} ${ev.user} ${ev.application} ${ev.database_name}`.toLowerCase())}">
+          <td>${escapeHtml(ev.start_time || "—")}</td>
+          <td><strong>${ev.duration_ms} ms</strong></td>
+          <td>${ev.cpu_ms} ms</td>
+          <td>${escapeHtml(ev.event_subclass || ev.event_class)}</td>
+          <td>${escapeHtml(ev.user || "—")}</td>
+          <td>${escapeHtml(ev.application || "—")}</td>
+          <td><code>${escapeHtml(ev.query_text.replace(/\s+/g, " ").slice(0, 140))}</code></td>
+          <td><button class="btn" data-open="${i}">Open</button> <button class="btn" data-copy="${i}">Copy</button></td>
+        </tr>`
+    )
+    .join("");
+  const serializedQueries = JSON.stringify(events.map((e) => e.query_text))
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e");
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+    ${baseStyle(nonce, "#filterInput { padding: 4px 8px; width: 280px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; } .preview-box { margin-top: 12px; padding: 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; max-height: 280px; overflow: auto; white-space: pre-wrap; font-family: var(--vscode-editor-font-family); font-size: 12px; } tr[data-idx] { cursor: pointer; }")}
+  </head><body>
+    <div class="hdr">
+      <h2>All Queries Trace: ${escapeHtml(modelName)}</h2>
+      <span class="pill">${events.length} event(s)</span>
+      <span class="spacer"></span>
+      <input id="filterInput" type="text" placeholder="Filter queries, user, app..." />
+    </div>
+    ${
+      events.length === 0
+        ? `<div class="muted">No queries were captured during the trace window.</div>`
+        : `<table><thead><tr><th>Start</th><th>Duration</th><th>CPU</th><th>Type</th><th>User</th><th>App</th><th>Query</th><th>Action</th></tr></thead><tbody id="evBody">${rows}</tbody></table>
+           <pre class="preview-box" id="previewBox">${escapeHtml(events[0]?.query_text || "")}</pre>`
+    }
+    <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
+      const QUERIES = ${serializedQueries};
+      const preview = document.getElementById("previewBox");
+      const filterInput = document.getElementById("filterInput");
+      if (filterInput) {
+        filterInput.addEventListener("input", () => {
+          const q = filterInput.value.trim().toLowerCase();
+          document.querySelectorAll("#evBody tr").forEach((tr) => {
+            const hay = tr.getAttribute("data-search") || "";
+            tr.style.display = !q || hay.includes(q) ? "" : "none";
+          });
+        });
+      }
+      document.addEventListener("click", (e) => {
+        const t = e.target;
+        if (!(t instanceof HTMLElement)) return;
+        const openIdx = t.getAttribute("data-open");
+        const copyIdx = t.getAttribute("data-copy");
+        if (openIdx !== null) { vscode.postMessage({ type: "open", index: Number(openIdx) }); return; }
+        if (copyIdx !== null) { vscode.postMessage({ type: "copy", index: Number(copyIdx) }); return; }
+        const tr = t.closest("tr[data-idx]");
+        if (tr && preview) {
+          const idx = Number(tr.getAttribute("data-idx"));
+          if (!Number.isNaN(idx) && QUERIES[idx] !== undefined) preview.textContent = QUERIES[idx];
+        }
+      });
+    </script>
+  </body></html>`;
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object") return;
+    const ev = events[Number(msg.index)];
+    if (!ev) return;
+    if (msg.type === "open") {
+      onOpenQuery(ev.query_text);
+    } else if (msg.type === "copy") {
+      await vscode.env.clipboard.writeText(ev.query_text);
+      vscode.window.showInformationMessage("Copied traced DAX query to clipboard.");
+    }
+  });
 }

@@ -2,6 +2,18 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 0.7.0
+
+### Full Pure-Rust DAX Studio Parity
+- **Offline `.vpax` Archive Viewer (`Streamline DAX: Open .vpax Archive` & Double-Click):** Open and inspect existing `.vpax` VertiPaq archives completely offline (supports Streamline Studio `DaxModel.json` and classic DAX Studio / Bravo `DaxVpaView.json`) with Tables, Columns, Relationships, Diagnostics, and Measures tabs — plus native `.vpax` / `.dax` OS file associations in Desktop.
+- **All Queries Live Multi-Session Trace Monitor (`Streamline DAX: All Queries Live Trace`):** Real-time XMLA `<Subscribe>` trace capturing live Power BI Service, Excel, and XMLA DAX/MDX queries with friendly model-name matching (maps internal Fabric dataset GUIDs cleanly), **Test Ping**, opt-in **Clear cache on start**, Stop/Cancel, Copy Query, and Open in New Tab.
+- **Define Measure + All Dependencies & Calculation Groups:** Cycle-safe recursive transitive measure dependency scripting (`Define Measure + All Dependencies`) plus Calculation Groups folder and Calculated Columns / Tables scripting in Object Explorer.
+- **Export Data Wizard (Desktop + CLI):** Export 1..N Semantic Model tables with per-table column cherry-picking to **CSV**, **CSV UTF-8 BOM (Excel-safe)**, **Excel (`.xlsx`)**, **Apache Parquet**, or directly into a **SQL Server / Microsoft Fabric Table**.
+- **Visual DAX Query Builder (Desktop):** Point-and-click `SUMMARIZECOLUMNS` builder with measures, columns, and typed filters (`DATE()`, `TIME()`, `TREATAS`, `CONTAINSSTRING`).
+- **Query Plan, Server Timings & Workspace Polish:** Collapsible Query Plan tree with search & tab-switch state persistence, Export Server Timings (JSON/CSV), `⌘/` DAX comment toggle, `⌘F9` scalar evaluation toast, Duplicate Tab (Connection Only), live Semantic Model dropdown synced with Object Explorer, single-line scrollable query tabs, and fixed `raw_physical`/`raw_logical` Query Plan rendering in the VS Code Results Panel.
+- **Windows Power BI Desktop External Tools Registration:** Automatic `StreamlineStudio.pbitool.json` registration in the Windows NSIS installer + standalone PowerShell helper script with `--server` / `--database` auto-attach.
+- **Expanded CLI & MCP Parity:** Added `streamline dax import-vpax`, `streamline dax all-queries`, `streamline dax export-data`, and concurrent non-blocking RPC sidecar streaming.
+
 ## 0.6.7
 
 ### Security & Polish

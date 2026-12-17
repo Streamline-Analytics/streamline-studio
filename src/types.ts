@@ -285,6 +285,96 @@ export interface LocalPbiInstance {
   database_name?: string | null;
 }
 
+export interface AllQueriesEvent {
+  event_class: string;
+  event_subclass: string;
+  start_time: string;
+  end_time: string;
+  duration_ms: number;
+  cpu_ms: number;
+  user: string;
+  application: string;
+  database_name: string;
+  session_id: string;
+  query_text: string;
+}
+
+export interface DaxExportTableSpec {
+  table_name: string;
+  columns: string[];
+  target_table_name?: string | null;
+}
+
+export interface DaxExportTableOutcome {
+  table_name: string;
+  rows_exported: number;
+  destination: string;
+  elapsed_ms: number;
+  error: string | null;
+}
+
+export interface ModelTable {
+  name: string;
+  description: string;
+  is_hidden: boolean;
+  is_private: boolean;
+  data_category: string;
+  row_count?: number | null;
+}
+
+export interface ModelColumn {
+  table_name: string;
+  name: string;
+  data_type: string;
+  is_hidden: boolean;
+  is_key: boolean;
+  column_type: string;
+  expression: string;
+  format_string: string;
+  description: string;
+}
+
+export interface ModelMeasure {
+  table_name: string;
+  name: string;
+  expression: string;
+  format_string: string;
+  display_folder: string;
+  is_hidden: boolean;
+  description: string;
+}
+
+export interface ModelRelationship {
+  name: string;
+  from_table: string;
+  from_column: string;
+  to_table: string;
+  to_column: string;
+  is_active: boolean;
+  cross_filtering: string;
+}
+
+export interface ModelCalculationGroup {
+  table_name: string;
+  precedence: number;
+  items: { name: string; expression: string; ordinal: number }[];
+}
+
+export interface ModelSchema {
+  database_name: string;
+  tables: ModelTable[];
+  columns: ModelColumn[];
+  measures: ModelMeasure[];
+  relationships: ModelRelationship[];
+  calculation_groups: ModelCalculationGroup[];
+}
+
+export interface LaunchArgs {
+  server: string | null;
+  database: string | null;
+  vpax_path?: string | null;
+}
+
 export interface ActiveSessionItem {
   session_id: string;
   status: string;
@@ -314,7 +404,7 @@ export interface QueryHistoryEntry {
 export interface ObjectItem {
   schema: string;
   name: string;
-  kind: "TABLE" | "VIEW" | "PROCEDURE" | "FUNCTION";
+  kind: "TABLE" | "VIEW" | "PROCEDURE" | "FUNCTION" | "CALC_GROUP" | "CALC_COLUMN" | "MEASURE_DEPS";
 }
 
 export interface ColumnItem {
@@ -350,6 +440,7 @@ export interface QueryTab {
   result: QueryResultPayload | null;
   error: string | null;
   activeOutputTab: "results" | "messages" | "plan" | "timings";
+  preferredTimingsSubTab?: "se" | "physical" | "logical";
   activeResultSetIdx: number;
 }
 
@@ -363,6 +454,9 @@ export interface AppSettings {
   lineNumbers: boolean;
   minimap: boolean;
   intellisense: boolean;
+  defaultDaxTimings?: boolean;
+  defaultDaxPlan?: boolean;
+  disableQueryBuilderComments?: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -373,6 +467,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lineNumbers: true,
   minimap: false,
   intellisense: true,
+  defaultDaxTimings: false,
+  defaultDaxPlan: false,
+  disableQueryBuilderComments: false,
 };
 
 export type AiProviderKind = "openai" | "gemini" | "azure_openai" | "openai_compatible";

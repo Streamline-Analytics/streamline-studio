@@ -5,9 +5,13 @@
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use streamline_core::models::{AuthMode, ConnectionProfile, EngineKind};
 use streamline_core::powerbi;
 use streamline_dax::models::{BenchmarkConfig, QueryGroupItem, VertiPaqOptions};
+
+static RPC_ALL_QUERIES_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 #[derive(Subcommand)]
 pub enum DaxCommands {
@@ -159,6 +163,36 @@ pub enum DaxCommands {
     },
     /// Discover running local Power BI Desktop Analysis Services instances (Windows)
     LocalDesktop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open and analyze an existing .vpax archive offline (Streamline Studio, DAX Studio, or Bravo)
+    ImportVpax {
+        /// Path to .vpax ZIP archive
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture live queries across all sessions on a Power BI / Fabric Semantic Model (All Queries Trace)
+    AllQueries {
+        #[arg(long)]
+        conn: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Capture window in seconds (3..=90)
+        #[arg(long, default_value_t = 20)]
+        duration: u64,
+        /// Maximum number of query events to capture
+        #[arg(long, default_value_t = 100)]
+        max_events: usize,
+        /// Capture queries across all models on the server instead of filtering to --model
+        #[arg(long)]
+        all_models: bool,
         #[arg(long)]
         json: bool,
     },
@@ -659,6 +693,90 @@ pub async fn run_dax_cli(
             }
             Ok(())
         }
+        DaxCommands::ImportVpax {
+            file,
+            top,
+            json: as_json,
+        } => {
+            let rep = powerbi::import_vpax(&file.to_string_lossy())?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Imported VPAX: {} — Total {:.2} MB | Tables: {} | Columns: {} | Measures: {}",
+                    rep.summary.model_name,
+                    rep.summary.total_size_bytes as f64 / (1024.0 * 1024.0),
+                    rep.summary.table_count,
+                    rep.summary.column_count,
+                    rep.summary.measure_count
+                );
+                for t in rep.tables.iter().take(top) {
+                    println!(
+                        "  {:36} {:>10} rows  {:>8.2} MB ({:>5.1}%)",
+                        t.table_name,
+                        t.row_count,
+                        t.total_size_bytes as f64 / (1024.0 * 1024.0),
+                        t.pct_of_model
+                    );
+                }
+            }
+            Ok(())
+        }
+        DaxCommands::AllQueries {
+            conn,
+            workspace,
+            model,
+            duration,
+            max_events,
+            all_models,
+            json: as_json,
+        } => {
+            let p = build_ephemeral_profile(
+                conn.as_deref(),
+                workspace.as_deref(),
+                model.as_deref(),
+                None,
+                None,
+                find_conn,
+            )?;
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let events = powerbi::capture_all_queries(
+                &p,
+                Some(&p.database),
+                duration.clamp(3, 90),
+                max_events.clamp(1, 2000),
+                !all_models,
+                false,
+                cancel,
+            )
+            .await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&events).map_err(|e| e.to_string())?
+                );
+            } else if events.is_empty() {
+                println!("No queries captured during {}s window.", duration);
+            } else {
+                for ev in events {
+                    let preview: String = ev
+                        .query_text
+                        .replace('\r', " ")
+                        .replace('\n', " ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    println!(
+                        "{}  {:>6}ms  {:14}  {:20}  {}",
+                        ev.start_time, ev.duration_ms, ev.event_subclass, ev.user, preview
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -834,9 +952,35 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "dax_import_vpax",
+            "description": "Open and analyze an existing .vpax VertiPaq archive file offline (supports Streamline Studio, DAX Studio, and Bravo .vpax archives).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the .vpax archive file" }
+                },
+                "required": ["path"]
+            }
+        }),
     ];
 
     if allow_write {
+        tools.push(json!({
+            "name": "dax_all_queries",
+            "description": "Capture live DAX/MDX queries on a Power BI / Fabric Semantic Model for a bounded window (3..=30 seconds; creates a temporary XMLA trace and requires --allow-write).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "model": { "type": "string" },
+                    "duration_secs": { "type": "integer", "default": 10 },
+                    "max_events": { "type": "integer", "default": 50 }
+                },
+                "required": ["model"]
+            }
+        }));
         tools.push(json!({
             "name": "dax_refresh",
             "description": "Trigger a TMSL or Power BI REST refresh of a Semantic Model or specific tables (requires --allow-write).",
@@ -992,6 +1136,53 @@ pub async fn try_handle_dax_mcp_tool(
             serde_json::to_string_pretty(&powerbi::discover_local_desktop()).map_err(|e| e.to_string())
         }
         .await),
+        "dax_import_vpax" => Some(async {
+            let path = opt_str("path")
+                .ok_or("Missing required 'path' parameter.")?
+                .to_string();
+            let rep = tokio::task::spawn_blocking(move || powerbi::import_vpax(&path))
+                .await
+                .map_err(|e| format!("VPAX reader task failed: {}", e))??;
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_all_queries" => Some(async {
+            if !allow_write {
+                return Err("dax_all_queries creates a temporary server-side XMLA trace and captures live session queries; start `streamline mcp --allow-write` to enable.".to_string());
+            }
+            let p = build_ephemeral_profile(
+                opt_str("connection"),
+                opt_str("workspace"),
+                opt_str("model"),
+                None,
+                None,
+                find_conn,
+            )?;
+            let dur = args
+                .get("duration_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(3, 30);
+            let max_ev = args
+                .get("max_events")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let cancel = Arc::new(AtomicBool::new(false));
+            // Always scope MCP captures to the requested Semantic Model (prevent cross-model eavesdropping)
+            let evs = powerbi::capture_all_queries(
+                &p,
+                Some(&p.database),
+                dur,
+                max_ev,
+                true,
+                false,
+                cancel,
+            )
+            .await?;
+            serde_json::to_string_pretty(&evs).map_err(|e| e.to_string())
+        }
+        .await),
         "dax_refresh" => Some(async {
             if !allow_write {
                 return Err("dax_refresh is disabled in read-only mode. Start `streamline mcp --allow-write`.".to_string());
@@ -1099,6 +1290,89 @@ pub async fn try_handle_dax_rpc(
         .await),
         "dax_discover_local" => Some(async {
             serde_json::to_value(powerbi::discover_local_desktop()).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_import_vpax" => Some(async {
+            let path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing required 'path' parameter.".to_string())?
+                .to_string();
+            let rep = tokio::task::spawn_blocking(move || powerbi::import_vpax(&path))
+                .await
+                .map_err(|e| format!("VPAX reader task failed: {}", e))??;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_all_queries_stop" => Some(async {
+            let stopped = if let Ok(mut guard) = RPC_ALL_QUERIES_CANCEL.lock() {
+                if let Some(c) = guard.take() {
+                    c.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(Value::Bool(stopped))
+        }
+        .await),
+        "dax_all_queries" => Some(async {
+            let p = require_pbi(params)?;
+            let db = params.get("database").and_then(|v| v.as_str());
+            let dur = params
+                .get("durationSecs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(3, 90);
+            let max_ev = params
+                .get("maxEvents")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100)
+                .clamp(1, 1000) as usize;
+            let filter = params
+                .get("filterToModel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = RPC_ALL_QUERIES_CANCEL.lock() {
+                if let Some(prev) = guard.replace(cancel.clone()) {
+                    prev.store(true, Ordering::Release);
+                }
+            }
+            let res = powerbi::capture_all_queries(&p, db, dur, max_ev, filter, false, cancel.clone()).await;
+            if let Ok(mut guard) = RPC_ALL_QUERIES_CANCEL.lock() {
+                if guard.as_ref().map(|c| Arc::ptr_eq(c, &cancel)).unwrap_or(false) {
+                    *guard = None;
+                }
+            }
+            let evs = res?;
+            serde_json::to_value(evs).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_export_data" => Some(async {
+            let p = require_pbi(params)?;
+            let db = params.get("database").and_then(|v| v.as_str());
+            let tables: Vec<powerbi::DaxExportTableSpec> = serde_json::from_value(
+                params.get("tables").cloned().unwrap_or(Value::Array(vec![])),
+            )
+            .map_err(|e| format!("Invalid tables spec: {}", e))?;
+            let format = params
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("csv");
+            let output_dir = params.get("outputDir").and_then(|v| v.as_str());
+            let max_rows = params
+                .get("maxRowsPerTable")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let outcomes = powerbi::export_model_tables(
+                &p, db, &tables, format, output_dir, None, None, None, max_rows,
+            )
+            .await?;
+            serde_json::to_value(outcomes).map_err(|e| e.to_string())
         }
         .await),
         "dax_refresh" => Some(async {

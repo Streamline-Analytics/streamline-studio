@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import Editor, { OnMount } from "@monaco-editor/react";
@@ -32,6 +33,8 @@ import {
   BookMarked,
   Pencil,
   ArrowUpCircle,
+  Blocks,
+  Radio,
 } from "lucide-react";
 import {
   AiConfig,
@@ -41,6 +44,7 @@ import {
   ColumnItem,
   ConnectionProfile,
   DEFAULT_SETTINGS,
+  LaunchArgs,
   ObjectItem,
   QueryHistoryEntry,
   QueryResultPayload,
@@ -62,11 +66,15 @@ import { DiagramModal } from "./components/DiagramModal";
 import { SnippetsModal } from "./components/SnippetsModal";
 import { VertiPaqModal } from "./components/VertiPaqModal";
 import { DaxTimingsView } from "./components/DaxTimingsView";
+import { DaxQueryBuilderModal } from "./components/DaxQueryBuilderModal";
+import { DaxExportModal } from "./components/DaxExportModal";
+import { DaxAllQueriesModal } from "./components/DaxAllQueriesModal";
 import { UpdateModal } from "./components/UpdateModal";
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
 let tabCounter = 1;
+let monacoProvidersRegistered = false;
 
 function createTab(conn: ConnectionProfile | null, title?: string, sql = "", db = ""): QueryTab {
   const idx = tabCounter++;
@@ -94,6 +102,8 @@ export const App: React.FC = () => {
   const [connections, setConnections] = useState<ConnectionProfile[]>([]);
   const [selectedConnId, setSelectedConnId] = useState<string | null>(null);
   const [selectedDb, setSelectedDb] = useState<string>("");
+  const [databasesByConn, setDatabasesByConn] = useState<Record<string, string[]>>({});
+  const fetchedDbsRef = useRef<Set<string>>(new Set());
   const [tabs, setTabs] = useState<QueryTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>(() => "");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -115,6 +125,12 @@ export const App: React.FC = () => {
   } | null>(null);
   const [showSnippetsModal, setShowSnippetsModal] = useState(false);
   const [showVertipaqModal, setShowVertipaqModal] = useState(false);
+  const [offlineVpaxPath, setOfflineVpaxPath] = useState<string | null>(null);
+  const [showDaxQueryBuilder, setShowDaxQueryBuilder] = useState(false);
+  const [showDaxAllQueries, setShowDaxAllQueries] = useState(false);
+  const [showDaxExport, setShowDaxExport] = useState(false);
+  const [daxExportPreselectTable, setDaxExportPreselectTable] = useState<string | undefined>(undefined);
+  const [tabCtxMenu, setTabCtxMenu] = useState<{ x: number; y: number; tab: QueryTab } | null>(null);
   const [daxBenchBusy, setDaxBenchBusy] = useState(false);
   const [daxBenchReport, setDaxBenchReport] = useState<BenchmarkReport | null>(null);
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
@@ -169,7 +185,18 @@ export const App: React.FC = () => {
   const columnCacheRef = useRef<Record<string, ColumnItem[]>>({});
   const activeConnRef = useRef<ConnectionProfile | null>(null);
   const activeDbRef = useRef<string>("");
+  const activeTabIdRef = useRef<string>("");
   const intellisenseRef = useRef<boolean>(true);
+  const runQueryRef = useRef<
+    (
+      planMode?: "none" | "estimated" | "actual",
+      overrideSql?: string,
+      overrideTab?: QueryTab,
+      overrideConn?: ConnectionProfile,
+      scalarPreview?: boolean
+    ) => Promise<void>
+  >(async () => {});
+  const handleFormatSqlRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     if (!draggingAxis) return;
@@ -258,6 +285,32 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!daxBenchReport && editPreviewSql === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (daxBenchReport) setDaxBenchReport(null);
+        if (editPreviewSql !== null) setEditPreviewSql(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [daxBenchReport, editPreviewSql]);
+
+  useEffect(() => {
+    if (!tabCtxMenu) return;
+    const close = () => setTabCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTabCtxMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tabCtxMenu]);
+
+  useEffect(() => {
     invoke<ConnectionProfile[]>("get_connections")
       .then((conns) => {
         setConnections(conns);
@@ -266,6 +319,60 @@ export const App: React.FC = () => {
           setSelectedConnId((prev) => prev || first.id);
           setSelectedDb((prev) => prev || first.database);
         }
+        // Check if launched from Windows Power BI Desktop External Tools (--server / --database)
+        invoke<LaunchArgs>("get_launch_args")
+          .then((la) => {
+            if (la?.vpax_path) {
+              setOfflineVpaxPath(la.vpax_path);
+              setShowVertipaqModal(true);
+            }
+            if (!la?.server) return;
+            const hostPort = la.server.trim();
+            const portMatch = hostPort.match(/:(\d+)$/);
+            const parsedPort = portMatch ? Number(portMatch[1]) : 0;
+            const dbName = la.database?.trim() || "";
+            if (parsedPort > 0) {
+              const localConn: ConnectionProfile = {
+                id: `pbi-ext-${parsedPort}`,
+                name: `Power BI Desktop (:${parsedPort})`,
+                engine: "power_bi",
+                auth_mode: "local_desktop",
+                host: "localhost",
+                port: parsedPort,
+                database: dbName,
+                username: "",
+                password: "",
+                access_token: "",
+                trust_server_certificate: true,
+                aws_profile: "",
+                aws_region: "",
+                catalog: "",
+                workgroup: "",
+                s3_output_location: "",
+                result_fetcher: "",
+                account: "",
+                warehouse: "",
+                role: "",
+                schema_name: "",
+                http_path: "",
+                tenant_id: "",
+                aws_sso_start_url: "",
+                aws_sso_region: "",
+                aws_sso_account_id: "",
+                aws_sso_role_name: "",
+              };
+              setConnections((prev) =>
+                prev.some((c) => c.id === localConn.id) ? prev : [localConn, ...prev]
+              );
+              setSelectedConnId(localConn.id);
+              setSelectedDb(dbName);
+              const nt = createTab(localConn, "PowerBI_Desktop.dax", "", dbName);
+              setTabs((prev) => [...prev, nt]);
+              setActiveTabId(nt.id);
+              showToast(`Connected to Power BI Desktop on localhost:${parsedPort}`);
+            }
+          })
+          .catch(() => {});
       })
       .catch((e) => showToast(`Failed loading connections: ${e}`));
     invoke<AiConfig>("get_ai_config")
@@ -274,7 +381,25 @@ export const App: React.FC = () => {
     const timer = setTimeout(() => {
       void checkAppUpdate(true);
     }, 1800);
-    return () => clearTimeout(timer);
+    let disposed = false;
+    let unlistenVpax: (() => void) | null = null;
+    void listen<string>("open-vpax", (ev) => {
+      if (ev.payload) {
+        setOfflineVpaxPath(ev.payload);
+        setShowVertipaqModal(true);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenVpax = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      unlistenVpax?.();
+    };
   }, []);
 
   const activeTab = useMemo(
@@ -287,10 +412,34 @@ export const App: React.FC = () => {
     [connections, activeTab, selectedConnId]
   );
 
+  activeTabIdRef.current = activeTabId;
+
   useEffect(() => {
     activeConnRef.current = activeConn;
     activeDbRef.current = activeTab?.database || selectedDb || activeConn?.database || "";
   }, [activeConn, activeTab?.database, selectedDb]);
+
+  // Populate topbar Database / Semantic Model dropdown automatically when switching connections
+  useEffect(() => {
+    if (!activeConn) return;
+    if (databasesByConn[activeConn.id]?.length || fetchedDbsRef.current.has(activeConn.id)) {
+      return;
+    }
+    fetchedDbsRef.current.add(activeConn.id);
+    let cancelled = false;
+    invoke<string[]>("list_databases", { profile: activeConn })
+      .then((dbs) => {
+        if (cancelled || !dbs.length) return;
+        setDatabasesByConn((prev) => ({ ...prev, [activeConn.id]: dbs }));
+      })
+      .catch(() => {
+        // Allow retry if user signs in later and expands Object Explorer
+        fetchedDbsRef.current.delete(activeConn.id);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConn, databasesByConn]);
 
   const updateTab = (id: string, patch: Partial<QueryTab>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -316,7 +465,8 @@ export const App: React.FC = () => {
     planMode: "none" | "estimated" | "actual" = "none",
     overrideSql?: string,
     overrideTab?: QueryTab,
-    overrideConn?: ConnectionProfile
+    overrideConn?: ConnectionProfile,
+    scalarPreview = false
   ) => {
     const tab = overrideTab || activeTab;
     const conn = overrideConn || connections.find((c) => c.id === tab?.connectionId) || null;
@@ -340,6 +490,13 @@ export const App: React.FC = () => {
     }
     if (!sqlToRun.trim()) return;
 
+    const effectiveEstPlan =
+      planMode === "estimated" ||
+      (planMode === "none" && conn.engine === "power_bi" && !!settings.defaultDaxPlan);
+    const effectiveActPlan =
+      planMode === "actual" ||
+      (planMode === "none" && conn.engine === "power_bi" && !!settings.defaultDaxTimings);
+
     const dbUsed = tab.database || conn.database || "";
     updateTab(tab.id, { running: true, error: null });
     try {
@@ -349,8 +506,8 @@ export const App: React.FC = () => {
         database: dbUsed || null,
         sql: sqlToRun,
         maxRows: settings.maxRows,
-        estimatedPlan: planMode === "estimated",
-        actualPlan: planMode === "actual",
+        estimatedPlan: effectiveEstPlan,
+        actualPlan: effectiveActPlan,
       });
       const hasError = res.messages.some((m) => m.level === "error");
       const totalRows = res.result_sets.reduce((acc, rs) => acc + rs.total_rows_read, 0);
@@ -382,8 +539,19 @@ export const App: React.FC = () => {
         result: res,
         error: null,
         activeOutputTab: nextOutTab,
+        preferredTimingsSubTab: planMode === "estimated" ? "physical" : "se",
         activeResultSetIdx: 0,
       });
+      if (scalarPreview && !hasError) {
+        const firstGrid = res.result_sets[0];
+        if (firstGrid && firstGrid.rows.length > 0 && firstGrid.columns.length > 0) {
+          const val = firstGrid.rows[0][0];
+          const colLabel = firstGrid.columns[0].name;
+          showToast(`Scalar (${colLabel}): ${val === null ? "BLANK / NULL" : val}`);
+        } else {
+          showToast("Scalar preview: query returned 0 rows.");
+        }
+      }
     } catch (e) {
       setHistory((prev) => [
         {
@@ -407,6 +575,8 @@ export const App: React.FC = () => {
       });
     }
   };
+
+  runQueryRef.current = runQuery;
 
   const cancelActiveQuery = async () => {
     if (!activeTab) return;
@@ -480,7 +650,15 @@ export const App: React.FC = () => {
     asAlter = false
   ) => {
     try {
-      showToast(`Loading definition for ${obj.schema}.${obj.name}...`);
+      const toastLabel =
+        obj.kind === "MEASURE_DEPS"
+          ? `[${obj.name}] (+ dependencies)`
+          : obj.kind === "CALC_COLUMN" || obj.kind === "CALC_GROUP"
+          ? obj.name
+          : conn.engine === "power_bi" && obj.kind === "FUNCTION"
+          ? `[${obj.name}]`
+          : `${obj.schema}.${obj.name}`;
+      showToast(`Loading definition for ${toastLabel}...`);
       let ddl = await invoke<string>("script_object", {
         profile: conn,
         database: db,
@@ -495,7 +673,10 @@ export const App: React.FC = () => {
         );
       }
       const ext = conn.engine === "power_bi" ? "dax" : "sql";
-      const newTab = createTab(conn, `${obj.name}.${ext}`, ddl, db);
+      const safeTitleBase = obj.name.replace(/[\[\]\\/:*?"<>|]+/g, "_").replace(/^_+|_+$/g, "") || "Object";
+      const tabTitle =
+        obj.kind === "MEASURE_DEPS" ? `${safeTitleBase}_deps.${ext}` : `${safeTitleBase}.${ext}`;
+      const newTab = createTab(conn, tabTitle, ddl, db);
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
     } catch (e) {
@@ -605,40 +786,90 @@ export const App: React.FC = () => {
 
   const handleFormatSql = async () => {
     if (!activeTab) return;
+    const targetTabId = activeTab.id;
     const isDax =
       activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax");
     try {
       const formatted = isDax
         ? await invoke<string>("dax_format", { query: activeTab.sql })
         : formatSql(activeTab.sql);
-      updateTab(activeTab.id, { sql: formatted, dirty: true });
+      const ed = editorRef.current;
+      const model = ed?.getModel();
+      if (ed && model && activeTabIdRef.current === targetTabId) {
+        ed.pushUndoStop();
+        ed.executeEdits("format-query", [
+          { range: model.getFullModelRange(), text: formatted },
+        ]);
+        ed.pushUndoStop();
+      } else {
+        updateTab(targetTabId, { sql: formatted, dirty: true });
+      }
       showToast(isDax ? "Formatted DAX offline" : "Formatted SQL");
     } catch (e) {
       showToast(`Format failed: ${String(e)}`);
     }
   };
+  handleFormatSqlRef.current = handleFormatSql;
+
+  const handleOpenVpaxOffline = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "VertiPaq Analyzer Archive (.vpax)", extensions: ["vpax"] }],
+    });
+    if (selected && typeof selected === "string") {
+      setOfflineVpaxPath(selected);
+      setShowVertipaqModal(true);
+    }
+  };
 
   const handleEditorMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
-    // Cmd+Enter and F5 execute query (classic SSMS!)
+    // Cmd+Enter and F5 execute query (classic SSMS & DAX Studio!)
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-      runQuery("none");
+      void runQueryRef.current("none");
     });
     editor.addCommand(monaco.KeyCode.F5, () => {
-      runQuery("none");
+      void runQueryRef.current("none");
     });
-    // Shift+Alt+F formats SQL or DAX offline depending on active engine
-    editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
-      const cur = editor.getValue();
-      const isDax = activeConnRef.current?.engine === "power_bi";
-      if (isDax) {
-        invoke<string>("dax_format", { query: cur })
-          .then((f) => editor.setValue(f))
-          .catch(() => {});
-      } else {
-        editor.setValue(formatSql(cur));
+    // Cmd/Ctrl+F9 runs scalar / single-cell preview (DaxStudio#1364)
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F9, () => {
+      void runQueryRef.current("none", undefined, undefined, undefined, true);
+    });
+    // Cmd/Ctrl+/ toggles `-- ` line comments on selected lines (DaxStudio#1378)
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Slash, () => {
+      const model = editor.getModel();
+      const sel = editor.getSelection();
+      if (!model || !sel) return;
+      const startLine = sel.startLineNumber;
+      const endLine = sel.endLineNumber;
+      const lines: string[] = [];
+      for (let ln = startLine; ln <= endLine; ln++) {
+        lines.push(model.getLineContent(ln));
       }
+      const allCommented = lines.every((l) => /^\s*--/.test(l) || l.trim() === "");
+      const edits = [];
+      for (let ln = startLine; ln <= endLine; ln++) {
+        const content = model.getLineContent(ln);
+        let next = content;
+        if (allCommented) {
+          next = content.replace(/^(\s*)--\s?/, "$1");
+        } else if (content.trim().length > 0) {
+          next = `-- ${content}`;
+        }
+        edits.push({
+          range: new monaco.Range(ln, 1, ln, content.length + 1),
+          text: next,
+        });
+      }
+      editor.executeEdits("toggle-line-comment", edits);
     });
+    // Shift+Alt+F formats SQL or DAX offline depending on active engine/file (preserves undo stack)
+    editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+      void handleFormatSqlRef.current();
+    });
+
+    if (monacoProvidersRegistered) return;
+    monacoProvidersRegistered = true;
 
     // Register DAX keyword, VAR, table & measure autocomplete for Monaco `msdax`
     monaco.languages.registerCompletionItemProvider("msdax", {
@@ -983,10 +1214,15 @@ export const App: React.FC = () => {
           onChange={(e) => {
             const c = connections.find((x) => x.id === e.target.value);
             if (c) {
+              const knownDbs = databasesByConn[c.id] || [];
+              const nextDb =
+                c.database && (knownDbs.length === 0 || knownDbs.includes(c.database))
+                  ? c.database
+                  : knownDbs[0] || c.database || "";
               setSelectedConnId(c.id);
-              setSelectedDb(c.database);
+              setSelectedDb(nextDb);
               if (activeTab) {
-                updateTab(activeTab.id, { connectionId: c.id, database: c.database });
+                updateTab(activeTab.id, { connectionId: c.id, database: nextDb });
               }
             }
           }}
@@ -999,19 +1235,53 @@ export const App: React.FC = () => {
           ))}
         </select>
 
-        {activeConn && (
-          <input
-            className="text-input topbar-db-input"
-            placeholder={activeConn.engine === "power_bi" ? "Semantic Model" : "Database / Schema"}
-            value={activeTab ? activeTab.database : selectedDb || activeConn.database || ""}
-            onChange={(e) => {
-              setSelectedDb(e.target.value);
-              if (activeTab) {
-                updateTab(activeTab.id, { database: e.target.value });
-              }
-            }}
-          />
-        )}
+        {activeConn && (() => {
+          const currentDbVal = activeTab ? activeTab.database : selectedDb || activeConn.database || "";
+          const rawList = databasesByConn[activeConn.id] || [];
+          const options =
+            currentDbVal && !rawList.includes(currentDbVal)
+              ? [currentDbVal, ...rawList]
+              : rawList;
+          if (options.length > 0) {
+            return (
+              <select
+                className="select-input topbar-db-input"
+                title={activeConn.engine === "power_bi" ? "Active Semantic Model (synced with Object Explorer)" : "Active Database / Schema (synced with Object Explorer)"}
+                value={currentDbVal}
+                onChange={(e) => {
+                  setSelectedDb(e.target.value);
+                  if (activeTab) {
+                    updateTab(activeTab.id, { database: e.target.value });
+                  }
+                }}
+              >
+                {!currentDbVal && (
+                  <option value="">
+                    {activeConn.engine === "power_bi" ? "Select Semantic Model..." : "Select Database..."}
+                  </option>
+                )}
+                {options.map((db) => (
+                  <option key={db} value={db}>
+                    {db}
+                  </option>
+                ))}
+              </select>
+            );
+          }
+          return (
+            <input
+              className="text-input topbar-db-input"
+              placeholder={activeConn.engine === "power_bi" ? "Semantic Model" : "Database / Schema"}
+              value={currentDbVal}
+              onChange={(e) => {
+                setSelectedDb(e.target.value);
+                if (activeTab) {
+                  updateTab(activeTab.id, { database: e.target.value });
+                }
+              }}
+            />
+          );
+        })()}
 
         <div className="toolbar-sep" />
 
@@ -1067,56 +1337,6 @@ export const App: React.FC = () => {
               }
             >
               <Gauge size={13} /> {activeConn.engine === "power_bi" ? "Timings" : "Act. Plan"}
-            </button>
-          </>
-        )}
-
-        {activeConn && activeConn.engine === "power_bi" && (
-          <>
-            <div className="toolbar-sep" />
-            <button
-              className="btn"
-              style={{ borderColor: "rgba(202, 138, 4, 0.5)", color: "var(--accent-power_bi)" }}
-              onClick={() => setShowVertipaqModal(true)}
-              title="Run pure-Rust VertiPaq Analyzer (Tables, Columns, Cardinality, Diagnostics & .vpax Export)"
-            >
-              <Gauge size={13} /> VertiPaq
-            </button>
-            <button
-              className="btn"
-              disabled={daxBenchBusy || !activeTab}
-              title="ClearCache + Cold/Warm DAX Benchmark with FE/SE Server Timings"
-              onClick={async () => {
-                if (!activeTab) return;
-                const sel = editorRef.current?.getSelection();
-                const selText =
-                  sel && !sel.isEmpty() ? editorRef.current?.getModel()?.getValueInRange(sel) : "";
-                const queryToBench = (selText || activeTab.sql).trim();
-                if (!queryToBench) {
-                  showToast("Enter a DAX query first.");
-                  return;
-                }
-                setDaxBenchBusy(true);
-                showToast("Running Cold (2x) + Warm (3x) DAX benchmark...");
-                try {
-                  const rep = await invoke<BenchmarkReport>("dax_benchmark", {
-                    profile: activeConn,
-                    database: activeTab.database || activeConn.database,
-                    queryName: activeTab.title,
-                    query: queryToBench,
-                    coldRuns: 2,
-                    warmRuns: 3,
-                    collectServerTimings: true,
-                  });
-                  setDaxBenchReport(rep);
-                } catch (e) {
-                  showToast(String(e));
-                } finally {
-                  setDaxBenchBusy(false);
-                }
-              }}
-            >
-              <Sparkles size={13} /> {daxBenchBusy ? "Benchmarking..." : "Benchmark"}
             </button>
           </>
         )}
@@ -1380,6 +1600,93 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Dedicated DAX Studio Ribbon (prevents topbar crowding/clipping on 1000-1440px screens) */}
+      {activeConn && activeConn.engine === "power_bi" && (
+        <div className="dax-ribbon">
+          <span className="badge badge-power_bi" style={{ marginRight: 2 }}>
+            DAX TOOLS
+          </span>
+          <button
+            className="btn"
+            style={{ borderColor: "rgba(202, 138, 4, 0.5)", color: "var(--accent-power_bi)" }}
+            onClick={() => {
+              setOfflineVpaxPath(null);
+              setShowVertipaqModal(true);
+            }}
+            title="Run pure-Rust VertiPaq Analyzer (Tables, Columns, Cardinality, Diagnostics & .vpax Export)"
+          >
+            <Gauge size={12} /> VertiPaq Analyzer
+          </button>
+          <button
+            className="btn"
+            onClick={() => void handleOpenVpaxOffline()}
+            title="Open an existing .vpax VertiPaq archive offline (Streamline Studio, DAX Studio, or Bravo)"
+          >
+            <FolderOpen size={12} /> Open .vpax
+          </button>
+          <button
+            className="btn"
+            onClick={() => setShowDaxQueryBuilder(true)}
+            title="Visual DAX Query Builder — pick columns, measures & filters to generate SUMMARIZECOLUMNS"
+          >
+            <Blocks size={12} /> Query Builder
+          </button>
+          <button
+            className="btn"
+            onClick={() => setShowDaxAllQueries(true)}
+            title="All Queries Live Trace — monitor live DAX/MDX queries across sessions over XMLA"
+          >
+            <Radio size={12} /> All Queries
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              setDaxExportPreselectTable(undefined);
+              setShowDaxExport(true);
+            }}
+            title="Export Semantic Model tables/columns to CSV, CSV (UTF-8 BOM), Excel, Parquet, or SQL/Fabric"
+          >
+            <Download size={12} /> Export Data
+          </button>
+          <button
+            className="btn"
+            disabled={daxBenchBusy || !activeTab}
+            title="ClearCache + Cold/Warm DAX Benchmark with FE/SE Server Timings"
+            onClick={async () => {
+              if (!activeTab) return;
+              const sel = editorRef.current?.getSelection();
+              const selText =
+                sel && !sel.isEmpty() ? editorRef.current?.getModel()?.getValueInRange(sel) : "";
+              const queryToBench = (selText || activeTab.sql).trim();
+              if (!queryToBench) {
+                showToast("Enter a DAX query first.");
+                return;
+              }
+              setDaxBenchBusy(true);
+              showToast("Running Cold (2x) + Warm (3x) DAX benchmark...");
+              try {
+                const rep = await invoke<BenchmarkReport>("dax_benchmark", {
+                  profile: activeConn,
+                  database: activeTab.database || activeConn.database,
+                  queryName: activeTab.title,
+                  query: queryToBench,
+                  coldRuns: 2,
+                  warmRuns: 3,
+                  collectServerTimings: true,
+                });
+                setDaxBenchReport(rep);
+              } catch (e) {
+                showToast(String(e));
+              } finally {
+                setDaxBenchBusy(false);
+              }
+            }}
+          >
+            <Sparkles size={12} /> {daxBenchBusy ? "Benchmarking..." : "Benchmark"}
+          </button>
+        </div>
+      )}
+
       {/* Main Split Workspace */}
       <div className="workspace">
         <ObjectExplorer
@@ -1421,7 +1728,43 @@ export const App: React.FC = () => {
             if (activeTab) {
               updateTab(activeTab.id, { connectionId: conn.id, database: db });
             }
+            setOfflineVpaxPath(null);
             setShowVertipaqModal(true);
+          }}
+          onQueryBuilderDatabase={(conn, db) => {
+            setSelectedConnId(conn.id);
+            setSelectedDb(db);
+            if (activeTab) {
+              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            }
+            setShowDaxQueryBuilder(true);
+          }}
+          onAllQueriesDatabase={(conn, db) => {
+            setSelectedConnId(conn.id);
+            setSelectedDb(db);
+            if (activeTab) {
+              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            }
+            setShowDaxAllQueries(true);
+          }}
+          onExportDataDatabase={(conn, db, preselectTable) => {
+            setSelectedConnId(conn.id);
+            setSelectedDb(db);
+            if (activeTab) {
+              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            }
+            setDaxExportPreselectTable(preselectTable);
+            setShowDaxExport(true);
+          }}
+          onDatabasesLoaded={(connId, dbs) => {
+            setDatabasesByConn((prev) => ({ ...prev, [connId]: dbs }));
+          }}
+          onSelectDatabase={(conn, db) => {
+            setSelectedConnId(conn.id);
+            setSelectedDb(db);
+            if (activeTab) {
+              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            }
           }}
           onCopyText={(text, label) => {
             navigator.clipboard.writeText(text);
@@ -1442,45 +1785,53 @@ export const App: React.FC = () => {
         <main className="main-pane" ref={mainPaneRef}>
           {/* Query Tab Bar */}
           <div className="tab-bar">
-            {tabs.map((t) => (
-              <div
-                key={t.id}
-                className={`tab-item ${t.id === activeTab?.id ? "active" : ""}`}
-                onClick={() => setActiveTabId(t.id)}
-              >
-                <span>
-                  {t.title}
-                  {t.dirty ? " •" : ""}
-                </span>
-                {t.running && <Sparkles size={11} color="var(--accent-fabric)" />}
-                <span
-                  className="tab-close"
-                  title="Close Tab"
-                  onClick={(e) => {
+            <div className="tab-strip">
+              {tabs.map((t) => (
+                <div
+                  key={t.id}
+                  className={`tab-item ${t.id === activeTab?.id ? "active" : ""}`}
+                  title={t.title}
+                  onClick={() => setActiveTabId(t.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
                     e.stopPropagation();
-                    const next = tabs.filter((x) => x.id !== t.id);
-                    setTabs(next);
-                    if (activeTabId === t.id) {
-                      setActiveTabId(next.length > 0 ? next[next.length - 1].id : "");
-                    }
+                    setTabCtxMenu({ x: e.clientX, y: e.clientY, tab: t });
                   }}
                 >
-                  <X size={11} />
-                </span>
-              </div>
-            ))}
-            <button
-              className="btn btn-ghost"
-              style={{ height: 24, padding: "0 6px" }}
-              title="New Query Tab (⌘T)"
-              onClick={() => {
-                const nt = createTab(activeConn, undefined, "", selectedDb || activeConn?.database || "");
-                setTabs((prev) => [...prev, nt]);
-                setActiveTabId(nt.id);
-              }}
-            >
-              <Plus size={13} />
-            </button>
+                  <span className="tab-title">
+                    {t.title}
+                    {t.dirty ? " •" : ""}
+                  </span>
+                  {t.running && <Sparkles size={11} color="var(--accent-fabric)" style={{ flexShrink: 0 }} />}
+                  <span
+                    className="tab-close"
+                    title="Close Tab"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = tabs.filter((x) => x.id !== t.id);
+                      setTabs(next);
+                      if (activeTabId === t.id) {
+                        setActiveTabId(next.length > 0 ? next[next.length - 1].id : "");
+                      }
+                    }}
+                  >
+                    <X size={11} />
+                  </span>
+                </div>
+              ))}
+              <button
+                className="btn btn-ghost"
+                style={{ height: 24, padding: "0 6px" }}
+                title="New Query Tab (⌘T)"
+                onClick={() => {
+                  const nt = createTab(activeConn, undefined, "", selectedDb || activeConn?.database || "");
+                  setTabs((prev) => [...prev, nt]);
+                  setActiveTabId(nt.id);
+                }}
+              >
+                <Plus size={13} />
+              </button>
+            </div>
             <div className="tab-bar-actions">
               {tabs.length > 1 && (
                 <button
@@ -1554,11 +1905,21 @@ export const App: React.FC = () => {
                 <button className="btn" onClick={() => void handleOpenSqlFile()}>
                   <FolderOpen size={13} /> Open File
                 </button>
+                <button
+                  className="btn"
+                  onClick={() => void handleOpenVpaxOffline()}
+                  title="Open an existing .vpax VertiPaq archive offline (Streamline Studio, DAX Studio, or Bravo)"
+                >
+                  <Gauge size={13} /> Open .vpax
+                </button>
                 {activeConn?.engine === "power_bi" && (
                   <button
                     className="btn"
                     style={{ borderColor: "rgba(202, 138, 4, 0.5)", color: "var(--accent-power_bi)" }}
-                    onClick={() => setShowVertipaqModal(true)}
+                    onClick={() => {
+                      setOfflineVpaxPath(null);
+                      setShowVertipaqModal(true);
+                    }}
                   >
                     <Gauge size={13} /> VertiPaq Analyzer
                   </button>
@@ -1891,6 +2252,8 @@ export const App: React.FC = () => {
 
             {activeTab?.activeOutputTab === "timings" && (
               <DaxTimingsView
+                tabId={activeTab.id}
+                preferredSubTab={activeTab.preferredTimingsSubTab}
                 timings={activeTab.result?.server_timings}
                 daxPlan={activeTab.result?.dax_plan}
                 messages={activeTab.result?.messages}
@@ -1996,17 +2359,25 @@ export const App: React.FC = () => {
 
       {/* Bottom Status Bar */}
       <footer className="statusbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            minWidth: 0,
+            overflow: "hidden",
+          }}
+        >
           {activeConn ? (
             <>
-              <span className={`badge badge-${activeConn.engine}`}>
+              <span className={`badge badge-${activeConn.engine}`} style={{ flexShrink: 0 }}>
                 {activeConn.engine === "sql_server"
                   ? "SQL SERVER"
                   : activeConn.engine === "power_bi"
                   ? "DAX"
                   : activeConn.engine}
               </span>
-              <span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {activeConn.name}
                 {activeTab?.database ? ` · ${activeTab.database}` : ""}
               </span>
@@ -2015,7 +2386,7 @@ export const App: React.FC = () => {
             <span>Disconnected</span>
           )}
         </div>
-        <div style={{ display: "flex", gap: 14, fontFamily: "var(--font-mono)" }}>
+        <div style={{ display: "flex", gap: 12, fontFamily: "var(--font-mono)", flexShrink: 0 }}>
           {activeTab?.running && <span style={{ color: "var(--accent-fabric)" }}>Running...</span>}
           {activeTab?.result && (
             <>
@@ -2032,7 +2403,7 @@ export const App: React.FC = () => {
               )}
             </>
           )}
-          <span>⌘↵ / F5 Execute</span>
+          <span>⌘↵ / F5 Execute · ⌘F9 Scalar · ⌘/ Comment</span>
           <span
             style={{
               cursor: "pointer",
@@ -2192,8 +2563,13 @@ export const App: React.FC = () => {
       )}
 
       {editPreviewSql !== null && (
-        <div className="modal-backdrop" onClick={() => setEditPreviewSql(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setEditPreviewSql(null);
+          }}
+        >
+          <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
             <h3 style={{ marginTop: 0 }}>Preview Staged UPDATE SQL</h3>
             <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0 }}>
               Review the exact statements generated from your inline grid edits before executing:
@@ -2235,24 +2611,165 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {showVertipaqModal && activeConn && activeConn.engine === "power_bi" && (
+      {showVertipaqModal && (offlineVpaxPath || (activeConn && activeConn.engine === "power_bi")) && (
         <VertiPaqModal
+          profile={activeConn?.engine === "power_bi" ? activeConn : null}
+          database={activeTab?.database || selectedDb || activeConn?.database || ""}
+          initialVpaxPath={offlineVpaxPath}
+          onToast={showToast}
+          onClose={() => {
+            setShowVertipaqModal(false);
+            setOfflineVpaxPath(null);
+          }}
+        />
+      )}
+
+      {showDaxQueryBuilder && activeConn && activeConn.engine === "power_bi" && (
+        <DaxQueryBuilderModal
           profile={activeConn}
           database={activeTab?.database || selectedDb || activeConn.database}
+          disableCommentsByDefault={!!settings.disableQueryBuilderComments}
+          onInsertDax={(dax) => {
+            if (activeTab) {
+              updateTab(activeTab.id, { sql: dax, dirty: true });
+            } else {
+              const nt = createTab(activeConn, "QueryBuilder.dax", dax, selectedDb || activeConn.database);
+              setTabs([nt]);
+              setActiveTabId(nt.id);
+            }
+            showToast("Inserted Query Builder DAX into editor.");
+          }}
+          onRunDax={(dax) => {
+            if (activeTab) {
+              updateTab(activeTab.id, { sql: dax, dirty: true });
+              void runQuery("none", dax, activeTab, activeConn);
+            } else {
+              const nt = createTab(activeConn, "QueryBuilder.dax", dax, selectedDb || activeConn.database);
+              setTabs([nt]);
+              setActiveTabId(nt.id);
+              setTimeout(() => void runQuery("none", dax, nt, activeConn), 60);
+            }
+          }}
           onToast={showToast}
-          onClose={() => setShowVertipaqModal(false)}
+          onClose={() => setShowDaxQueryBuilder(false)}
         />
+      )}
+
+      {showDaxAllQueries && activeConn && activeConn.engine === "power_bi" && (
+        <DaxAllQueriesModal
+          profile={activeConn}
+          database={activeTab?.database || selectedDb || activeConn.database}
+          onOpenInTab={(dax, title) => {
+            const nt = createTab(
+              activeConn,
+              title || "Traced_Query.dax",
+              dax,
+              activeTab?.database || selectedDb || activeConn.database
+            );
+            setTabs((prev) => [...prev, nt]);
+            setActiveTabId(nt.id);
+          }}
+          onToast={showToast}
+          onClose={() => setShowDaxAllQueries(false)}
+        />
+      )}
+
+      {showDaxExport && activeConn && activeConn.engine === "power_bi" && (
+        <DaxExportModal
+          profile={activeConn}
+          database={activeTab?.database || selectedDb || activeConn.database}
+          allConnections={connections}
+          preselectTable={daxExportPreselectTable}
+          onToast={showToast}
+          onClose={() => {
+            setShowDaxExport(false);
+            setDaxExportPreselectTable(undefined);
+          }}
+        />
+      )}
+
+      {tabCtxMenu && (
+        <div
+          className="ctx-menu"
+          style={{
+            left: Math.max(8, Math.min(tabCtxMenu.x, window.innerWidth - 260)),
+            top: Math.max(8, Math.min(tabCtxMenu.y, window.innerHeight - 210)),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const conn = connections.find((c) => c.id === tabCtxMenu.tab.connectionId) || activeConn;
+              const nt = createTab(conn, undefined, "", tabCtxMenu.tab.database);
+              setTabs((prev) => [...prev, nt]);
+              setActiveTabId(nt.id);
+              setTabCtxMenu(null);
+            }}
+          >
+            <Plus size={13} /> Duplicate Tab (Connection Only)
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const conn = connections.find((c) => c.id === tabCtxMenu.tab.connectionId) || activeConn;
+              const nt = createTab(conn, `Copy_${tabCtxMenu.tab.title}`, tabCtxMenu.tab.sql, tabCtxMenu.tab.database);
+              setTabs((prev) => [...prev, nt]);
+              setActiveTabId(nt.id);
+              setTabCtxMenu(null);
+            }}
+          >
+            <Copy size={13} /> Duplicate Tab (With Query)
+          </button>
+          <div className="ctx-sep" />
+          <button
+            className="ctx-item"
+            onClick={() => {
+              const next = tabs.filter((x) => x.id !== tabCtxMenu.tab.id);
+              setTabs(next);
+              if (activeTabId === tabCtxMenu.tab.id) {
+                setActiveTabId(next.length > 0 ? next[next.length - 1].id : "");
+              }
+              setTabCtxMenu(null);
+            }}
+          >
+            <X size={13} /> Close Tab
+          </button>
+          {tabs.length > 1 && (
+            <>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  setTabs([tabCtxMenu.tab]);
+                  setActiveTabId(tabCtxMenu.tab.id);
+                  setTabCtxMenu(null);
+                }}
+              >
+                <X size={13} /> Close Other Tabs
+              </button>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  setTabs([]);
+                  setActiveTabId("");
+                  setTabCtxMenu(null);
+                }}
+              >
+                <X size={13} /> Close All Tabs
+              </button>
+            </>
+          )}
+        </div>
       )}
 
       {daxBenchReport && (
         <div
           className="modal-backdrop"
-          onClick={() => setDaxBenchReport(null)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setDaxBenchReport(null);
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setDaxBenchReport(null);
           }}
         >
-          <div className="modal dax-select-text" style={{ width: "min(780px, 94vw)", maxWidth: "94vw" }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal dax-select-text" style={{ width: "min(780px, 94vw)", maxWidth: "94vw" }} onMouseDown={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
               <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
                 <span className="badge badge-power_bi">DAX</span>
@@ -2331,8 +2848,12 @@ export const App: React.FC = () => {
                   const wRow = fmt("Warm", daxBenchReport.warm_stats);
                   if (cRow) rows.push(cRow);
                   if (wRow) rows.push(wRow);
-                  await navigator.clipboard.writeText(rows.join("\n"));
-                  showToast("Copied benchmark Markdown table to clipboard.");
+                  try {
+                    await navigator.clipboard.writeText(rows.join("\n"));
+                    showToast("Copied benchmark Markdown table to clipboard.");
+                  } catch (e) {
+                    showToast(`Clipboard copy failed: ${String(e)}`);
+                  }
                 }}
               >
                 <Copy size={13} /> Copy Markdown

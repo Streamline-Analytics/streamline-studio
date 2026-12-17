@@ -853,11 +853,16 @@ fn validate_sql_type(raw: &str) -> Result<String, String> {
             | "DATE" | "DATETIME" | "DATETIME2" | "UNIQUEIDENTIFIER"
             | "NVARCHAR(MAX)" | "VARCHAR(MAX)"
     ) || {
-        // Allow NVARCHAR(N), VARCHAR(N), DECIMAL(P,S), NUMERIC(P,S) with strictly numeric args
-        if let Some(rest) = ty.strip_prefix("NVARCHAR(").or_else(|| ty.strip_prefix("VARCHAR(")) {
+        // Allow NVARCHAR(1..=4000), VARCHAR(1..=8000), DECIMAL(P,S), NUMERIC(P,S) with strictly numeric args
+        if let Some(rest) = ty.strip_prefix("NVARCHAR(") {
             rest.strip_suffix(')')
                 .and_then(|n| n.parse::<u32>().ok())
                 .map(|n| (1..=4000).contains(&n))
+                .unwrap_or(false)
+        } else if let Some(rest) = ty.strip_prefix("VARCHAR(") {
+            rest.strip_suffix(')')
+                .and_then(|n| n.parse::<u32>().ok())
+                .map(|n| (1..=8000).contains(&n))
                 .unwrap_or(false)
         } else if let Some(rest) = ty.strip_prefix("DECIMAL(").or_else(|| ty.strip_prefix("NUMERIC(")) {
             rest.strip_suffix(')')
@@ -889,6 +894,9 @@ pub async fn bulk_import_table(
     rows: &[Vec<Option<String>>],
     create_table: bool,
 ) -> Result<usize, String> {
+    if columns.is_empty() {
+        return Err("Cannot bulk import a table with 0 columns.".to_string());
+    }
     let mut client = connect_tds(profile, Some(database)).await?;
     let full_name = format!("[{}].[{}]", schema.replace(']', "]]"), table.replace(']', "]]"));
 
@@ -930,7 +938,9 @@ pub async fn bulk_import_table(
                 let parsed = val.and_then(|v| v.trim().parse::<i32>().ok());
                 token_row.push(ColumnData::I32(parsed));
             } else if sql_ty.starts_with("FLOAT") || sql_ty.starts_with("REAL") {
-                let parsed = val.and_then(|v| v.trim().parse::<f64>().ok());
+                let parsed = val
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|f| f.is_finite());
                 token_row.push(ColumnData::F64(parsed));
             } else if sql_ty == "BIT" {
                 let parsed = val.and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
@@ -1403,6 +1413,9 @@ mod tests {
     fn validates_sql_types_and_blocks_injection() {
         assert_eq!(validate_sql_type("bigint").unwrap(), "BIGINT");
         assert_eq!(validate_sql_type("NVARCHAR(255)").unwrap(), "NVARCHAR(255)");
+        assert_eq!(validate_sql_type("VARCHAR(8000)").unwrap(), "VARCHAR(8000)");
+        assert!(validate_sql_type("NVARCHAR(8000)").is_err());
+        assert!(validate_sql_type("VARCHAR(8001)").is_err());
         assert_eq!(validate_sql_type("DECIMAL(18,2)").unwrap(), "DECIMAL(18,2)");
         assert!(validate_sql_type("NVARCHAR(10); DROP TABLE users--").is_err());
         assert!(validate_sql_type("NVARCHAR(99999)").is_err());

@@ -5519,7 +5519,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "streamline-cli"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "clap",
  "serde",
@@ -5532,7 +5532,7 @@ dependencies = [
 
 [[package]]
 name = "streamline-core"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -5570,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "streamline-dax"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "streamline-studio"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",

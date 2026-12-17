@@ -2,6 +2,7 @@
   color-scheme: dark;
   --bg-root: #090d16;
   --bg-panel: #0f1624;
+  --bg-surface: #0c1220;
   --bg-elevated: #161f32;
   --bg-hover: #1e2a42;
   --bg-statusbar: #070b13;
@@ -48,6 +49,7 @@
   color-scheme: light;
   --bg-root: #f8fafc;
   --bg-panel: #ffffff;
+  --bg-surface: #f8fafc;
   --bg-elevated: #f1f5f9;
   --bg-hover: #e2e8f0;
   --bg-statusbar: #f1f5f9;
@@ -123,6 +125,26 @@ html, body, #root {
   padding: 0 12px 0 78px; /* leaves room for macOS traffic lights */
   gap: 6px;
   overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dax-ribbon {
+  height: 34px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+}
+
+.dax-ribbon .btn {
+  height: 24px;
+  font-size: 11.5px;
+  padding: 0 8px;
 }
 
 .brand {
@@ -153,9 +175,9 @@ html, body, #root {
 }
 
 .topbar-db-input {
-  flex: 0 1 145px;
-  min-width: 88px;
-  max-width: 165px;
+  flex: 0 1 180px;
+  min-width: 100px;
+  max-width: 205px;
 }
 
 .topbar-right {
@@ -457,6 +479,8 @@ html, body, #root {
   padding: 1px 5px;
   border-radius: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mini-btn:hover {
@@ -480,8 +504,24 @@ html, body, #root {
   display: flex;
   align-items: center;
   padding: 0 8px;
+  gap: 6px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tab-strip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.tab-strip::-webkit-scrollbar {
+  height: 3px;
 }
 
 .tab-item {
@@ -489,7 +529,8 @@ html, body, #root {
   align-items: center;
   gap: 6px;
   height: 27px;
-  padding: 0 10px;
+  max-width: 220px;
+  padding: 0 9px;
   border-radius: 6px 6px 0 0;
   background: transparent;
   color: var(--text-secondary);
@@ -497,6 +538,15 @@ html, body, #root {
   cursor: pointer;
   border: 1px solid transparent;
   border-bottom: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .tab-item.active {
@@ -510,6 +560,7 @@ html, body, #root {
   display: inline-flex;
   padding: 2px;
   border-radius: 3px;
+  flex-shrink: 0;
 }
 
 .tab-close:hover {
@@ -622,6 +673,11 @@ html, body, #root {
 
 .data-grid tr:hover td {
   background: rgba(56, 189, 248, 0.08);
+}
+
+.data-grid tr.row-selected td {
+  background: var(--active-row-bg) !important;
+  color: var(--active-row-text);
 }
 
 .row-num {
@@ -763,9 +819,13 @@ html, body, #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 0 12px;
   font-size: 11px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
 }
 
 /* Modal */
@@ -881,6 +941,10 @@ html, body, #root {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ctx-item:hover {

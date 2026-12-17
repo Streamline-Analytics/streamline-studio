@@ -456,7 +456,10 @@ fn generate_diagnostics(
         .filter(|t| t.table_name.starts_with("LocalDateTable_") || t.table_name.starts_with("DateTableTemplate_"))
         .collect();
     if !auto_date_tables.is_empty() {
-        let bloat_bytes: u64 = auto_date_tables.iter().map(|t| t.total_size_bytes).sum();
+        let bloat_bytes: u64 = auto_date_tables
+            .iter()
+            .map(|t| t.total_size_bytes)
+            .fold(0u64, u64::saturating_add);
         diags.push(VertiPaqDiagnostic {
             severity: "high".to_string(),
             category: "AutoDateTime".to_string(),
@@ -624,6 +627,320 @@ pub fn export_vpax(report: &VertiPaqReport, output_path: &Path) -> Result<u64, S
     Ok(size)
 }
 
+/// Import an existing `.vpax` ZIP archive (exported by Streamline Studio, DAX Studio, or Bravo)
+/// into a `VertiPaqReport` for offline model analysis.
+/// Enforces strict path/symlink checks, bounded entry counts (<= 256), and bounded entry sizes
+/// (<= 32 MB) to defend against zip-bomb payloads and OOM amplification.
+pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
+    use std::io::Read;
+
+    crate::safety::validate_vpax_input_path(input_path)?;
+
+    let started = Instant::now();
+    let file = std::fs::File::open(input_path)
+        .map_err(|e| format!("Failed opening .vpax file '{}': {}", input_path.display(), e))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Invalid .vpax ZIP archive: {}", e))?;
+
+    const MAX_VPAX_ENTRIES: usize = 256;
+    const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
+    if archive.len() > MAX_VPAX_ENTRIES {
+        return Err(format!(
+            "Refused .vpax archive with {} entries (max {}).",
+            archive.len(),
+            MAX_VPAX_ENTRIES
+        ));
+    }
+
+    // Scan ZIP entry names once without decompressing
+    let mut model_idx: Option<usize> = None;
+    let mut vpa_idx: Option<usize> = None;
+    for (idx, raw_name) in archive.file_names().enumerate() {
+        let Ok(raw_str) = raw_name else {
+            continue;
+        };
+        let ename = raw_str.trim_start_matches("./");
+        if model_idx.is_none() && ename.eq_ignore_ascii_case("DaxModel.json") {
+            model_idx = Some(idx);
+        } else if vpa_idx.is_none() && ename.eq_ignore_ascii_case("DaxVpaView.json") {
+            vpa_idx = Some(idx);
+        }
+    }
+
+    let read_entry_by_idx =
+        |arch: &mut zip::ZipArchive<std::fs::File>, idx: usize, label: &str| -> Result<Vec<u8>, String> {
+            let entry = arch
+                .by_index(idx)
+                .map_err(|e| format!("Failed reading {} from .vpax: {}", label, e))?;
+            let mut buf = Vec::new();
+            entry
+                .take(MAX_ENTRY_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed decompressing {} from .vpax: {}", label, e))?;
+            if buf.len() as u64 > MAX_ENTRY_BYTES {
+                return Err(format!(
+                    "Refused {} exceeding 32 MB uncompressed size limit.",
+                    label
+                ));
+            }
+            if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                buf.drain(0..3);
+            }
+            Ok(buf)
+        };
+
+    // 1. Native Streamline Studio `DaxModel.json` (complete `VertiPaqReport` round-trip)
+    if let Some(idx) = model_idx {
+        if let Ok(raw_bytes) = read_entry_by_idx(&mut archive, idx, "DaxModel.json") {
+            if let Ok(mut rep) = serde_json::from_slice::<VertiPaqReport>(&raw_bytes) {
+                rep.summary.collection_ms = started.elapsed().as_millis() as u64;
+                return Ok(rep);
+            }
+        }
+    }
+
+    // 2. Standard DAX Studio / Bravo / VertiPaq Analyzer `DaxVpaView.json`
+    let vpa_i = vpa_idx.ok_or_else(|| {
+        "Archive is missing DaxVpaView.json (not a valid .vpax VertiPaq Analyzer file).".to_string()
+    })?;
+    let raw_vpa_bytes = read_entry_by_idx(&mut archive, vpa_i, "DaxVpaView.json")?;
+    let root: serde_json::Value = serde_json::from_slice(&raw_vpa_bytes)
+        .map_err(|e| format!("Failed parsing DaxVpaView.json: {}", e))?;
+
+    let fallback_name = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Model")
+        .to_string();
+
+    let model_obj = root
+        .get("Model")
+        .or_else(|| root.get("Database"))
+        .unwrap_or(&serde_json::Value::Null);
+    let model_name = json_str(model_obj, &["ModelName", "Name", "DatabaseName"])
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let collected_at = json_str(model_obj, &["ExtractionDate", "Date"])
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+    let mut tables: Vec<VertiPaqTableMetric> = Vec::new();
+    if let Some(arr) = root.get("Tables").and_then(|v| v.as_array()) {
+        for t in arr {
+            let table_name = json_str(t, &["TableName", "Name"]).unwrap_or_default();
+            if table_name.is_empty() {
+                continue;
+            }
+            let data = json_u64(t, &["ColumnsDataSize", "DataSize"]);
+            let dict = json_u64(t, &["ColumnsDictionarySize", "DictionarySize"]);
+            let hier = json_u64(t, &["ColumnsHierarchySize", "ColumnsHierarchiesSize", "HierarchySize", "HierarchiesSize"]);
+            let rels = json_u64(t, &["RelationshipsSize"]);
+            let total = json_u64(t, &["TableSize", "TotalSize"]).max(
+                data.saturating_add(dict)
+                    .saturating_add(hier)
+                    .saturating_add(rels),
+            );
+            let pct_raw = json_f64(t, &["PercentageDatabase", "PctOfModel"]);
+            let pct = if pct_raw > 0.0 && pct_raw <= 1.0001 {
+                round2(pct_raw * 100.0)
+            } else {
+                round2(pct_raw)
+            };
+            tables.push(VertiPaqTableMetric {
+                table_name,
+                row_count: json_u64(t, &["RowsCount", "RowCount"]),
+                columns_count: json_u64(t, &["ColumnsCount", "ColumnCount"]) as usize,
+                partitions_count: json_u64(t, &["PartitionsCount", "PartitionCount"]).max(1) as usize,
+                data_size_bytes: data,
+                dictionary_size_bytes: dict,
+                hierarchy_size_bytes: hier,
+                relationships_size_bytes: rels,
+                total_size_bytes: total,
+                pct_of_model: pct,
+                ri_violations: json_u64(t, &["ReferentialIntegrityViolationCount", "RiViolations"]),
+            });
+        }
+    }
+
+    let mut columns: Vec<VertiPaqColumnMetric> = Vec::new();
+    if let Some(arr) = root.get("Columns").and_then(|v| v.as_array()) {
+        for c in arr {
+            let table_name = json_str(c, &["TableName"]).unwrap_or_default();
+            let column_name = json_str(c, &["ColumnName", "Name"]).unwrap_or_default();
+            if column_name.is_empty() {
+                continue;
+            }
+            let data = json_u64(c, &["DataSize"]);
+            let dict = json_u64(c, &["DictionarySize"]);
+            let hier = json_u64(c, &["HierarchiesSize", "HierarchySize"]);
+            let total = json_u64(c, &["TotalSize"])
+                .max(data.saturating_add(dict).saturating_add(hier));
+            let pct_t_raw = json_f64(c, &["PercentageTable", "PctOfTable"]);
+            let pct_m_raw = json_f64(c, &["PercentageDatabase", "PctOfModel"]);
+            columns.push(VertiPaqColumnMetric {
+                table_name,
+                column_name,
+                data_type: json_str(c, &["DataType"]).unwrap_or_else(|| "variant".to_string()),
+                encoding: json_str(c, &["Encoding"]).unwrap_or_else(|| "Unknown".to_string()),
+                cardinality: json_u64(c, &["ColumnCardinality", "Cardinality"]),
+                data_size_bytes: data,
+                dictionary_size_bytes: dict,
+                hierarchy_size_bytes: hier,
+                total_size_bytes: total,
+                pct_of_table: if pct_t_raw > 0.0 && pct_t_raw <= 1.0001 {
+                    round2(pct_t_raw * 100.0)
+                } else {
+                    round2(pct_t_raw)
+                },
+                pct_of_model: if pct_m_raw > 0.0 && pct_m_raw <= 1.0001 {
+                    round2(pct_m_raw * 100.0)
+                } else {
+                    round2(pct_m_raw)
+                },
+                segments_count: json_u64(c, &["SegmentsNumber", "SegmentsCount"]).max(1),
+                is_available_in_mdx: json_bool(c, &["IsAvailableInMDX"], true),
+                is_hidden: json_bool(c, &["IsHidden"], false),
+                column_type: json_str(c, &["ColumnType"]).unwrap_or_else(|| "Data".to_string()),
+            });
+        }
+    }
+
+    let mut relationships: Vec<VertiPaqRelationshipMetric> = Vec::new();
+    if let Some(arr) = root.get("Relationships").and_then(|v| v.as_array()) {
+        for r in arr {
+            relationships.push(VertiPaqRelationshipMetric {
+                name: json_str(r, &["Name", "RelationshipName"]).unwrap_or_default(),
+                from_table: json_str(r, &["FromTableName", "FromTable"]).unwrap_or_default(),
+                from_column: json_str(r, &["FromColumnName", "FromColumn"]).unwrap_or_default(),
+                to_table: json_str(r, &["ToTableName", "ToTable"]).unwrap_or_default(),
+                to_column: json_str(r, &["ToColumnName", "ToColumn"]).unwrap_or_default(),
+                is_active: json_bool(r, &["IsActive"], true),
+                cross_filtering: json_str(r, &["CrossFilteringBehavior", "CrossFiltering"])
+                    .unwrap_or_else(|| "SingleDirection".to_string()),
+                from_cardinality: json_u64(r, &["FromColumnCardinality", "FromCardinality"]),
+                to_cardinality: json_u64(r, &["ToColumnCardinality", "ToCardinality"]),
+                used_size_bytes: json_u64(r, &["UsedSize", "UsedSizeBytes"]),
+                missing_keys: json_u64(r, &["MissingKeys"]),
+                invalid_rows: json_u64(r, &["InvalidRows"]),
+            });
+        }
+    }
+
+    let sum_table_bytes: u64 = tables
+        .iter()
+        .map(|t| t.total_size_bytes)
+        .fold(0u64, u64::saturating_add);
+    let total_size_bytes = json_u64(model_obj, &["TotalSize", "Size"]).max(sum_table_bytes);
+    if total_size_bytes > 0 {
+        for t in &mut tables {
+            if t.pct_of_model == 0.0 && t.total_size_bytes > 0 {
+                t.pct_of_model = round2((t.total_size_bytes as f64 / total_size_bytes as f64) * 100.0);
+            }
+        }
+        for c in &mut columns {
+            if c.pct_of_model == 0.0 && c.total_size_bytes > 0 {
+                c.pct_of_model = round2((c.total_size_bytes as f64 / total_size_bytes as f64) * 100.0);
+            }
+        }
+    }
+    tables.sort_by(|a, b| {
+        b.total_size_bytes
+            .cmp(&a.total_size_bytes)
+            .then_with(|| b.row_count.cmp(&a.row_count))
+    });
+    columns.sort_by(|a, b| b.total_size_bytes.cmp(&a.total_size_bytes));
+
+    let max_table_rows = tables.iter().map(|t| t.row_count).max().unwrap_or(0);
+    let measure_count = json_u64(model_obj, &["MeasureCount", "MeasuresCount"]) as usize;
+
+    let diagnostics = if let Some(arr) = root.get("Diagnostics").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| serde_json::from_value::<VertiPaqDiagnostic>(v.clone()).ok())
+            .collect()
+    } else {
+        generate_diagnostics(&tables, &columns, &relationships)
+    };
+
+    Ok(VertiPaqReport {
+        summary: VertiPaqSummary {
+            model_name,
+            collected_at_utc: collected_at,
+            total_size_bytes,
+            table_count: tables.len(),
+            column_count: columns.len(),
+            measure_count,
+            relationship_count: relationships.len(),
+            max_table_rows,
+            dmv_only: true,
+            collection_ms: started.elapsed().as_millis() as u64,
+        },
+        tables,
+        columns,
+        relationships,
+        diagnostics,
+    })
+}
+
+fn json_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn json_u64(v: &serde_json::Value, keys: &[&str]) -> u64 {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(n) = x.as_u64() {
+                return n;
+            }
+            if let Some(f) = x.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return f.min(u64::MAX as f64) as u64;
+                }
+            }
+            if let Some(s) = x.as_str() {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn json_f64(v: &serde_json::Value, keys: &[&str]) -> f64 {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(f) = x.as_f64() {
+                if f.is_finite() {
+                    return f;
+                }
+            }
+            if let Some(s) = x.as_str() {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        return f;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn json_bool(v: &serde_json::Value, keys: &[&str], default: bool) -> bool {
+    for k in keys {
+        if let Some(b) = v.get(*k).and_then(|x| x.as_bool()) {
+            return b;
+        }
+    }
+    default
+}
+
 fn parse_u64(row: &HashMap<String, String>, key: &str) -> u64 {
     row.get(key)
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -644,8 +961,10 @@ fn extract_hierarchy_column_name(table_id: &str, dim_name: &str) -> Option<Strin
         .strip_prefix("H$")
         .or_else(|| table_id.strip_prefix("U$"))?;
     let prefix = format!("{}$", dim_name);
-    let col_part = if rest.len() > prefix.len()
-        && rest[..prefix.len()].eq_ignore_ascii_case(&prefix)
+    let col_part = if rest
+        .get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        && rest.len() > prefix.len()
     {
         &rest[prefix.len()..]
     } else {
@@ -798,6 +1117,32 @@ mod tests {
         let mut archive = zip::ZipArchive::new(f).unwrap();
         assert!(archive.by_name("DaxVpaView.json").is_ok());
         assert!(archive.by_name("DaxModel.json").is_ok());
+
+        // Round-trip import_vpax on Streamline Studio .vpax
+        let imported = import_vpax(&tmp).unwrap();
+        assert_eq!(imported.summary.model_name, "SalesModel");
+        assert_eq!(imported.summary.total_size_bytes, 15_000_000);
+        assert_eq!(imported.tables.len(), report.tables.len());
         let _ = std::fs::remove_file(&tmp);
+
+        // Import third-party DAX Studio / Bravo .vpax (DaxVpaView.json only + UTF-8 BOM)
+        let tmp2 = std::env::temp_dir().join(format!("test_og_vpax_{}.vpax", uuid::Uuid::new_v4()));
+        {
+            let f2 = std::fs::File::create(&tmp2).unwrap();
+            let mut zw = ZipWriter::new(f2);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("DaxVpaView.json", opts).unwrap();
+            let bom_json = "\u{feff}{\"Model\":{\"ModelName\":\"ExternalModel\",\"MeasureCount\":12},\"Tables\":[{\"TableName\":\"FactOrders\",\"RowsCount\":50000,\"ColumnsCount\":5,\"ColumnsDataSize\":2000,\"ColumnsDictionarySize\":8000,\"TableSize\":10000}],\"Columns\":[{\"TableName\":\"FactOrders\",\"ColumnName\":\"OrderId\",\"DataType\":\"Int64\",\"Encoding\":\"HASH\",\"ColumnCardinality\":50000,\"DataSize\":2000,\"DictionarySize\":8000,\"TotalSize\":10000}],\"Relationships\":[]}";
+            zw.write_all(bom_json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let ext = import_vpax(&tmp2).unwrap();
+        assert_eq!(ext.summary.model_name, "ExternalModel");
+        assert_eq!(ext.summary.total_size_bytes, 10_000);
+        assert_eq!(ext.summary.measure_count, 12);
+        assert_eq!(ext.tables[0].table_name, "FactOrders");
+        assert_eq!(ext.tables[0].pct_of_model, 100.0);
+        assert_eq!(ext.columns[0].cardinality, 50_000);
+        let _ = std::fs::remove_file(&tmp2);
     }
 }

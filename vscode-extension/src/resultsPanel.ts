@@ -1,4 +1,6 @@
 import * as crypto from "crypto";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
 import { PlanOperator, QueryResultPayload, ResultSetGrid, StreamlineRpcClient } from "./rpcClient";
 
@@ -269,8 +271,10 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
           vscode.window.showErrorMessage(`Unsupported export format: ${fmt}`);
           return;
         }
+        const baseDir =
+          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir();
         const uri = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(`query_results.${fmt}`),
+          defaultUri: vscode.Uri.file(path.join(baseDir, `query_results.${fmt}`)),
           filters: { [fmt.toUpperCase()]: [fmt] },
         });
         if (!uri) return;
@@ -511,13 +515,13 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
               : ""
           }
           ${
-            payload.dax_plan?.physical_plan
-              ? `<div class="dax-plan-sec"><h4>Physical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.physical_plan)}</pre></div>`
+            payload.dax_plan?.raw_physical
+              ? `<div class="dax-plan-sec"><h4>Physical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.raw_physical)}</pre></div>`
               : ""
           }
           ${
-            payload.dax_plan?.logical_plan
-              ? `<div class="dax-plan-sec"><h4>Logical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.logical_plan)}</pre></div>`
+            payload.dax_plan?.raw_logical
+              ? `<div class="dax-plan-sec"><h4>Logical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.raw_logical)}</pre></div>`
               : ""
           }
         </div>`

@@ -17,7 +17,8 @@ use streamline_dax::models::{
 use streamline_dax::DaxEngine;
 
 static PBI_AZ_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-type SchemaCacheMap = HashMap<(String, String), (ModelSchema, Instant)>;
+type SchemaCacheKey = (String, String, String, String, String);
+type SchemaCacheMap = HashMap<SchemaCacheKey, (ModelSchema, Instant)>;
 static SCHEMA_CACHE: Lazy<Mutex<SchemaCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Fetch a Power BI / Analysis Services Entra ID access token via `az` / `az.cmd`,
@@ -310,7 +311,13 @@ pub async fn load_schema(
     } else {
         database.trim()
     };
-    let cache_key = (profile.host.trim().to_ascii_lowercase(), model.to_ascii_lowercase());
+    let cache_key: SchemaCacheKey = (
+        profile.id.trim().to_string(),
+        profile.host.trim().to_ascii_lowercase(),
+        profile.warehouse.trim().to_ascii_lowercase(),
+        profile.catalog.trim().to_ascii_lowercase(),
+        model.to_ascii_lowercase(),
+    );
     if let Ok(guard) = SCHEMA_CACHE.lock() {
         if let Some((schema, fetched)) = guard.get(&cache_key) {
             if fetched.elapsed() < Duration::from_secs(60) {
@@ -320,12 +327,23 @@ pub async fn load_schema(
     }
     let tok = resolve_token(profile)
         .await?
-        .ok_or_else(|| "Power BI token required for XMLA/REST schema discovery.".to_string())?;
+        .ok_or_else(|| {
+            if profile.auth_mode == AuthMode::LocalDesktop {
+                "Schema DMV discovery for Local Power BI Desktop requires an XMLA session (not yet supported over local TCP)."
+                    .to_string()
+            } else {
+                "Power BI token required for XMLA/REST schema discovery.".to_string()
+            }
+        })?;
     let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
     let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
     let schema =
         DaxEngine::load_schema_with_ids(profile.host.trim(), ws_id, model, ds_id, &tok).await?;
     if let Ok(mut guard) = SCHEMA_CACHE.lock() {
+        guard.retain(|_, (_, fetched)| fetched.elapsed() < Duration::from_secs(60));
+        if guard.len() >= 64 {
+            guard.clear();
+        }
         guard.insert(cache_key, (schema.clone(), Instant::now()));
     }
     Ok(schema)
@@ -354,6 +372,15 @@ pub async fn list_objects(
             kind: "FUNCTION".to_string(),
         });
     }
+    for cg in &schema.calculation_groups {
+        if !cg.table_name.trim().is_empty() {
+            items.push(ObjectItem {
+                schema: format!("Precedence {}", cg.precedence),
+                name: cg.table_name.clone(),
+                kind: "CALC_GROUP".to_string(),
+            });
+        }
+    }
     Ok(items)
 }
 
@@ -368,11 +395,18 @@ pub async fn list_columns(
         .columns
         .into_iter()
         .filter(|c| c.table_name.eq_ignore_ascii_case(table))
-        .map(|c| ColumnItem {
-            name: c.name,
-            data_type: c.data_type,
-            nullable: !c.is_key,
-            is_primary_key: c.is_key,
+        .map(|c| {
+            let dtype = if c.column_type.eq_ignore_ascii_case("Calculated") {
+                format!("{} (calc)", c.data_type)
+            } else {
+                c.data_type
+            };
+            ColumnItem {
+                name: c.name,
+                data_type: dtype,
+                nullable: !c.is_key,
+                is_primary_key: c.is_key,
+            }
         })
         .collect();
     // Append table measures as pseudo-columns marked `[measure]` for quick browsing & IntelliSense
@@ -781,4 +815,415 @@ pub fn format_dax(input: &str) -> String {
 
 pub fn discover_local_desktop() -> Vec<LocalPbiInstance> {
     DaxEngine::discover_local_desktop()
+}
+
+pub fn import_vpax(path: &str) -> Result<VertiPaqReport, String> {
+    DaxEngine::import_vpax(Path::new(path))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn capture_all_queries(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    duration_secs: u64,
+    max_events: usize,
+    filter_to_model: bool,
+    clear_cache_on_start: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Vec<streamline_dax::models::AllQueriesEvent>, String> {
+    let tok = resolve_token(profile)
+        .await?
+        .ok_or_else(|| "Power BI token required for All Queries live trace.".to_string())?;
+    let model = database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.database.trim());
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    DaxEngine::capture_all_queries(
+        profile.host.trim(),
+        ws_id,
+        model,
+        ds_id,
+        &tok,
+        duration_secs,
+        max_events,
+        filter_to_model,
+        clear_cache_on_start,
+        cancel,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DaxExportTableSpec {
+    pub table_name: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub target_table_name: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DaxExportTableOutcome {
+    pub table_name: String,
+    pub rows_exported: usize,
+    pub destination: String,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+fn sanitize_export_filename(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.len() > 120 {
+        s.truncate(120);
+    }
+    if s.trim_matches('_').is_empty() {
+        return "table_export".to_string();
+    }
+    let upper = s.to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("_{}", s)
+    } else {
+        s
+    }
+}
+
+fn infer_sql_type_from_dax_col(data_type: &str, is_fabric: bool) -> String {
+    match data_type.trim().to_ascii_lowercase().as_str() {
+        "int64" | "integer" | "long" => "BIGINT".to_string(),
+        "double" | "float" => "FLOAT".to_string(),
+        "decimal" | "currency" => {
+            if is_fabric {
+                "VARCHAR(64)".to_string()
+            } else {
+                "NVARCHAR(64)".to_string()
+            }
+        }
+        "bool" | "boolean" => "BIT".to_string(),
+        "datetime" | "date" => {
+            if is_fabric {
+                "VARCHAR(64)".to_string()
+            } else {
+                "NVARCHAR(64)".to_string()
+            }
+        }
+        _ => {
+            if is_fabric {
+                "VARCHAR(8000)".to_string()
+            } else {
+                "NVARCHAR(MAX)".to_string()
+            }
+        }
+    }
+}
+
+fn clean_dax_export_column_name(raw: &str) -> String {
+    // Strip outer `Table[Column]` / `'Table'[Column]` / `[Column]` prefix without corrupting
+    // nested brackets like `Sales[Price [USD]]`, and unescape `]]` -> `]`.
+    let trimmed = raw.trim();
+    let open_idx = if trimmed.starts_with('\'') {
+        // Scan past `'Table Name'` (handling doubled `''`)
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'[' {
+            Some(i)
+        } else {
+            None
+        }
+    } else {
+        trimmed.find('[')
+    };
+
+    if let Some(start) = open_idx {
+        if trimmed.ends_with(']') && start + 1 < trimmed.len() - 1 {
+            return trimmed[start + 1..trimmed.len() - 1].replace("]]", "]");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn dedupe_grid_column_names(grid: &mut ResultSetGrid) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (idx, c) in grid.columns.iter_mut().enumerate() {
+        let mut cleaned = clean_dax_export_column_name(&c.name);
+        if cleaned.trim().is_empty() {
+            cleaned = format!("col_{}", idx + 1);
+        }
+        let low = cleaned.to_ascii_lowercase();
+        let count = seen.entry(low).or_insert(0);
+        *count += 1;
+        c.name = if *count == 1 {
+            cleaned
+        } else {
+            format!("{}_{}", cleaned, count)
+        };
+    }
+}
+
+/// Export one or more Semantic Model tables (full table or specific columns — DaxStudio#1345)
+/// to CSV, CSV (UTF-8 BOM — DaxStudio#1413), Excel (.xlsx), Parquet, or directly into a connected
+/// SQL Server / Microsoft Fabric target table (DaxStudio#1435 / #787 / #1355).
+#[allow(clippy::too_many_arguments)]
+pub async fn export_model_tables(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    specs: &[DaxExportTableSpec],
+    format: &str,
+    output_dir: Option<&str>,
+    target_sql_profile: Option<&ConnectionProfile>,
+    target_sql_database: Option<&str>,
+    target_sql_schema: Option<&str>,
+    max_rows_per_table: Option<usize>,
+) -> Result<Vec<DaxExportTableOutcome>, String> {
+    if specs.is_empty() {
+        return Err("Select at least one table to export.".to_string());
+    }
+    let fmt = format.trim().to_ascii_lowercase();
+    if !matches!(
+        fmt.as_str(),
+        "csv" | "csv_bom" | "csv-bom" | "xlsx" | "excel" | "parquet" | "sql"
+    ) {
+        return Err(format!("Unsupported export format '{}'.", format));
+    }
+    let is_sql = fmt == "sql";
+
+    if is_sql {
+        let Some(tp) = target_sql_profile else {
+            return Err("Target SQL Server / Fabric connection is required for SQL export.".to_string());
+        };
+        if !matches!(
+            tp.engine,
+            crate::models::EngineKind::Fabric | crate::models::EngineKind::SqlServer
+        ) {
+            return Err(
+                "Direct SQL Export supports SQL Server and Microsoft Fabric SQL targets."
+                    .to_string(),
+            );
+        }
+    } else {
+        let dir = output_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Output folder path is required for file export.".to_string())?;
+        let p = Path::new(dir);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Invalid output directory path ('..' not allowed).".to_string());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refused symlink export folder '{}'.", dir));
+            }
+            if !meta.is_dir() {
+                return Err(format!("Export path '{}' is not a directory.", dir));
+            }
+        }
+        std::fs::create_dir_all(p)
+            .map_err(|e| format!("Failed creating export folder '{}': {}", dir, e))?;
+    }
+
+    let row_cap = max_rows_per_table.unwrap_or(500_000).clamp(1, 2_000_000);
+    let mut outcomes = Vec::with_capacity(specs.len());
+    let mut used_target_names: HashMap<String, usize> = HashMap::new();
+
+    for spec in specs {
+        let started = Instant::now();
+        if spec.table_name.trim().is_empty() {
+            outcomes.push(DaxExportTableOutcome {
+                table_name: spec.table_name.clone(),
+                rows_exported: 0,
+                destination: String::new(),
+                elapsed_ms: 0,
+                error: Some("Table name cannot be empty.".to_string()),
+            });
+            continue;
+        }
+        let raw_base = sanitize_export_filename(
+            spec.target_table_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&spec.table_name),
+        );
+        let name_count = used_target_names
+            .entry(raw_base.to_ascii_lowercase())
+            .or_insert(0);
+        *name_count += 1;
+        let unique_base = if *name_count == 1 {
+            raw_base
+        } else {
+            format!("{}_{}", raw_base, name_count)
+        };
+
+        let dax = DaxEngine::build_export_table_dax(&spec.table_name, &spec.columns, Some(row_cap));
+        let qres = execute_query(profile, database, &dax, row_cap, false, false).await;
+        match qres {
+            Err(e) => {
+                outcomes.push(DaxExportTableOutcome {
+                    table_name: spec.table_name.clone(),
+                    rows_exported: 0,
+                    destination: String::new(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(e),
+                });
+            }
+            Ok(payload) => {
+                let Some(mut grid) = payload.result_sets.into_iter().next() else {
+                    outcomes.push(DaxExportTableOutcome {
+                        table_name: spec.table_name.clone(),
+                        rows_exported: 0,
+                        destination: String::new(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        error: Some("Query returned no result set.".to_string()),
+                    });
+                    continue;
+                };
+                dedupe_grid_column_names(&mut grid);
+
+                if is_sql {
+                    let Some(tp) = target_sql_profile else {
+                        outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: 0,
+                            destination: String::new(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: Some("Missing SQL target connection.".to_string()),
+                        });
+                        continue;
+                    };
+                    let tdb = target_sql_database
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(tp.database.trim());
+                    let tschema = target_sql_schema
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("dbo");
+                    let ttable = unique_base;
+                    let is_fabric = tp.engine == crate::models::EngineKind::Fabric;
+                    let col_specs: Vec<crate::models::ImportColumnSpec> = grid
+                        .columns
+                        .iter()
+                        .map(|c| crate::models::ImportColumnSpec {
+                            name: c.name.clone(),
+                            inferred_sql_type: infer_sql_type_from_dax_col(&c.data_type, is_fabric),
+                            nullable: true,
+                        })
+                        .collect();
+                    match crate::mssql::bulk_import_table(
+                        tp, tdb, tschema, &ttable, &col_specs, &grid.rows, true,
+                    )
+                    .await
+                    {
+                        Ok(written) => outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: written,
+                            destination: format!("[{}].[{}].[{}]", tdb, tschema, ttable),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: None,
+                        }),
+                        Err(e) => outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: 0,
+                            destination: format!("[{}].[{}].[{}]", tdb, tschema, ttable),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: Some(e),
+                        }),
+                    }
+                } else {
+                    let ext = match fmt.as_str() {
+                        "csv" | "csv_bom" | "csv-bom" => "csv",
+                        "xlsx" | "excel" => "xlsx",
+                        "parquet" => "parquet",
+                        _ => "csv",
+                    };
+                    let Some(out_dir_str) = output_dir else {
+                        outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: 0,
+                            destination: String::new(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: Some("Missing output folder path.".to_string()),
+                        });
+                        continue;
+                    };
+                    let dest_path = Path::new(out_dir_str).join(format!("{}.{}", unique_base, ext));
+                    let dest_str = dest_path.to_string_lossy().to_string();
+                    let fmt_clone = fmt.clone();
+                    let dest_clone = dest_str.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::io_transfer::export_result_set(&grid, &dest_clone, &fmt_clone)
+                    })
+                    .await
+                    .map_err(|e| format!("Export task failed: {}", e))?;
+
+                    match res {
+                        Ok(written) => outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: written,
+                            destination: dest_str,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: None,
+                        }),
+                        Err(e) => outcomes.push(DaxExportTableOutcome {
+                            table_name: spec.table_name.clone(),
+                            rows_exported: 0,
+                            destination: dest_str,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            error: Some(e),
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(outcomes)
 }

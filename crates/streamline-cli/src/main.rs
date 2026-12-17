@@ -1054,40 +1054,49 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
 }
 
 async fn run_rpc_server() -> Result<(), String> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let trimmed = line.trim();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match serde_json::from_str(&trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let _ = writeln!(
-                    stdout,
-                    "{}",
+                let err_line = format!(
+                    "{}\n",
                     json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })
                 );
-                let _ = stdout.flush();
+                let mut out = stdout.lock().await;
+                let _ = out.write_all(err_line.as_bytes()).await;
+                let _ = out.flush().await;
                 continue;
             }
         };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let method = req
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let params = req.get("params").cloned().unwrap_or(json!({}));
+        let out_writer = stdout.clone();
 
-        let resp = match handle_rpc_method(method, &params).await {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
-        };
-        let _ = writeln!(stdout, "{}", resp);
-        let _ = stdout.flush();
+        // Spawn each JSON-RPC request concurrently so long-running traces (dax_all_queries)
+        // never block queries, IntelliSense, or cancellation (`dax_all_queries_stop`).
+        tokio::spawn(async move {
+            let resp = match handle_rpc_method(&method, &params).await {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
+            };
+            let payload = format!("{}\n", resp);
+            let mut out = out_writer.lock().await;
+            let _ = out.write_all(payload.as_bytes()).await;
+            let _ = out.flush().await;
+        });
     }
     Ok(())
 }

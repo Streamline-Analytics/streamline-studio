@@ -5,11 +5,15 @@
 //! and guaranteed trace `<Delete>` cleanup), #1483 (accurate FE/SE metrics), #1495
 //! (DirectQuery duration tracking), and #1498 (CALLBACKDATAID detection in xmSQL).
 
-use crate::models::{DaxPlanNode, DaxQueryPlan, DaxResultSet, ServerTimings, StorageEngineEvent};
+use crate::models::{
+    AllQueriesEvent, DaxPlanNode, DaxQueryPlan, DaxResultSet, ServerTimings, StorageEngineEvent,
+};
 use crate::safety::escape_xml;
 use crate::xml_parse::result_set_to_maps;
 use crate::xmla_http::XmlaHttpClient;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ENGINE_NS: &str = "http://schemas.microsoft.com/analysisservices/2003/engine";
@@ -255,6 +259,245 @@ pub fn build_delete_trace_xml(trace_id: &str) -> String {
     format!(
         r#"<Delete xmlns="{ENGINE_NS}"><Object><TraceID>{tid}</TraceID></Object></Delete>"#
     )
+}
+
+/// Build an All-Queries XMLA `<Create>` Trace payload capturing `QueryEnd` (10)
+/// across sessions (Power BI report visuals, Excel PivotTables, XMLA clients).
+/// Note: We intentionally omit a server-side `ColumnID 28` (`DatabaseName`) equality filter
+/// because Power BI / Fabric capacities emit the internal Dataset GUID rather than the display
+/// name in `DatabaseName`, causing server-side display-name filters to drop 100% of events.
+/// Model filtering is instead applied client-side against both `catalog` and `database_id`.
+/// Official SSAS `TraceColumn` IDs:
+/// `0=EventClass, 1=EventSubclass, 3=StartTime, 4=EndTime, 5=Duration, 6=CpuTime,
+///  28=DatabaseName, 32=NTUserName, 37=ApplicationName, 39=SessionID, 42=TextData`.
+pub fn build_all_queries_trace_xml(trace_id: &str) -> String {
+    let tid = escape_xml(trace_id);
+    let cols = [0u32, 1, 3, 4, 5, 6, 28, 32, 37, 39, 42];
+    let cols_xml: String = cols
+        .iter()
+        .map(|c| format!("<ColumnID>{c}</ColumnID>"))
+        .collect();
+
+    format!(
+        r#"<Create xmlns="{ENGINE_NS}">
+  <ObjectDefinition>
+    <Trace>
+      <ID>{tid}</ID>
+      <Name>{tid}</Name>
+      <Events>
+        <Event><EventID>{EVT_QUERY_END}</EventID><Columns>{cols_xml}</Columns></Event>
+      </Events>
+    </Trace>
+  </ObjectDefinition>
+</Create>"#
+    )
+}
+
+struct TraceDropGuard {
+    trace_id: String,
+    client: XmlaHttpClient,
+    abort_handle: Option<tokio::task::AbortHandle>,
+    disarmed: bool,
+}
+
+impl Drop for TraceDropGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(ah) = self.abort_handle.take() {
+            ah.abort();
+        }
+        let trace_id = self.trace_id.clone();
+        let mut cleanup_client = self.client.clone();
+        cleanup_client.session_id = None;
+        let mut orig_client = self.client.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let delete_xml = build_delete_trace_xml(&trace_id);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    cleanup_client.execute_command_xml(&delete_xml, 0),
+                )
+                .await;
+                cleanup_client.end_session().await;
+                orig_client.end_session().await;
+            });
+        }
+    }
+}
+
+/// Capture live multi-session queries (`All Queries` trace — parity with DAX Studio All Queries)
+/// for up to `duration_secs` seconds (bounded 2..=90s so `<Subscribe>` stays well under the 120s
+/// HTTP timeout) or until `cancel` is signalled.
+/// Automatically cleans up the server trace via a fresh XMLA session and Drop guard so it never
+/// deadlocks or leaks even on task cancellation.
+pub async fn capture_all_queries(
+    client: &mut XmlaHttpClient,
+    duration_secs: u64,
+    max_events: usize,
+    filter_to_catalog: bool,
+    clear_cache_on_start: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<AllQueriesEvent>, String> {
+    // Keep strictly <= 90s so `bounded_secs + 20s` is always below XmlaHttpClient's 120s HTTP timeout
+    let bounded_secs = duration_secs.clamp(2, 90);
+    let max_ev = max_events.clamp(1, 2_000);
+    let trace_id = format!("StreamlineAllQ_{}", uuid::Uuid::new_v4().simple());
+
+    // Optionally evict the model's Formula/Storage Engine cache before attaching the trace
+    // so subsequent Power BI visual interactions bypass server cache automatically (best-effort).
+    if clear_cache_on_start {
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.clear_cache(None)).await;
+    }
+
+    let mut trace_client = client.clone();
+    trace_client.session_id = None;
+
+    let create_xml = build_all_queries_trace_xml(&trace_id);
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        trace_client.execute_command_xml(&create_xml, 0),
+    )
+    .await
+    .map_err(|_| "All Queries trace creation timed out after 15s.".to_string())??;
+
+    let own_trace_sid = trace_client.session_id.clone().unwrap_or_default();
+
+    let subscribe_xml = build_subscribe_trace_xml(&trace_id);
+    let mut sub_client = trace_client.clone();
+    let sub_timeout = Duration::from_secs(bounded_secs + 20);
+    let trace_handle = tokio::spawn(async move {
+        tokio::time::timeout(sub_timeout, sub_client.execute_command_xml(&subscribe_xml, max_ev))
+            .await
+    });
+
+    let mut guard = TraceDropGuard {
+        trace_id: trace_id.clone(),
+        client: trace_client.clone(),
+        abort_handle: Some(trace_handle.abort_handle()),
+        disarmed: false,
+    };
+
+    // Wait up to `bounded_secs` checking `cancel` every 200ms so UI Stop responds immediately
+    let deadline = Instant::now() + Duration::from_secs(bounded_secs);
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) || trace_handle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Delete trace on a fresh session so `<Subscribe>` terminates cleanly with all buffered events
+    let delete_xml = build_delete_trace_xml(&trace_id);
+    let mut delete_client = trace_client.clone();
+    delete_client.session_id = None;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        delete_client.execute_command_xml(&delete_xml, 0),
+    )
+    .await;
+    delete_client.end_session().await;
+
+    let sub_res = trace_handle.await;
+    guard.disarmed = true;
+    trace_client.end_session().await;
+
+    let parsed = match sub_res {
+        Ok(Ok(Ok(p))) => p,
+        Ok(Ok(Err(xmla_err))) => {
+            return Err(format!("All Queries trace subscription failed: {}", xmla_err));
+        }
+        Ok(Err(_elapsed)) => {
+            return Err("All Queries trace subscription timed out waiting for server events.".to_string());
+        }
+        Err(join_err) => {
+            return Err(format!("All Queries trace task failed: {}", join_err));
+        }
+    };
+
+    let catalog_name = client.catalog.trim();
+    let db_guid = client.database_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for rs in &parsed.result_sets {
+        for row in result_set_to_maps(rs) {
+            if let Some(mut ev) = parse_all_queries_row(&row, &own_trace_sid) {
+                let ev_db = ev.database_name.trim();
+                let matches_catalog = !catalog_name.is_empty() && ev_db.eq_ignore_ascii_case(catalog_name);
+                let matches_guid = db_guid.is_some_and(|g| ev_db.eq_ignore_ascii_case(g));
+                if filter_to_catalog && !ev_db.is_empty() && !catalog_name.is_empty() && !matches_catalog && !matches_guid {
+                    continue;
+                }
+                if matches_guid && !catalog_name.is_empty() {
+                    ev.database_name = catalog_name.to_string();
+                }
+                out.push(ev);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_all_queries_row(
+    row: &HashMap<String, String>,
+    own_trace_sid: &str,
+) -> Option<AllQueriesEvent> {
+    let event_class_num = row
+        .get("EVENTCLASS")
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    if event_class_num != EVT_QUERY_END && event_class_num != EVT_DIRECT_QUERY_END {
+        return None;
+    }
+    let session_id = row.get("SESSIONID").cloned().unwrap_or_default();
+    if !own_trace_sid.is_empty() && session_id.eq_ignore_ascii_case(own_trace_sid) {
+        return None;
+    }
+    let query_text = row.get("TEXTDATA").cloned().unwrap_or_default();
+    if query_text.trim().is_empty() {
+        return None;
+    }
+    let subclass_num = row
+        .get("EVENTSUBCLASS")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let subclass = match (event_class_num, subclass_num) {
+        (EVT_QUERY_END, 0) => "MDXQuery",
+        (EVT_QUERY_END, 1) => "DMXQuery",
+        (EVT_QUERY_END, 2) => "SQLQuery",
+        (EVT_QUERY_END, 3) => "DAXQuery",
+        (EVT_DIRECT_QUERY_END, _) => "DirectQuery",
+        _ => "Query",
+    }
+    .to_string();
+
+    Some(AllQueriesEvent {
+        start_time: row.get("STARTTIME").cloned().unwrap_or_default(),
+        end_time: row.get("ENDTIME").cloned().unwrap_or_default(),
+        duration_ms: row
+            .get("DURATION")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        cpu_ms: row
+            .get("CPUTIME")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        event_class: if event_class_num == EVT_DIRECT_QUERY_END {
+            "DirectQueryEnd".to_string()
+        } else {
+            "QueryEnd".to_string()
+        },
+        event_subclass: subclass,
+        user: row
+            .get("NTUSERNAME")
+            .or_else(|| row.get("USERNAME"))
+            .cloned()
+            .unwrap_or_default(),
+        application: row.get("APPLICATIONNAME").cloned().unwrap_or_default(),
+        database_name: row.get("DATABASENAME").cloned().unwrap_or_default(),
+        session_id,
+        query_text,
+    })
 }
 
 fn parse_trace_row(row: &HashMap<String, String>) -> Option<RawTraceEvent> {
