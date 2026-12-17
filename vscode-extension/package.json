@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 12-Engine SQL, Fabric, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB",
   "description": "Pure-Rust 12-engine SQL Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC drivers, native Browser SSO, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/products/streamline-studio",
