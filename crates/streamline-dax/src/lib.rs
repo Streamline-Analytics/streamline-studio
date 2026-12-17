@@ -132,7 +132,7 @@ impl DaxEngine {
                 let tok = token
                     .ok_or_else(|| "Bearer token required for Power BI / Fabric XMLA.".to_string())?;
                 let started = Instant::now();
-                let is_dmv = dax.to_ascii_uppercase().contains("$SYSTEM.");
+                let is_dmv = is_dmv_statement(dax);
 
                 let ctx = resolve_pbi_context(
                     tok,
@@ -800,16 +800,36 @@ pub async fn resolve_pbi_context(
     })
 }
 
+fn is_dmv_statement(dax: &str) -> bool {
+    safety::strip_dax_comments_and_literals(dax)
+        .to_ascii_uppercase()
+        .contains("$SYSTEM.")
+}
+
 fn is_xmla_transport_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("xmla http 403")
         || lower.contains("xmla http 404")
         || lower.contains("xmla http 400")
         || lower.contains("xmla http 401")
+        || lower.contains("xmla http 500")
         || lower.contains("xmla https request failed")
         || lower.contains("could not resolve power bi xmla")
         || lower.contains("workspace discovery failed")
         || lower.contains("generateastoken failed")
         || lower.contains("clusterresolve failed")
         || lower.contains("not assigned to a fabric or power bi premium capacity")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_system_mentions_inside_dax_comments() {
+        assert!(!is_dmv_statement(
+            "-- Note: $SYSTEM.TMSCHEMA_MEASURES requires XMLA\nEVALUATE ROW(\"x\", 1)"
+        ));
+        assert!(is_dmv_statement("SELECT * FROM $SYSTEM.TMSCHEMA_MEASURES"));
+    }
 }

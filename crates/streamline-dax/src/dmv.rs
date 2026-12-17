@@ -340,7 +340,7 @@ pub fn script_model_object(schema: &ModelSchema, name: &str, kind: &str) -> Stri
             let expr = m.expression.trim();
             if expr.is_empty() {
                 out.push_str(
-                    "-- Note: Measure DAX expression requires XMLA ($SYSTEM.TMSCHEMA_MEASURES); Power BI REST INFO.VIEW.MEASURES() omits expressions.\n",
+                    "-- Note: Measure DAX expression requires XMLA metadata access; Power BI REST INFO.VIEW.MEASURES() omits expressions.\n",
                 );
                 out.push_str(&format!(
                     "EVALUATE\n    ROW(\"{}\", [{}])\n",

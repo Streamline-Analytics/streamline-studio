@@ -425,7 +425,15 @@ impl XmlaHttpClient {
             .header("User-Agent", "StreamlineStudio-XMLA/1.0");
 
         if let Some(ref srv) = self.xmla_server {
-            req = req.header("x-ms-xmlaserver", srv);
+            req = req
+                .header("x-ms-xmlaserver", srv)
+                .header("x-ms-xmlaclienttraits", "1")
+                .header("x-ms-xmladedicatedconnection", "0")
+                .header("x-ms-xmlacaps-negotiation-flags", "0,0,0,0,0")
+                .header("x-ms-request-registration-id", uuid::Uuid::new_v4().to_string())
+                .header("x-ms-accepts-continuations", "0")
+                .header("x-ms-round-trip-id", "0")
+                .header("x-ms-parent-activity-id", uuid::Uuid::new_v4().to_string());
         }
 
         let resp = req
@@ -436,17 +444,18 @@ impl XmlaHttpClient {
 
         let status = resp.status();
         let bytes = read_bounded_http_body(resp, MAX_XMLA_RESPONSE_BYTES).await?;
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let raw_body = String::from_utf8_lossy(&bytes);
+        let body = raw_body.trim_start_matches('\u{feff}');
 
         // SOAP Faults often come back with HTTP 500 — parse XML first so we surface the real DAX error!
         if body.trim_start().starts_with('<') {
-            let parsed = parse_xmla_soap_response(&body, max_rows)?;
+            let parsed = parse_xmla_soap_response(body, max_rows)?;
             if !status.is_success() && parsed.fault.is_none() {
                 return Err(format!(
                     "XMLA HTTP {} from '{}': {}",
                     status.as_u16(),
                     self.endpoint_url,
-                    truncate_snippet(&body, 400)
+                    truncate_snippet(body, 400)
                 ));
             }
             return Ok(parsed);
@@ -454,9 +463,9 @@ impl XmlaHttpClient {
 
         if status.as_u16() == 401 {
             return Err(format!(
-                "XMLA HTTP 401 from '{}': {} (Tip: Fabric XMLA requires Entra Browser SSO Power BI client or Service Principal token; Azure CLI user tokens are restricted on pbidedicated XMLA).",
+                "XMLA HTTP 401 from '{}': {} (Tip: Fabric XMLA requires Entra Browser SSO or Service Principal token; Azure CLI user tokens may be restricted on some capacities).",
                 self.endpoint_url,
-                truncate_snippet(&body, 260)
+                truncate_snippet(body, 260)
             ));
         }
 
@@ -465,13 +474,13 @@ impl XmlaHttpClient {
                 "XMLA HTTP {} from '{}': {}",
                 status.as_u16(),
                 self.endpoint_url,
-                truncate_snippet(&body, 400)
+                truncate_snippet(body, 400)
             ));
         }
 
         Err(format!(
             "Unexpected non-XML response from XMLA endpoint: {}",
-            truncate_snippet(&body, 200)
+            truncate_snippet(body, 200)
         ))
     }
 }
