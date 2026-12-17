@@ -149,17 +149,15 @@ fn validate_endpoint_url(raw: &str, allow_private_http: bool) -> Result<String, 
 
 /// Strictly classifies whether a SQL script is read-only (safe for auto dry-run / read-only execution).
 /// Strips comments and single-quoted string literals before checking tokens.
+/// Allows semicolon-separated multi-SELECT batches only when EVERY statement individually passes
+/// the read-only allowlist and forbidden-keyword checks (up to 20 statements; standalone GO blocked).
 pub fn is_read_only_sql(sql: &str) -> bool {
     let stripped = strip_comments_and_strings(sql);
-    let trimmed = stripped.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
+    if stripped.trim().is_empty() {
         return false;
     }
 
-    // Reject multi-statement batches separated by semicolons or standalone T-SQL GO batch separators
-    if trimmed.contains(';') {
-        return false;
-    }
+    // Reject standalone T-SQL GO batch separators
     if stripped.lines().any(|line| {
         let t = line.trim();
         t.eq_ignore_ascii_case("GO")
@@ -171,22 +169,6 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         return false;
     }
 
-    let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .collect();
-
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    if !matches!(
-        first.as_str(),
-        "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC"
-    ) {
-        return false;
-    }
-
     const FORBIDDEN: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE",
         "EXEC", "EXECUTE", "KILL", "GRANT", "REVOKE", "COPY", "UNLOAD", "PUT", "CALL",
@@ -195,13 +177,40 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         "SET", "USE", "DBCC", "SHUTDOWN", "RECONFIGURE", "BACKUP", "RESTORE",
         "OPENROWSET", "BULK", "WAITFOR",
     ];
-    // Block `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE ...)` since ANALYZE executes the query
-    if first == "EXPLAIN" && tokens.iter().any(|t| t == "ANALYZE") {
+
+    let statements: Vec<&str> = stripped
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if statements.is_empty() || statements.len() > 20 {
         return false;
     }
-    for tok in &tokens {
-        if FORBIDDEN.contains(&tok.as_str()) {
+
+    for stmt in statements {
+        let tokens: Vec<String> = stmt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
+
+        let Some(first) = tokens.first() else {
             return false;
+        };
+        if !matches!(
+            first.as_str(),
+            "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC"
+        ) {
+            return false;
+        }
+        // Block `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE ...)` since ANALYZE executes the query
+        if first == "EXPLAIN" && tokens.iter().any(|t| t == "ANALYZE") {
+            return false;
+        }
+        for tok in &tokens {
+            if FORBIDDEN.contains(&tok.as_str()) {
+                return false;
+            }
         }
     }
     true
@@ -640,6 +649,10 @@ mod tests {
         assert!(!is_read_only_sql("PRAGMA table_info('users')"));
         assert!(!is_read_only_sql("DO $$ BEGIN DELETE FROM users; END $$"));
         assert!(is_read_only_sql("SELECT '🎉 café — test' AS label"));
+        assert!(is_read_only_sql("SELECT COUNT(*) FROM a; SELECT COUNT(*) FROM b; WITH c AS (SELECT 1) SELECT * FROM c;"));
+        assert!(!is_read_only_sql("SELECT 1; EXEC sp_who2"));
+        assert!(!is_read_only_sql("SELECT 1; SELECT * INTO dbo.tmp FROM dbo.orders"));
+        assert!(!is_read_only_sql("SELECT 1; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"));
     }
 
     #[test]
