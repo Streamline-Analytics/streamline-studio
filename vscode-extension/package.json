@@ -5,7 +5,7 @@
   "version": "0.6.6",
   "publisher": "streamline-analytics",
   "license": "MIT",
-  "homepage": "https://www.streamlineanalytics.ai/products/streamline-studio",
+  "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
   "repository": {
     "type": "git",
     "url": "https://github.com/Streamline-Analytics/streamline-studio.git"
