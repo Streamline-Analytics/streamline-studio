@@ -13,20 +13,28 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Microsoft's official first-party public client ID supporting `http://localhost:<port>`
-/// loopback redirects with `response_mode=query` + PKCE on all Entra ID tenants without requiring
-/// custom app registration.
+/// Microsoft's official first-party public client IDs supporting `http://localhost:<port>`
+/// loopback redirects with PKCE on all Entra ID tenants without requiring custom app registration.
+/// - `ENTRA_PUBLIC_CLIENT_ID` (Azure CLI): Fabric SQL / Azure SQL / Databricks
+/// - `ENTRA_POWERBI_CLIENT_ID` (Power BI PowerShell): Power BI / Fabric XMLA endpoints (`pbidedicated`)
+///   with full Power BI delegated scopes (`Dataset.ReadWrite.All`, `Workspace.ReadWrite.All`, etc.)
+///   so strict enterprise Fabric capacities never reject XMLA with HTTP 401.
 const ENTRA_PUBLIC_CLIENT_ID: &str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
+const ENTRA_POWERBI_CLIENT_ID: &str = "23d8f6bd-1eb0-4cc2-a08c-7bf525c67bcd";
 
 pub const SCOPE_SQL: &str = "https://database.windows.net//.default offline_access";
 pub const SCOPE_DATABRICKS: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default offline_access";
 pub const SCOPE_POWERBI: &str = "https://analysis.windows.net/powerbi/api/.default offline_access";
 pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
-pub const TAG_POWERBI: &str = "entra_refresh_powerbi";
+pub const TAG_POWERBI: &str = "entra_refresh_powerbi_v2";
 
-fn client_id_for_tag(_resource_tag: &str) -> &'static str {
-    ENTRA_PUBLIC_CLIENT_ID
+fn client_id_for_tag(resource_tag: &str) -> &'static str {
+    if resource_tag == TAG_POWERBI {
+        ENTRA_POWERBI_CLIENT_ID
+    } else {
+        ENTRA_PUBLIC_CLIENT_ID
+    }
 }
 
 static ACCESS_TOKEN_CACHE: Lazy<Mutex<HashMap<(String, String), (String, Instant)>>> =
@@ -201,33 +209,67 @@ pub async fn interactive_sign_in(
 
     open_system_browser(auth_url.as_str())?;
 
-    // Wait up to 3 minutes for the user to finish MFA in their browser
-    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .map_err(|_| "Microsoft Entra ID browser sign-in timed out after 3 minutes.".to_string())?
-        .map_err(|e| format!("SSO callback accept failed: {}", e))?;
+    // Wait up to 3 minutes for the user to finish MFA in their browser.
+    // Loop to ignore spurious browser requests (e.g. `/favicon.ico`) and accept both
+    // `GET ?code=...` (`query`) and `POST` form bodies (`form_post`).
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (mut sock, raw_req) = loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| "Microsoft Entra ID browser sign-in timed out after 3 minutes.".to_string())?;
+        let (mut s, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| "Microsoft Entra ID browser sign-in timed out after 3 minutes.".to_string())?
+            .map_err(|e| format!("SSO callback accept failed: {}", e))?;
 
-    let mut buf = vec![0u8; 16 * 1024];
-    let n = sock.read(&mut buf).await.unwrap_or(0);
-    let req_line = String::from_utf8_lossy(&buf[..n])
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let req_target = req_line.split_whitespace().nth(1).unwrap_or("/");
-    let parsed_cb = url::Url::parse(&format!("http://localhost{}", req_target))
-        .map_err(|e| format!("Malformed SSO callback URL: {}", e))?;
+        let mut buf = vec![0u8; 32 * 1024];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+        let first_line = req_str.lines().next().unwrap_or("");
+        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+        if target.starts_with("/favicon.ico") {
+            let _ = s
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+        break (s, req_str);
+    };
+
+    let first_line = raw_req.lines().next().unwrap_or("");
+    let method = first_line.split_whitespace().next().unwrap_or("GET");
+    let req_target = first_line.split_whitespace().nth(1).unwrap_or("/");
 
     let mut code: Option<String> = None;
     let mut returned_state: Option<String> = None;
     let mut err_msg: Option<String> = None;
-    for (k, v) in parsed_cb.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => returned_state = Some(v.into_owned()),
-            "error_description" => err_msg = Some(v.into_owned()),
-            "error" if err_msg.is_none() => err_msg = Some(v.into_owned()),
-            _ => {}
+
+    if method.eq_ignore_ascii_case("POST") {
+        let body = raw_req
+            .split_once("\r\n\r\n")
+            .or_else(|| raw_req.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => returned_state = Some(v.into_owned()),
+                "error_description" => err_msg = Some(v.into_owned()),
+                "error" if err_msg.is_none() => err_msg = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+    } else {
+        let parsed_cb = url::Url::parse(&format!("http://localhost{}", req_target))
+            .map_err(|e| format!("Malformed SSO callback URL: {}", e))?;
+        for (k, v) in parsed_cb.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => returned_state = Some(v.into_owned()),
+                "error_description" => err_msg = Some(v.into_owned()),
+                "error" if err_msg.is_none() => err_msg = Some(v.into_owned()),
+                _ => {}
+            }
         }
     }
 
