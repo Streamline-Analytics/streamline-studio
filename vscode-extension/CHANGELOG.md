@@ -2,6 +2,13 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 0.6.7
+
+### Security & Polish
+- **Security Dependency Update:** Upgraded `zip` crate to `>= 9.0.5` (`9.9.0`) in `streamline-dax`, resolving all 6 GitHub Dependabot advisories (`0` open alerts) and eliminating duplicate crate versions.
+- **Marketplace Homepage Link:** Updated extension `homepage` URL directly to `https://www.streamlineanalytics.ai/streamline-studio`.
+- **Signed Windows Releases:** Full Microsoft Azure Artifact Signing (`SL Analytics Pty Ltd`) across Windows `x64` and `ARM64` installers, Portable ZIPs, CLI/MCP, and VSIX bundles.
+
 ## 0.6.6
 
 ### Full Pure-Rust Fabric / Power BI Premium XMLA, Live Server Timings & Cross-Platform Updater
