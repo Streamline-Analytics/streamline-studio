@@ -25,7 +25,9 @@ static SCHEMA_CACHE: Lazy<Mutex<SchemaCacheMap>> = Lazy::new(|| Mutex::new(HashM
 pub fn fetch_powerbi_azure_cli_token() -> Result<String, String> {
     if let Ok(guard) = PBI_AZ_TOKEN_CACHE.lock() {
         if let Some((ref tok, fetched)) = *guard {
-            if fetched.elapsed() < Duration::from_secs(40 * 60) {
+            if fetched.elapsed() < Duration::from_secs(40 * 60)
+                && !crate::mssql::jwt_expires_within(tok, 180)
+            {
                 return Ok(tok.clone());
             }
         }

@@ -1,9 +1,10 @@
 //! Pure-Rust async TDS 7.4 client for SQL Server, Azure SQL, and Microsoft Fabric Lakehouse / Warehouse.
 
+use base64::Engine as _;
 use crate::models::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, TokenRow};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -12,12 +13,40 @@ type TdsClient = Client<Compat<TcpStream>>;
 
 static AZ_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
+/// Inspect an unverified JWT payload's `exp` claim to detect expired or soon-expiring
+/// cached access tokens (e.g. when `az account get-access-token` returned an already-aged token).
+pub(crate) fn jwt_expires_within(token: &str, margin_secs: u64) -> bool {
+    let mut parts = token.split('.');
+    let _hdr = parts.next();
+    let payload_b64 = match parts.next() {
+        Some(p) if !p.is_empty() => p,
+        _ => return false,
+    };
+    let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let exp = match val.get("exp").and_then(|v| v.as_u64()) {
+        Some(e) => e,
+        None => return false,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_add(margin_secs) >= exp
+}
+
 /// Fetch an Entra ID access token for `https://database.windows.net/` via Azure CLI,
-/// cached in memory for 40 minutes so repeated queries stay instant.
+/// cached in memory until 3 minutes before the JWT's actual `exp` (capped at 40 minutes).
 pub fn fetch_azure_cli_token() -> Result<String, String> {
     if let Ok(guard) = AZ_TOKEN_CACHE.lock() {
         if let Some((ref tok, fetched)) = *guard {
-            if fetched.elapsed() < Duration::from_secs(40 * 60) {
+            if fetched.elapsed() < Duration::from_secs(40 * 60) && !jwt_expires_within(tok, 180) {
                 return Ok(tok.clone());
             }
         }
@@ -72,6 +101,44 @@ pub fn clear_azure_token_cache() {
     }
 }
 
+async fn build_tds_auth(profile: &ConnectionProfile) -> Result<AuthMethod, String> {
+    match profile.auth_mode {
+        AuthMode::EntraSso => {
+            let token = crate::entra_sso::get_access_token(
+                &profile.id,
+                &profile.tenant_id,
+                &profile.username,
+                crate::entra_sso::SCOPE_SQL,
+                crate::entra_sso::TAG_SQL,
+            )
+            .await?;
+            Ok(AuthMethod::AADToken(token))
+        }
+        AuthMode::AzureCli => {
+            let token = tokio::task::spawn_blocking(fetch_azure_cli_token)
+                .await
+                .map_err(|e| format!("Token task failed: {}", e))??;
+            Ok(AuthMethod::AADToken(token))
+        }
+        AuthMode::AccessToken => {
+            if profile.access_token.trim().is_empty() {
+                return Err("Entra ID access token is empty".to_string());
+            }
+            Ok(AuthMethod::AADToken(profile.access_token.trim().to_string()))
+        }
+        AuthMode::SqlAuth => Ok(AuthMethod::sql_server(
+            profile.username.trim(),
+            &profile.password,
+        )),
+        _ => Err("Invalid authentication mode for SQL Server / Fabric".to_string()),
+    }
+}
+
+fn is_tds_token_auth_error(err: &tiberius::error::Error) -> bool {
+    let s = err.to_string();
+    s.contains("18456") || s.to_ascii_lowercase().contains("authentication failed")
+}
+
 async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> Result<TdsClient, String> {
     let base_host = profile.host.trim();
     if base_host.is_empty() {
@@ -83,92 +150,86 @@ async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> 
         .unwrap_or(profile.database.trim())
         .to_string();
 
-    let auth = match profile.auth_mode {
-        AuthMode::EntraSso => {
-            let token = crate::entra_sso::get_access_token(
-                &profile.id,
-                &profile.tenant_id,
-                &profile.username,
-                crate::entra_sso::SCOPE_SQL,
-                crate::entra_sso::TAG_SQL,
-            )
-            .await?;
-            AuthMethod::AADToken(token)
-        }
-        AuthMode::AzureCli => {
-            let token = tokio::task::spawn_blocking(fetch_azure_cli_token)
+    let can_refresh_token = matches!(profile.auth_mode, AuthMode::EntraSso | AuthMode::AzureCli);
+
+    for auth_attempt in 0..2 {
+        let auth = build_tds_auth(profile).await?;
+        let mut cur_host = base_host.to_string();
+        let mut cur_port = base_port;
+        let mut allow_unencrypted_fallback = false;
+        let mut retry_with_fresh_token = false;
+
+        // Follow up to 3 TDS Routing redirects (used by Microsoft Fabric Lakehouse / DW & Azure SQL Gateways)
+        for attempt in 0..5 {
+            let mut config = Config::new();
+            // Fabric routing strings look like `node.pbidedicated.windows.net\INSTANCE-dw`.
+            // TCP connects to the hostname before `\`, while LOGIN7.ServerName preserves the full routed string.
+            let tcp_host = cur_host.split('\\').next().unwrap_or(&cur_host).trim();
+            config.host(&cur_host);
+            config.port(cur_port);
+            config.application_name("Streamline Studio");
+            if !db.is_empty() {
+                config.database(&db);
+            }
+            if allow_unencrypted_fallback {
+                config.encryption(EncryptionLevel::NotSupported);
+            } else {
+                config.encryption(EncryptionLevel::Required);
+            }
+            // Only bypass cert hostname match for post-routing Fabric `host\instance` redirects;
+            // initial connection always strictly verifies TLS unless explicitly opted in.
+            if profile.trust_server_certificate || (attempt > 0 && cur_host.contains('\\')) {
+                config.trust_cert();
+            }
+            config.authentication(auth.clone());
+
+            let addr = format!("{}:{}", tcp_host, cur_port);
+            let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(&addr))
                 .await
-                .map_err(|e| format!("Token task failed: {}", e))??;
-            AuthMethod::AADToken(token)
-        }
-        AuthMode::AccessToken => {
-            if profile.access_token.trim().is_empty() {
-                return Err("Entra ID access token is empty".to_string());
+                .map_err(|_| format!("TCP connection to {} timed out after 20s", addr))?
+                .map_err(|e| format!("TCP connect to {} failed: {}", addr, e))?;
+            tcp.set_nodelay(true).ok();
+
+            match Client::connect(config, tcp.compat_write()).await {
+                Ok(client) => return Ok(client),
+                Err(tiberius::error::Error::Routing { host, port }) => {
+                    cur_host = host;
+                    cur_port = port;
+                    continue;
+                }
+                Err(e)
+                    if !allow_unencrypted_fallback
+                        && profile.engine == EngineKind::SqlServer
+                        && profile.trust_server_certificate
+                        && e.to_string().contains("TLS") =>
+                {
+                    // Local/on-prem SQL Server instances with legacy self-signed certs can be rejected by macOS Security.framework.
+                    // When the user explicitly opted into TrustServerCertificate on SQL Server, retry with EncryptionLevel::NotSupported.
+                    allow_unencrypted_fallback = true;
+                    continue;
+                }
+                Err(e) if auth_attempt == 0 && can_refresh_token && is_tds_token_auth_error(&e) => {
+                    // Token may have been rejected (SQL Error 18456) because an MSAL/cached token expired
+                    // or was revoked. Clear the in-memory cache and retry once with a fresh token.
+                    match profile.auth_mode {
+                        AuthMode::AzureCli => clear_azure_token_cache(),
+                        AuthMode::EntraSso => crate::entra_sso::clear_cached_token(&profile.id),
+                        _ => {}
+                    }
+                    retry_with_fresh_token = true;
+                    break;
+                }
+                Err(e) => return Err(format!("TDS login to {} failed: {}", tcp_host, e)),
             }
-            AuthMethod::AADToken(profile.access_token.trim().to_string())
         }
-        AuthMode::SqlAuth => AuthMethod::sql_server(profile.username.trim(), &profile.password),
-        _ => return Err("Invalid authentication mode for SQL Server / Fabric".to_string()),
-    };
 
-    let mut cur_host = base_host.to_string();
-    let mut cur_port = base_port;
-    let mut allow_unencrypted_fallback = false;
-
-    // Follow up to 3 TDS Routing redirects (used by Microsoft Fabric Lakehouse / DW & Azure SQL Gateways)
-    for attempt in 0..5 {
-        let mut config = Config::new();
-        // Fabric routing strings look like `node.pbidedicated.windows.net\INSTANCE-dw`.
-        // TCP connects to the hostname before `\`, while LOGIN7.ServerName preserves the full routed string.
-        let tcp_host = cur_host.split('\\').next().unwrap_or(&cur_host).trim();
-        config.host(&cur_host);
-        config.port(cur_port);
-        config.application_name("Streamline Studio");
-        if !db.is_empty() {
-            config.database(&db);
+        if retry_with_fresh_token {
+            continue;
         }
-        if allow_unencrypted_fallback {
-            config.encryption(EncryptionLevel::NotSupported);
-        } else {
-            config.encryption(EncryptionLevel::Required);
-        }
-        // Only bypass cert hostname match for post-routing Fabric `host\instance` redirects;
-        // initial connection always strictly verifies TLS unless explicitly opted in.
-        if profile.trust_server_certificate || (attempt > 0 && cur_host.contains('\\')) {
-            config.trust_cert();
-        }
-        config.authentication(auth.clone());
-
-        let addr = format!("{}:{}", tcp_host, cur_port);
-        let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(&addr))
-            .await
-            .map_err(|_| format!("TCP connection to {} timed out after 20s", addr))?
-            .map_err(|e| format!("TCP connect to {} failed: {}", addr, e))?;
-        tcp.set_nodelay(true).ok();
-
-        match Client::connect(config, tcp.compat_write()).await {
-            Ok(client) => return Ok(client),
-            Err(tiberius::error::Error::Routing { host, port }) => {
-                cur_host = host;
-                cur_port = port;
-                continue;
-            }
-            Err(e)
-                if !allow_unencrypted_fallback
-                    && profile.engine == EngineKind::SqlServer
-                    && profile.trust_server_certificate
-                    && e.to_string().contains("TLS") =>
-            {
-                // Local/on-prem SQL Server instances with legacy self-signed certs can be rejected by macOS Security.framework.
-                // When the user explicitly opted into TrustServerCertificate on SQL Server, retry with EncryptionLevel::NotSupported.
-                allow_unencrypted_fallback = true;
-                continue;
-            }
-            Err(e) => return Err(format!("TDS login to {} failed: {}", tcp_host, e)),
-        }
+        return Err(format!("Too many TDS routing redirects connecting to {}", base_host));
     }
 
-    Err(format!("Too many TDS routing redirects connecting to {}", base_host))
+    Err(format!("TDS login to {} failed after refreshing Entra ID token", base_host))
 }
 
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
