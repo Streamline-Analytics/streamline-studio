@@ -110,6 +110,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
   public static readonly viewType = "streamline.resultsView";
 
   private bottomView: vscode.WebviewView | null = null;
+  private bottomViewWaiters: Array<() => void> = [];
   private sidePanel: vscode.WebviewPanel | null = null;
   private perEditor = new Map<string, StoredResult>();
   private bottomResult: StoredResult | null = null;
@@ -117,8 +118,29 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
 
+  private waitForBottomView(timeoutMs: number): Promise<boolean> {
+    if (this.bottomView) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        this.bottomViewWaiters = this.bottomViewWaiters.filter((fn) => fn !== onReady);
+        done(Boolean(this.bottomView));
+      }, timeoutMs);
+      const onReady = () => done(true);
+      this.bottomViewWaiters.push(onReady);
+    });
+  }
+
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.bottomView = webviewView;
+    const waiters = this.bottomViewWaiters.splice(0);
+    for (const notify of waiters) notify();
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [],
@@ -181,6 +203,8 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     this.bottomResult = entry;
     if (!this.bottomView) {
       await vscode.commands.executeCommand("streamline.resultsView.focus");
+      // VS Code / Cursor invokes resolveWebviewView asynchronously after focus returns.
+      await this.waitForBottomView(1500);
     } else {
       this.bottomView.show(true);
     }
@@ -228,9 +252,11 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       if (msg.type === "dockBottom" && active) {
         this.bottomResult = active;
         await vscode.commands.executeCommand("streamline.resultsView.focus");
+        await this.waitForBottomView(1500);
         if (this.bottomView) {
           this.bottomView.description = active.title;
           this.bottomView.webview.html = this.buildHtml(active.title, active.payload, true);
+          this.sidePanel?.dispose();
         }
         return;
       }
