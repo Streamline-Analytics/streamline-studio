@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
   "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC/AdomdClient, native Browser SSO, Power BI XMLA/VertiPaq Analyzer (.vpax)/Server Timings, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",

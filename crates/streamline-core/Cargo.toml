@@ -1,6 +1,6 @@
 [package]
 name = "streamline-core"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "Pure-Rust 13-engine SQL & DAX core, Power BI VertiPaq/XMLA, native Browser SSO, Execution Plan parser, Export/Import & BYOK AI Copilot for Streamline Studio"
 license = "MIT"

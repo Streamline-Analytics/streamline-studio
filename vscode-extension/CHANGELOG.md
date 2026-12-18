@@ -2,6 +2,13 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 0.7.1
+
+### VS Code / Cursor / Antigravity UX Polish
+- **Bottom Panel First-Query Fix:** Waits for the bottom `Streamline Results` webview to resolve on the first query instead of opening a duplicate right-hand side tab (and cleanly disposes the side tab when clicking **Dock Bottom**).
+- **Dedicated Auto-Focused DAX `Query Plan` Tab:** Clicking the **Query Plan** CodeLens now opens directly to a dedicated top-level **Query Plan** tab displaying both Physical and Logical DAX Query Plans (while **Server Timings** auto-focuses the Server Timings tab).
+- **Compact Tab Titles & Scratch Filenames:** Caps webview tab titles (`Benchmark:`, `VertiPaq:`, `All Queries:`, `VPAX:`, `Streamline:`) to 28 characters with ellipsis and shortens generated `.dax`/`.sql` scratch filenames so the `×` close button always stays visible without horizontal scrolling.
+
 ## 0.7.0
 
 ### Full Pure-Rust DAX Studio Parity
