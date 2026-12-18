@@ -4,6 +4,12 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { PlanOperator, QueryResultPayload, ResultSetGrid, StreamlineRpcClient } from "./rpcClient";
 
+function shortTabTitle(prefix: string, label: string, maxLen = 28): string {
+  const clean = (label || "").replace(/\.[^./\\]+$/, "").trim();
+  const full = clean ? `${prefix}: ${clean}` : prefix;
+  return full.length > maxLen ? `${full.slice(0, maxLen - 1)}…` : full;
+}
+
 function escapeHtml(val: unknown): string {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -222,7 +228,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     if (!this.sidePanel) {
       this.sidePanel = vscode.window.createWebviewPanel(
         "streamline.results",
-        `Streamline: ${title}`,
+        shortTabTitle("Streamline", title),
         vscode.ViewColumn.Beside,
         { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
       );
@@ -232,7 +238,7 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
       });
       this.attachMessageHandler(this.sidePanel.webview, false);
     } else {
-      this.sidePanel.title = `Streamline: ${title}`;
+      this.sidePanel.title = shortTabTitle("Streamline", title);
       this.sidePanel.reveal(vscode.ViewColumn.Beside, true);
     }
     this.sidePanel.webview.html = this.buildHtml(title, payload, false);
@@ -380,9 +386,12 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     }));
 
     const nonce = crypto.randomBytes(16).toString("hex");
-    const hasDaxTimings = !!(payload.server_timings || payload.dax_plan);
+    const hasDaxPlan = !!(payload.dax_plan?.raw_physical || payload.dax_plan?.raw_logical);
+    const hasDaxTimings = !!(payload.server_timings || hasDaxPlan);
     const defaultTab =
-      hasDaxTimings && (payload.plan_mode === "actual" || grids.length === 0)
+      hasDaxPlan && payload.plan_mode === "estimated"
+        ? "daxplan"
+        : hasDaxTimings && (payload.plan_mode === "actual" || payload.plan_mode === "estimated" || grids.length === 0)
         ? "timings"
         : hasPlan && grids.length === 0
         ? "plan"
@@ -490,11 +499,16 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
         : ""
     }
     ${
+      hasDaxPlan
+        ? `<button class="tab${defaultTab === "daxplan" ? " active" : ""}" data-tab="daxplan">Query Plan</button>`
+        : ""
+    }
+    ${
       hasDaxTimings
         ? `<button class="tab${defaultTab === "timings" ? " active" : ""}" data-tab="timings">Server Timings${
             payload.server_timings
               ? ` (${payload.server_timings.total_ms}ms · FE ${payload.server_timings.fe_ms}ms / SE ${payload.server_timings.se_ms}ms)`
-              : " & Query Plan"
+              : ""
           }</button>`
         : ""
     }
@@ -506,6 +520,22 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     <table><thead id="gridHead"></thead><tbody id="gridBody"></tbody></table>
   </div>
   <div id="pane-plan" class="pane${defaultTab === "plan" ? " active" : ""}">${planHtml}</div>
+  ${
+    hasDaxPlan
+      ? `<div id="pane-daxplan" class="pane${defaultTab === "daxplan" ? " active" : ""}">
+          ${
+            payload.dax_plan?.raw_physical
+              ? `<div class="dax-plan-sec"><h4>Physical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.raw_physical)}</pre></div>`
+              : ""
+          }
+          ${
+            payload.dax_plan?.raw_logical
+              ? `<div class="dax-plan-sec"><h4>Logical Query Plan</h4><pre class="dax-plan-pre">${escapeHtml(payload.dax_plan.raw_logical)}</pre></div>`
+              : ""
+          }
+        </div>`
+      : ""
+  }
   ${
     hasDaxTimings
       ? `<div id="pane-timings" class="pane${defaultTab === "timings" ? " active" : ""}">
@@ -687,6 +717,9 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
           renderGrid();
         } else if (id === "plan") {
           document.getElementById("pane-plan").classList.add("active");
+        } else if (id === "daxplan") {
+          const dp = document.getElementById("pane-daxplan");
+          if (dp) dp.classList.add("active");
         } else if (id === "timings") {
           const tp = document.getElementById("pane-timings");
           if (tp) tp.classList.add("active");

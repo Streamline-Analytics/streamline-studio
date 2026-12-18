@@ -75,7 +75,8 @@ function sanitizeFileHint(hint: string): string {
   const cleaned = hint
     .replace(/[^a-zA-Z0-9_-]+/g, "_")
     .replace(/^_+|_+$/g, "")
-    .slice(0, 48);
+    .slice(0, 22)
+    .replace(/_+$/g, "");
   return cleaned || "query";
 }
 
@@ -86,17 +87,12 @@ function isQueryLang(langId: string): boolean {
 function createScratchSqlFile(hint: string, content: string, ext: "sql" | "dax" = "sql"): vscode.Uri {
   const dir = getScratchQueriesDir();
   const base = sanitizeFileHint(hint);
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(
-    now.getHours()
-  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 
   let filePath = "";
   let written = false;
   for (let i = 0; i < 10; i++) {
-    const rand = crypto.randomBytes(3).toString("hex");
-    filePath = path.join(dir, `${base}_${stamp}_${rand}.${ext}`);
+    const rand = crypto.randomBytes(2).toString("hex");
+    filePath = path.join(dir, `${base}_${rand}.${ext}`);
     try {
       fs.writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
       written = true;

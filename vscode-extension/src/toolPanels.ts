@@ -14,6 +14,12 @@ import {
   VertiPaqReport,
 } from "./rpcClient";
 
+function shortTabTitle(prefix: string, label: string, maxLen = 28): string {
+  const clean = (label || "").replace(/\.[^./\\]+$/, "").trim();
+  const full = clean ? `${prefix}: ${clean}` : prefix;
+  return full.length > maxLen ? `${full.slice(0, maxLen - 1)}…` : full;
+}
+
 function escapeHtml(val: unknown): string {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -67,7 +73,7 @@ function baseStyle(nonce: string, extraCss = ""): string {
 export function showProfilePanel(report: TableProfileReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.profiler",
-    `Profile: ${report.title}`,
+    shortTabTitle("Profile", report.title),
     vscode.ViewColumn.Beside,
     { enableScripts: false, localResourceRoots: [] }
   );
@@ -117,7 +123,7 @@ export function showProfilePanel(report: TableProfileReport): void {
 export function showLineagePanel(title: string, graph: ErGraph): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.lineage",
-    `Lineage: ${title}`,
+    shortTabTitle("Lineage", title),
     vscode.ViewColumn.Beside,
     { enableScripts: true, localResourceRoots: [] }
   );
@@ -209,7 +215,7 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
 export function showDiffPanel(title: string, report: DiffReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.diff",
-    `Diff: ${title}`,
+    shortTabTitle("Diff", title),
     vscode.ViewColumn.Beside,
     { enableScripts: true, localResourceRoots: [] }
   );
@@ -289,7 +295,7 @@ export async function showActivityPanel(
 ): Promise<void> {
   const panel = vscode.window.createWebviewPanel(
     "streamline.activity",
-    `Activity: ${conn.name}`,
+    shortTabTitle("Activity", conn.name),
     vscode.ViewColumn.Beside,
     { enableScripts: true, localResourceRoots: [] }
   );
@@ -408,7 +414,7 @@ export async function openVertiPaqPanel(
 ): Promise<void> {
   const panel = vscode.window.createWebviewPanel(
     "streamline.vertipaq",
-    `VertiPaq Analyzer: ${database || conn.database || conn.name}`,
+    shortTabTitle("VertiPaq", database || conn.database || conn.name),
     vscode.ViewColumn.Beside,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
@@ -587,7 +593,7 @@ export async function openVertiPaqPanel(
 export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxBenchmark",
-    `DAX Benchmark: ${rep.query_name}`,
+    shortTabTitle("Benchmark", rep.query_name),
     vscode.ViewColumn.Beside,
     { enableScripts: false, localResourceRoots: [] }
   );
@@ -620,7 +626,7 @@ export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
 export function openOfflineVpaxPanel(rep: VertiPaqReport, fileName: string): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.vpaxViewer",
-    `VPAX: ${rep.summary.model_name || fileName}`,
+    shortTabTitle("VPAX", rep.summary.model_name || fileName),
     vscode.ViewColumn.Beside,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
@@ -703,7 +709,7 @@ export function openAllQueriesPanel(
 ): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxAllQueries",
-    `All Queries Trace: ${modelName}`,
+    shortTabTitle("All Queries", modelName),
     vscode.ViewColumn.Beside,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
