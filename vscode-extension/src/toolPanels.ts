@@ -207,23 +207,39 @@ function svgPanZoomAssets(): { css: string; toolbarHtml: string; script: string 
         applyZoom(zoom * Math.exp(-delta * sens), e.clientX, e.clientY);
       }, { passive: false });
 
-      let panning = false, sx = 0, sy = 0, sl = 0, st = 0;
+      let panning = false, didDrag = false, sx = 0, sy = 0, sl = 0, st = 0;
+      window.__streamlineConsumeDrag = function () {
+        if (didDrag) {
+          didDrag = false;
+          return true;
+        }
+        return false;
+      };
       wrap.addEventListener("mousedown", (e) => {
         if (e.button !== 0 && e.button !== 1) return;
         panning = true;
+        didDrag = false;
         sx = e.clientX; sy = e.clientY;
         sl = wrap.scrollLeft; st = wrap.scrollTop;
         wrap.classList.add("is-panning");
       });
       window.addEventListener("mousemove", (e) => {
         if (!panning) return;
-        wrap.scrollLeft = sl - (e.clientX - sx);
-        wrap.scrollTop = st - (e.clientY - sy);
+        const dx = e.clientX - sx;
+        const dy = e.clientY - sy;
+        if (!didDrag && Math.hypot(dx, dy) > 4) {
+          didDrag = true;
+        }
+        wrap.scrollLeft = sl - dx;
+        wrap.scrollTop = st - dy;
       });
       window.addEventListener("mouseup", () => {
         if (!panning) return;
         panning = false;
         wrap.classList.remove("is-panning");
+        if (didDrag) {
+          setTimeout(() => { didDrag = false; }, 0);
+        }
       });
     })();
   `;
@@ -1473,7 +1489,7 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
         a.x < b.x
           ? `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`
           : `M ${x1} ${y1} C ${x1 + 28} ${y1}, ${x1 + 28} ${y2}, ${b.x + nodeW} ${y2}`;
-      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" d="${d}" fill="none" stroke="${isFk ? "#fbbf24" : "#38bdf8"}" stroke-width="${
+      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" data-edge-type="${escapeHtml(e.edge_type)}" d="${d}" fill="none" stroke="${isFk ? "#fbbf24" : "#38bdf8"}" stroke-width="${
         isFk ? "1.1" : "1.5"
       }"${isFk ? ` stroke-dasharray="4 3"` : ""} marker-end="${isFk ? "url(#e2e-vsc-fk)" : "url(#e2e-vsc-arr)"}" />`;
     })
@@ -1517,6 +1533,9 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
 }
 
 export interface E2ePanelActions {
+  hasSqlSources?: boolean;
+  attachedSqlDbs?: string[];
+  hasPbiConnection?: boolean;
   onOpenOrRun?: (node: E2eLineageGraph["nodes"][number], autoRun: boolean) => Promise<void>;
 }
 
@@ -1595,7 +1614,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .insp-code.no-wrap { white-space: pre; overflow-wrap: normal; }
        .insp-search { width: 100%; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); background: var(--vscode-input-background); color: var(--vscode-input-foreground); font-size: 11px; }
        .insp-cols { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
-       .insp-col-card { padding: 7px 9px; border-radius: 5px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); }
+       .insp-col-card { padding: 7px 9px; border-radius: 5px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); flex-shrink: 0; }
        .insp-col-card.is-clickable { cursor: pointer; }
        .insp-col-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
        .insp-col-name { font-family: var(--vscode-editor-font-family); font-size: 11.5px; font-weight: 700; word-break: break-word; }
@@ -1745,6 +1764,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         const outAdj = new Map();
         const inAdj = new Map();
         svgEdges.forEach((p) => {
+          if (p.getAttribute("data-edge-type") === "sql_fk") return;
           const f = p.getAttribute("data-from");
           const t = p.getAttribute("data-to");
           if (!f || !t) return;
@@ -1794,17 +1814,40 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
               stats.append(upCard, dnCard);
               inspector.appendChild(stats);
 
-              if (node.stage === "dax_measure" || node.stage === "sql_view" || node.stage === "sql_table") {
+              const hasSqlSources = ${JSON.stringify(actions?.hasSqlSources ?? Boolean(graph.sql_engine))};
+              const attachedSqlDbs = new Set(${JSON.stringify(actions?.attachedSqlDbs ?? [])});
+              const hasPbiConnection = ${JSON.stringify(actions?.hasPbiConnection ?? true)};
+              const nonSqlEngines = new Set([
+                "excel", "csv", "parquet", "json", "xml", "file", "folder",
+                "adls", "sharepoint", "odata", "web_api", "dataverse",
+                "salesforce", "enter_data", "pbip_report", "power_bi",
+              ]);
+              const nodeSubAfterDot = String(node.subtitle || "").includes(" · ")
+                ? String(node.subtitle || "").split(" · ").slice(1).join(" · ").trim()
+                : "";
+              const nodeDbHint = nodeSubAfterDot.split(".")[0]?.trim().toLowerCase() || "";
+              const dbMatched =
+                attachedSqlDbs.size === 0 || !nodeDbHint || attachedSqlDbs.has(nodeDbHint);
+              const isRunnableSql =
+                hasSqlSources &&
+                dbMatched &&
+                (node.stage === "sql_view" || node.stage === "sql_table") &&
+                !nonSqlEngines.has(String(node.engine || "").toLowerCase()) &&
+                !/\\(Cross-Workspace\\)/i.test(String(node.subtitle || ""));
+              const canRun = (node.stage === "dax_measure" && hasPbiConnection) || isRunnableSql;
+              if (canRun || (node.detail_code && node.detail_code.trim() && (node.stage === "dax_measure" || node.stage === "sql_view" || node.stage === "sql_table"))) {
                 const actRow = el("div", "insp-actions");
-                const runBtn = el(
-                  "button",
-                  "btn btn-run",
-                  node.stage === "dax_measure" ? "▶ Run DAX" : "▶ Preview Top 100"
-                );
-                runBtn.addEventListener("click", () => {
-                  vscode.postMessage({ type: "runNode", nodeId: node.id });
-                });
-                actRow.appendChild(runBtn);
+                if (canRun) {
+                  const runBtn = el(
+                    "button",
+                    "btn btn-run",
+                    node.stage === "dax_measure" ? "▶ Run DAX" : "▶ Preview Top 100"
+                  );
+                  runBtn.addEventListener("click", () => {
+                    vscode.postMessage({ type: "runNode", nodeId: node.id });
+                  });
+                  actRow.appendChild(runBtn);
+                }
                 if (node.detail_code && node.detail_code.trim()) {
                   const openBtn = el("button", "btn", node.stage === "dax_measure" ? "Open DAX" : "Open SQL");
                   openBtn.addEventListener("click", () => {
@@ -1997,6 +2040,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         svgNodes.forEach((n) => {
           n.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            if (window.__streamlineConsumeDrag && window.__streamlineConsumeDrag()) return;
             selectNode(n.getAttribute("data-id"), true);
           });
         });
@@ -2006,11 +2050,17 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
           });
         });
         const svgEl = document.querySelector(".svg-wrap svg");
-        if (svgEl) svgEl.addEventListener("click", () => selectNode(null, false));
+        if (svgEl) {
+          svgEl.addEventListener("click", () => {
+            if (window.__streamlineConsumeDrag && window.__streamlineConsumeDrag()) return;
+            selectNode(null, false);
+          });
+        }
 
         // Auto-select the focused node on open so its SQL/M/DAX & columns are visible right away
         const focusNode = allNodes.find((n) => n.role === "focus");
         if (focusNode) {
+          activeId = focusNode.id;
           renderInspector(focusNode);
         }
       })();

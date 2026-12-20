@@ -17,12 +17,18 @@ One pure-Rust **SQL & DAX Management Studio** extension covering **13 cloud & lo
 - **Define Measure + All Dependencies & Calculation Groups:** Right-click any measure to recursively script it with all transitive measure dependencies, and browse/script **Calculation Groups**, Calculated Columns, and Calculated Tables directly from Object Explorer.
 - **Server Timings & Query Plans:** Formula Engine (FE) vs. Storage Engine (SE) split, xmSQL scans with `CALLBACKDATAID` warnings, cache hits, and Physical / Logical Query Plans.
 - **VertiPaq Analyzer & Offline `.vpax` Viewer:** Right-click any Power BI connection or Semantic Model to inspect Table & Column memory, cardinality, encoding, Relationships, Referential Integrity violations, automated bloat diagnostics (`LocalDateTable_*`, bi-di joins, high-cardinality columns), export `.vpax`, or open existing `.vpax` archives offline (Streamline Studio, DAX Studio, and Bravo).
+- **End-to-End Cross-Stack Lineage:** Trace multi-warehouse Bronze → Silver → Gold SQL Lakehouses, Views, Power Query M / DirectLake partitions, DAX Measures across up to 24 Power BI workspaces (including `★ All in Folder`), and PBIP Report visuals/pages with interactive pan/zoom, click-to-spotlight, formatted SQL/M/DAX inspection, and `▶ Run DAX` / `▶ Preview Top 100`.
+- **Best Practice Analyzer (36 Rules), Measure Dependency Graph & Bulk Workspace Discovery:** Run 36-rule VertiPaq/DAX health audits, visualize measure dependency blast radius, compare before/after `.vpax` diffs, and bulk-connect all Power BI workspaces into Client Folders in one sign-in.
 - **Cold / Warm DAX Benchmarks:** Automated Cold (`<ClearCache>`) + Warm runs with Min / Median / P95 / Max latency and average FE / SE timings.
 
 ## Core SQL & AI Features
 
 - **Unified Object Explorer** in the Activity Bar across all 13 engines (Tables, Views, Measures, Stored Procedures, Functions, Columns & PKs).
 - **Visual Results & Execution Plans:** Interactive grid with **XLSX / CSV / Parquet** export plus cost-highlighted Execution Plan trees, Table Profiler, ER & View Lineage (Mermaid), Cross-Engine Schema/Data Diff, and Activity Monitor.
-- **Zero-API-Key AI Integration (9 Native LM Tools + 19 MCP Tools):** Registers native VS Code Language Model Tools (`streamline_list_connections`, `streamline_list_objects`, `streamline_list_columns`, `streamline_explain_query`, `streamline_execute_query`, `streamline_dax_vertipaq`, `streamline_dax_server_timings`, `streamline_dax_benchmark`, `streamline_dax_format`) and bundles the `streamline mcp` server (including 8 DAX Studio MCP tools) so Copilot, Cursor, Antigravity, Claude Code, and Codex work immediately.
+- **Zero-API-Key AI Integration (12 Native LM Tools + 22 MCP Tools):** Registers native VS Code Language Model Tools (`streamline_list_connections`, `streamline_list_objects`, `streamline_list_columns`, `streamline_explain_query`, `streamline_execute_query`, `streamline_dax_vertipaq`, `streamline_dax_server_timings`, `streamline_dax_benchmark`, `streamline_dax_format`, `streamline_dax_bpa`, `streamline_dax_measure_lineage`, `streamline_dax_e2e_lineage`) and bundles the `streamline mcp` server so Copilot, Cursor, Antigravity, Claude Code, and Codex work immediately.
 - **Real Scratch Files for Coding Agents:** Generated `.sql` and `.dax` tabs are backed by real files in `~/.streamline-studio/queries/` so AI coding agents can edit them directly.
 - **Shared Connections & OS Keychain Auth:** Shares saved connections, BYOK AI config, and OS Keychain SSO tokens with Streamline Studio Desktop and CLI.
+
+## License & Trademarks
+
+Source code is licensed under the **Microsoft Public License (Ms-PL)** (see [LICENSE](LICENSE)). The **Streamline Studio** and **Streamline Analytics** names, logos, and icons are **All Rights Reserved** and are not licensed for reuse in forks or modified distributions.

@@ -95,6 +95,7 @@ cargo build --release -p streamline-cli
 npx tauri build --bundles app     # Native macOS Streamline Studio.app
 ```
 
-## License
+## License & Trademarks
 
-MIT — see [LICENSE](LICENSE).
+- **Source Code:** [Microsoft Public License (Ms-PL)](LICENSE) — includes an explicit **No Trademark License** clause (Section 3(A)).
+- **Brand, Name & Logo Rights:** The **Streamline Studio** and **Streamline Analytics** names, logos, and icons are **All Rights Reserved** and are not licensed for reuse in forks or modified distributions — see [TRADEMARKS.md](TRADEMARKS.md).

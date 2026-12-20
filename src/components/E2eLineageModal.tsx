@@ -388,9 +388,9 @@ export const E2eLineageModal: React.FC<Props> = ({
     [sqlConns, draftSqlConnId]
   );
 
-  // Race-safe database list loading for Power BI connection
+  // Race-safe database list loading for Power BI connection (skip in offline PBIP/TMDL mode)
   useEffect(() => {
-    if (!selectedPbiConn) {
+    if (tmdlPath || !selectedPbiConn) {
       setPbiDbs([]);
       return;
     }
@@ -407,11 +407,11 @@ export const E2eLineageModal: React.FC<Props> = ({
     return () => {
       active = false;
     };
-  }, [selectedPbiConn?.id]);
+  }, [selectedPbiConn?.id, tmdlPath]);
 
-  // Race-safe database list loading for draft SQL workspace picker
+  // Race-safe database list loading for draft SQL workspace picker (only when user opens "+ Add SQL")
   useEffect(() => {
-    if (!draftSqlConn) {
+    if (!showAddSqlPicker || !draftSqlConn) {
       setDraftSqlDbs([]);
       setDraftSqlDb("");
       return;
@@ -442,7 +442,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     return () => {
       active = false;
     };
-  }, [draftSqlConn?.id]);
+  }, [draftSqlConn?.id, showAddSqlPicker]);
 
   const runTrace = async (opts?: {
     overrideTmdl?: string | null;
@@ -846,11 +846,14 @@ export const E2eLineageModal: React.FC<Props> = ({
       } else if (parts.length === 1) {
         tableName = parts[0];
       }
-      if (node.id.startsWith("measure:")) {
-        const segs = node.id.split(":");
-        if (segs.length >= 3 && segs[1]) {
-          targetModel = segs[1];
-        }
+      const suffix = `:${rawName}`;
+      if (
+        parts.length < 2 &&
+        node.id.startsWith("measure:") &&
+        node.id.endsWith(suffix) &&
+        node.id.length > "measure:".length + suffix.length
+      ) {
+        targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
       }
       // In multi-workspace mode, targetModel is namespaced as "<WorkspaceName> / <ModelName>"
       let targetPbiConn: ConnectionProfile | null = selectedPbiConn;
@@ -884,16 +887,19 @@ export const E2eLineageModal: React.FC<Props> = ({
       const subAfterDot = (node.subtitle || "").includes(" · ")
         ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
         : "";
-      const subParts = subAfterDot.split(".");
+      const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+      const subParts = cleanedSub.split(".");
       const dbHint = subParts[0]?.trim() || "";
-      const schemaHint = subParts[1]?.trim() || "";
-      const matchedSrc =
-        sqlSources.find(
-          (s) => dbHint && (s.database || s.profile.database || "").toLowerCase() === dbHint.toLowerCase()
-        ) || sqlSources[0];
+      const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+      const matchedSrc = dbHint
+        ? sqlSources.find(
+            (s) => (s.database || s.profile.database || s.profile.name || "").toLowerCase() === dbHint.toLowerCase()
+          )
+        : sqlSources[0];
       const targetConn = matchedSrc?.profile ?? null;
       const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
       const cleanName = node.label.trim();
+      const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
       const sqlText = autoRun
         ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
           ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
@@ -902,7 +908,7 @@ export const E2eLineageModal: React.FC<Props> = ({
       onOpenCode(sqlText, `${cleanName}.sql`, false, {
         conn: targetConn,
         database: targetDb,
-        autoRun,
+        autoRun: autoRun && canAutoRunSql,
       });
       return;
     }
@@ -2097,9 +2103,33 @@ export const E2eLineageModal: React.FC<Props> = ({
                           );
                         })()}
                         {onOpenCode &&
-                          (selectedNode.stage === "dax_measure" ||
-                            selectedNode.stage === "sql_view" ||
-                            selectedNode.stage === "sql_table") && (
+                          (() => {
+                            if (selectedNode.stage === "dax_measure") return pbiConns.length > 0;
+                            if (selectedNode.stage !== "sql_view" && selectedNode.stage !== "sql_table") {
+                              return false;
+                            }
+                            const eng = (selectedNode.engine || "").toLowerCase();
+                            const nonSqlEngines = new Set([
+                              "excel", "csv", "parquet", "json", "xml", "file", "folder",
+                              "adls", "sharepoint", "odata", "web_api", "dataverse",
+                              "salesforce", "enter_data", "pbip_report", "power_bi",
+                            ]);
+                            if (nonSqlEngines.has(eng)) return false;
+                            if (/\(Cross-Workspace\)/i.test(selectedNode.subtitle || "")) return false;
+                            if (sqlSources.length === 0) return false;
+                            const subAfterDot = (selectedNode.subtitle || "").includes(" · ")
+                              ? selectedNode.subtitle.split(" · ").slice(1).join(" · ").trim()
+                              : "";
+                            const dbHint = subAfterDot.split(".")[0]?.trim() || "";
+                            if (dbHint) {
+                              return sqlSources.some(
+                                (s) =>
+                                  (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
+                                  dbHint.toLowerCase()
+                              );
+                            }
+                            return true;
+                          })() && (
                             <button
                               className="btn btn-primary"
                               onClick={() => openOrRunNode(selectedNode, true)}

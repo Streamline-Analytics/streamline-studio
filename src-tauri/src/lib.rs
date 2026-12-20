@@ -87,27 +87,12 @@ fn get_connections() -> Vec<ConnectionProfile> {
 
 #[tauri::command]
 fn save_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
-    let mut conns = store::load_connections();
-    let mut p = profile;
-    if p.id.trim().is_empty() {
-        p.id = uuid::Uuid::new_v4().to_string();
-    }
-    if let Some(existing) = conns.iter_mut().find(|c| c.id == p.id) {
-        *existing = p;
-    } else {
-        conns.push(p);
-    }
-    store::save_connections(&conns)?;
-    Ok(conns)
+    store::upsert_connection(profile)
 }
 
 #[tauri::command]
 fn delete_connection(id: String) -> Result<Vec<ConnectionProfile>, String> {
-    let mut conns = store::load_connections();
-    conns.retain(|c| c.id != id);
-    store::delete_secrets(&id);
-    store::save_connections(&conns)?;
-    Ok(conns)
+    store::remove_connection(&id)
 }
 
 #[tauri::command]
@@ -222,9 +207,16 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
             "Fabric / Azure SQL",
         ),
     };
-    entra_sso::clear_cached_token(&profile.id);
-    let _ = entra_sso::interactive_sign_in(
+    entra_sso::clear_tokens_and_keychain_for_group(
         &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+        tag,
+    );
+    let _ = entra_sso::interactive_sign_in_for_group(
+        &profile.id,
+        &profile.group,
         &profile.tenant_id,
         &profile.username,
         scope,

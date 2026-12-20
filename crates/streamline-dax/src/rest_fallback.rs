@@ -21,6 +21,10 @@ pub struct WorkspaceInfo {
     pub id: String,
     pub name: String,
     pub is_on_dedicated_capacity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_principal_name: Option<String>,
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
@@ -71,6 +75,8 @@ pub async fn list_workspaces(token: &str) -> Result<Vec<WorkspaceInfo>, String> 
                     id,
                     name,
                     is_on_dedicated_capacity: is_dedicated,
+                    tenant_id: None,
+                    user_principal_name: None,
                 });
             }
         }

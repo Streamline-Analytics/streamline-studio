@@ -59,6 +59,19 @@ interface PbiWorkspaceOption {
   id: string;
   name: string;
   is_on_dedicated_capacity: boolean;
+  tenant_id?: string;
+  user_principal_name?: string;
+}
+
+function normalizePbiHost(raw: string): string {
+  const trimmed = raw.trim();
+  const prefix = /^powerbi:\/\/api\.powerbi\.com\/v1\.0\/myorg\//i;
+  const stripped = trimmed.replace(prefix, "").replace(/\/+$/, "");
+  try {
+    return decodeURIComponent(stripped).trim().toLowerCase();
+  } catch {
+    return stripped.trim().toLowerCase();
+  }
 }
 
 function newProfileId(): string {
@@ -183,10 +196,23 @@ export const ConnectionModal: React.FC<Props> = ({
     setBrowsingPbi(true);
     setTestMsg(null);
     try {
-      const list = await invoke<PbiWorkspaceOption[]>("dax_list_workspaces", { profile: form });
+      const probeProfile: ConnectionProfile = {
+        ...form,
+        id: initial ? form.id : "",
+      };
+      const list = await invoke<PbiWorkspaceOption[]>("dax_list_workspaces", { profile: probeProfile });
       setPbiWorkspaces(list);
       setSelectedWsIds(new Set());
       setWsSearch("");
+      const discoveredTid = list.find((w) => w.tenant_id)?.tenant_id || "";
+      const discoveredUpn = list.find((w) => w.user_principal_name)?.user_principal_name || "";
+      if (discoveredTid || discoveredUpn) {
+        setForm((f) => ({
+          ...f,
+          tenant_id: f.tenant_id.trim() ? f.tenant_id : discoveredTid,
+          username: f.username.trim() ? f.username : discoveredUpn,
+        }));
+      }
       if (list.length === 0) {
         setTestMsg({
           ok: false,
@@ -268,14 +294,19 @@ export const ConnectionModal: React.FC<Props> = ({
     setSaving(true);
     setTestMsg(null);
     try {
-      const existingByHost = new Map(
-        existingConnections
-          .filter((c) => c.engine === "power_bi")
-          .map((c) => [c.host.trim().toLowerCase(), c])
-      );
+      const existingByKey = new Map<string, ConnectionProfile>();
+      for (const c of existingConnections) {
+        if (c.engine !== "power_bi") continue;
+        const nh = normalizePbiHost(c.host);
+        if (nh) existingByKey.set(nh, c);
+        const wid = (c.warehouse || "").trim().toLowerCase();
+        if (wid) existingByKey.set(wid, c);
+      }
       const chosen = pbiWorkspaces.filter((w) => selectedWsIds.has(w.id));
       const batch: ConnectionProfile[] = chosen.map((w) => {
-        const prev = existingByHost.get(w.name.trim().toLowerCase());
+        const prev =
+          existingByKey.get(w.id.trim().toLowerCase()) ||
+          existingByKey.get(normalizePbiHost(w.name));
         const grp = form.group?.trim() || prev?.group || "";
         return {
           ...emptyProfile("power_bi"),
@@ -286,9 +317,10 @@ export const ConnectionModal: React.FC<Props> = ({
           engine: "power_bi",
           auth_mode: form.auth_mode,
           host: w.name,
-          username: form.username,
-          tenant_id: form.tenant_id,
-          access_token: form.access_token,
+          warehouse: w.id || prev?.warehouse || "",
+          username: form.username.trim() || w.user_principal_name || prev?.username || "",
+          tenant_id: form.tenant_id.trim() || w.tenant_id || prev?.tenant_id || "",
+          access_token: form.access_token.trim() || prev?.access_token || "",
         };
       });
       await onSaveMany(batch);
@@ -618,11 +650,14 @@ export const ConnectionModal: React.FC<Props> = ({
                       onChange={(e) => setForm({ ...form, host: e.target.value })}
                     />
                     {pbiWorkspaces.length > 0 && (() => {
-                      const existingHosts = new Set(
-                        existingConnections
-                          .filter((c) => c.engine === "power_bi")
-                          .map((c) => c.host.trim().toLowerCase())
-                      );
+                      const existingHosts = new Set<string>();
+                      for (const c of existingConnections) {
+                        if (c.engine !== "power_bi") continue;
+                        const nh = normalizePbiHost(c.host);
+                        if (nh) existingHosts.add(nh);
+                        const wid = (c.warehouse || "").trim().toLowerCase();
+                        if (wid) existingHosts.add(wid);
+                      }
                       const q = wsSearch.trim().toLowerCase();
                       const filteredWs = q
                         ? pbiWorkspaces.filter((w) => w.name.toLowerCase().includes(q))
@@ -691,7 +726,9 @@ export const ConnectionModal: React.FC<Props> = ({
                           <div style={{ maxHeight: 175, overflowY: "auto", display: "flex", flexDirection: "column", gap: 3 }}>
                             {filteredWs.map((w) => {
                               const checked = selectedWsIds.has(w.id);
-                              const alreadySaved = existingHosts.has(w.name.trim().toLowerCase());
+                              const alreadySaved =
+                                existingHosts.has(w.id.trim().toLowerCase()) ||
+                                existingHosts.has(normalizePbiHost(w.name));
                               const isCurrent = form.host === w.name;
                               return (
                                 <div

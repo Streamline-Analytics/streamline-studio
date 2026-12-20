@@ -830,6 +830,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                     }}
                     onDragLeave={(e) => {
                       e.stopPropagation();
+                      if (e.currentTarget.contains(e.relatedTarget as Node)) return;
                       if (dragOverFolder === fname) setDragOverFolder(null);
                     }}
                     onDrop={(e) => {

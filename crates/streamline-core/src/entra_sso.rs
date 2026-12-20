@@ -40,19 +40,158 @@ fn client_id_for_tag(resource_tag: &str) -> &'static str {
 static ACCESS_TOKEN_CACHE: Lazy<Mutex<HashMap<(String, String), (String, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Single-flight lock so concurrent workspace scans (e.g. 11 workspaces in a folder)
+/// never launch parallel interactive browser sign-ins or Keychain storms.
+static INTERACTIVE_SSO_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// Decode non-sensitive identity claims (`tid` tenant GUID and `upn`/`preferred_username`)
+/// from an Entra ID JWT access token payload so bulk-discovered workspaces can be stamped
+/// with their exact tenant & user identity and share a single cryptographically isolated session.
+pub fn extract_jwt_identity(access_token: &str) -> (Option<String>, Option<String>) {
+    let mut parts = access_token.split('.');
+    let _header = match parts.next() {
+        Some(h) if !h.is_empty() => h,
+        _ => return (None, None),
+    };
+    let payload_b64 = match parts.next() {
+        Some(p) if !p.is_empty() => p,
+        _ => return (None, None),
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let tid = val
+        .get("tid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && normalize_tenant(s).is_ok())
+        .map(|s| s.to_string());
+    let upn = val
+        .get("upn")
+        .or_else(|| val.get("preferred_username"))
+        .or_else(|| val.get("unique_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(|s| s.to_string());
+    (tid, upn)
+}
+
+/// Compute the shared storage/cache identity key for an Entra ID connection.
+/// - Connections sharing an explicit tenant_id (non-"organizations") share 1 token & 1 Keychain item
+///   scoped to `(tenant_id, login_hint)`.
+/// - Connections without a specific tenant_id that live inside a Connection Folder (`group`) share
+///   1 token & 1 Keychain item scoped to `(group, login_hint)` so B2B guest accounts in separate
+///   client folders remain strictly isolated.
+/// - Standalone connections with an explicit login_hint share `(organizations, login_hint)`.
+/// - Standalone connections without folder/tenant/login_hint fall back to per-profile isolation.
+pub fn shared_identity_key(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+) -> String {
+    let t = tenant_id.trim();
+    let has_specific_tenant = !t.is_empty() && !t.eq_ignore_ascii_case("organizations");
+    let hint = login_hint.trim().to_ascii_lowercase();
+    if has_specific_tenant {
+        return format!("entra_id:{}:{}", t.to_ascii_lowercase(), hint);
+    }
+    let grp = group.trim().to_ascii_lowercase();
+    if !grp.is_empty() {
+        return if hint.is_empty() {
+            format!("entra_grp:{}", grp)
+        } else {
+            format!("entra_grp:{}:{}", grp, hint)
+        };
+    }
+    if !hint.is_empty() {
+        return format!("entra_id:organizations:{}", hint);
+    }
+    let pid = profile_id.trim();
+    if pid.is_empty() {
+        "__ephemeral__".to_string()
+    } else {
+        pid.to_string()
+    }
+}
+
 pub fn clear_cached_token(profile_id: &str) {
     if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
         map.retain(|(id, _), _| id != profile_id);
     }
 }
 
-fn cache_key(profile_id: &str, resource_tag: &str) -> (String, String) {
-    let id = if profile_id.trim().is_empty() {
+pub fn clear_cached_token_for_group(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+    resource_tag: &str,
+) {
+    let shared = shared_identity_key(profile_id, group, tenant_id, login_hint);
+    if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
+        map.retain(|(id, tag), _| !(tag == resource_tag && (id == profile_id || id == &shared)));
+    }
+}
+
+/// Evict BOTH in-memory access tokens AND OS Keychain refresh tokens for a specific `resource_tag`
+/// (used on explicit "Entra SSO" account-switch login so the old account can never resurrect).
+pub fn clear_tokens_and_keychain_for_group(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+    resource_tag: &str,
+) {
+    let shared = shared_identity_key(profile_id, group, tenant_id, login_hint);
+    clear_cached_token_for_group(profile_id, group, tenant_id, login_hint, resource_tag);
+    if shared != "__ephemeral__" {
+        store::delete_secret_field(&shared, resource_tag);
+    }
+    let pid = profile_id.trim();
+    if !pid.is_empty() && pid != shared {
+        store::delete_secret_field(pid, resource_tag);
+    }
+}
+
+fn cache_key(identity_key: &str, resource_tag: &str) -> (String, String) {
+    let id = if identity_key.trim().is_empty() {
         "__ephemeral__".to_string()
     } else {
-        profile_id.trim().to_string()
+        identity_key.trim().to_string()
     };
     (id, resource_tag.to_string())
+}
+
+fn lookup_cached_token(
+    profile_id: &str,
+    shared_key: &str,
+    resource_tag: &str,
+) -> Option<String> {
+    if shared_key == "__ephemeral__" {
+        return None;
+    }
+    let now = Instant::now();
+    if let Ok(map) = ACCESS_TOKEN_CACHE.lock() {
+        if let Some((tok, exp)) = map.get(&cache_key(shared_key, resource_tag)) {
+            if now < *exp {
+                return Some(tok.clone());
+            }
+        }
+        if !profile_id.trim().is_empty() && profile_id.trim() != shared_key {
+            if let Some((tok, exp)) = map.get(&cache_key(profile_id, resource_tag)) {
+                if now < *exp {
+                    return Some(tok.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn normalize_tenant(tenant_id: &str) -> Result<String, String> {
@@ -169,6 +308,50 @@ pub async fn interactive_sign_in(
     resource_tag: &str,
     force_account_picker: bool,
 ) -> Result<String, String> {
+    interactive_sign_in_for_group(
+        profile_id,
+        "",
+        tenant_id,
+        login_hint,
+        scope,
+        resource_tag,
+        force_account_picker,
+    )
+    .await
+}
+
+/// Interactive Microsoft Entra ID Browser SSO flow with shared Folder / Tenant identity storage.
+pub async fn interactive_sign_in_for_group(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+    scope: &str,
+    resource_tag: &str,
+    force_account_picker: bool,
+) -> Result<String, String> {
+    let _sso_guard = INTERACTIVE_SSO_LOCK.lock().await;
+    interactive_sign_in_locked(
+        profile_id,
+        group,
+        tenant_id,
+        login_hint,
+        scope,
+        resource_tag,
+        force_account_picker,
+    )
+    .await
+}
+
+async fn interactive_sign_in_locked(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+    scope: &str,
+    resource_tag: &str,
+    force_account_picker: bool,
+) -> Result<String, String> {
     let tenant = normalize_tenant(tenant_id)?;
     let (verifier, challenge) = generate_pkce_pair();
     let state = uuid::Uuid::new_v4().to_string();
@@ -210,8 +393,9 @@ pub async fn interactive_sign_in(
     open_system_browser(auth_url.as_str())?;
 
     // Wait up to 3 minutes for the user to finish MFA in their browser.
-    // Loop to ignore spurious browser requests (e.g. `/favicon.ico`) and accept both
-    // `GET ?code=...` (`query`) and `POST` form bodies (`form_post`).
+    // Loop to ignore spurious browser requests (e.g. `/favicon.ico`, `/apple-touch-icon.png`,
+    // 0-byte speculative preconnects) with a per-connection read timeout so `INTERACTIVE_SSO_LOCK`
+    // can never deadlock.
     let deadline = Instant::now() + Duration::from_secs(180);
     let (mut sock, raw_req) = loop {
         let remaining = deadline
@@ -222,12 +406,21 @@ pub async fn interactive_sign_in(
             .map_err(|_| "Microsoft Entra ID browser sign-in timed out after 3 minutes.".to_string())?
             .map_err(|e| format!("SSO callback accept failed: {}", e))?;
 
+        let read_budget = remaining.min(Duration::from_secs(10));
         let mut buf = vec![0u8; 32 * 1024];
-        let n = s.read(&mut buf).await.unwrap_or(0);
+        let n = match tokio::time::timeout(read_budget, s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue,
+        };
         let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
         let first_line = req_str.lines().next().unwrap_or("");
+        let method_peek = first_line.split_whitespace().next().unwrap_or("");
         let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-        if target.starts_with("/favicon.ico") {
+        let is_oauth_callback = method_peek.eq_ignore_ascii_case("POST")
+            || target.contains("code=")
+            || target.contains("error=")
+            || target.contains("state=");
+        if !is_oauth_callback {
             let _ = s
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
@@ -312,33 +505,73 @@ pub async fn interactive_sign_in(
     )
     .await?;
 
-    save_tokens(profile_id, resource_tag, &access_token, refresh_token.as_deref(), expires_in);
+    let shared_key = shared_identity_key(profile_id, group, &tenant, login_hint);
+    save_tokens_for_identity(
+        profile_id,
+        &shared_key,
+        resource_tag,
+        &access_token,
+        refresh_token.as_deref(),
+        expires_in,
+    );
+
     Ok(access_token)
 }
 
-fn save_tokens(
+fn persist_single_identity_token(
+    identity_key: &str,
+    resource_tag: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    exp_at: Instant,
+) {
+    if identity_key == "__ephemeral__" || identity_key.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
+        map.insert(cache_key(identity_key, resource_tag), (access_token.to_string(), exp_at));
+    }
+    if let Some(rt) = refresh_token {
+        store::store_secret(identity_key, resource_tag, rt);
+    }
+}
+
+fn save_tokens_for_identity(
     profile_id: &str,
+    shared_key: &str,
     resource_tag: &str,
     access_token: &str,
     refresh_token: Option<&str>,
     expires_in: u64,
 ) {
     let ttl = expires_in.saturating_sub(120).max(60);
-    let key = cache_key(profile_id, resource_tag);
-    if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
-        map.insert(key, (access_token.to_string(), Instant::now() + Duration::from_secs(ttl)));
+    let exp_at = Instant::now() + Duration::from_secs(ttl);
+
+    // 1. Store strictly under `shared_key` (never "__ephemeral__" and never a duplicate shadow
+    // entry under `profile_id`, so evicting `shared_key` on account switch immediately evicts all workspaces).
+    if shared_key != "__ephemeral__" {
+        persist_single_identity_token(shared_key, resource_tag, access_token, refresh_token, exp_at);
+        let pid = profile_id.trim();
+        if !pid.is_empty() && pid != shared_key {
+            if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
+                map.remove(&cache_key(pid, resource_tag));
+            }
+            store::delete_secret_field(pid, resource_tag);
+        }
     }
-    if !profile_id.trim().is_empty() {
-        if let Some(rt) = refresh_token {
-            store::store_secret(profile_id, resource_tag, rt);
+
+    // 2. Mirror under the exact cryptographic JWT `(tid, upn)` identity for BOTH interactive
+    // sign-in AND silent Keychain refresh so bulk-discovered workspaces stamped with `(tid, upn)`
+    // immediately hit the cache/Keychain with zero extra prompts.
+    if let (Some(jwt_tid), jwt_upn) = extract_jwt_identity(access_token) {
+        let jwt_key = shared_identity_key("", "", &jwt_tid, jwt_upn.as_deref().unwrap_or(""));
+        if jwt_key != shared_key && jwt_key != "__ephemeral__" {
+            persist_single_identity_token(&jwt_key, resource_tag, access_token, refresh_token, exp_at);
         }
     }
 }
 
-/// Obtain a valid Entra ID access token for this connection:
-/// 1. Return in-memory cached token if still fresh
-/// 2. Silently refresh using this connection's per-profile Keychain refresh token
-/// 3. Launch interactive browser SSO (MFA) if no valid refresh token exists
+/// Obtain a valid Entra ID access token for this connection (standalone / no folder group).
 pub async fn get_access_token(
     profile_id: &str,
     tenant_id: &str,
@@ -346,25 +579,58 @@ pub async fn get_access_token(
     scope: &str,
     resource_tag: &str,
 ) -> Result<String, String> {
-    let key = cache_key(profile_id, resource_tag);
-    if let Ok(map) = ACCESS_TOKEN_CACHE.lock() {
-        if let Some((tok, exp)) = map.get(&key) {
-            if Instant::now() < *exp {
-                return Ok(tok.clone());
-            }
-        }
+    get_access_token_for_group(profile_id, "", tenant_id, login_hint, scope, resource_tag).await
+}
+
+/// Obtain a valid Entra ID access token for a connection (with Folder / Tenant token sharing
+/// and single-flight deduplication so bulk multi-workspace scans never pop N browser tabs
+/// or N macOS Keychain prompts):
+/// 1. Fast path: return in-memory cached token for `(shared_key | profile_id, resource_tag)`.
+/// 2. Acquire single-flight lock and re-check in-memory cache (deduplicates concurrent scans).
+/// 3. Silently refresh from ONE shared OS Keychain entry (`shared_key`), with legacy per-profile fallback.
+/// 4. Launch interactive browser SSO (MFA) at most ONCE.
+pub async fn get_access_token_for_group(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+    scope: &str,
+    resource_tag: &str,
+) -> Result<String, String> {
+    let tenant = normalize_tenant(tenant_id)?;
+    let shared_key = shared_identity_key(profile_id, group, &tenant, login_hint);
+
+    // 1. Lock-free fast path
+    if let Some(tok) = lookup_cached_token(profile_id, &shared_key, resource_tag) {
+        return Ok(tok);
     }
 
-    let tenant = normalize_tenant(tenant_id)?;
+    // 2. Single-flight lock prevents N parallel workspace tasks from spawning N browser tabs / Keychain prompts
+    let _sso_guard = INTERACTIVE_SSO_LOCK.lock().await;
 
-    // Attempt silent refresh from OS Keychain
+    // Re-check cache after acquiring lock (task #1 likely already populated it!)
+    if let Some(tok) = lookup_cached_token(profile_id, &shared_key, resource_tag) {
+        return Ok(tok);
+    }
+
+    // 3. Attempt silent refresh from ONE shared OS Keychain entry (with legacy per-profile fallback)
     let client_id = client_id_for_tag(resource_tag);
-    if !profile_id.trim().is_empty() {
-        if let Some(rt) = store::load_secret(profile_id, resource_tag) {
+    let mut candidate_keys: Vec<&str> = Vec::new();
+    if shared_key != "__ephemeral__" {
+        candidate_keys.push(&shared_key);
+    }
+    let pid_trimmed = profile_id.trim();
+    if !pid_trimmed.is_empty() && pid_trimmed != shared_key {
+        candidate_keys.push(pid_trimmed);
+    }
+
+    for key_id in candidate_keys {
+        if let Some(rt) = store::load_secret(key_id, resource_tag) {
             if !rt.trim().is_empty() {
                 if let Ok((at, new_rt, exp)) = refresh_with_token(&tenant, client_id, scope, &rt).await {
-                    save_tokens(
+                    save_tokens_for_identity(
                         profile_id,
+                        &shared_key,
                         resource_tag,
                         &at,
                         new_rt.as_deref().or(Some(&rt)),
@@ -376,7 +642,20 @@ pub async fn get_access_token(
         }
     }
 
-    interactive_sign_in(profile_id, tenant_id, login_hint, scope, resource_tag, false).await
+    // 4. Interactive browser SSO (already holding _sso_guard!).
+    // For ephemeral workspace discovery (`shared_key == "__ephemeral__"`), prompt account picker
+    // so users discovering a second client tenant aren't silently logged into Client A's browser cookie.
+    let force_picker = shared_key == "__ephemeral__";
+    interactive_sign_in_locked(
+        profile_id,
+        group,
+        &tenant,
+        login_hint,
+        scope,
+        resource_tag,
+        force_picker,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -391,6 +670,49 @@ mod tests {
         assert!(normalize_tenant("a@evil.com#").is_err());
         assert!(open_system_browser("file:///etc/passwd").is_err());
         assert!(open_system_browser("https://evil.example/login").is_err());
+    }
+
+    #[test]
+    fn shared_identity_key_groups_same_folder_and_isolates_clients() {
+        // Two workspaces in the same client folder share 1 identity key
+        let a = shared_identity_key("ws-1", "Contoso Prod", "", "");
+        let b = shared_identity_key("ws-2", "contoso prod", "", "");
+        assert_eq!(a, b);
+        assert_eq!(a, "entra_grp:contoso prod");
+
+        // Different client folders remain strictly isolated
+        let c = shared_identity_key("ws-3", "Fabrikam Prod", "", "");
+        assert_ne!(a, c);
+
+        // Explicit tenant or login_hint shares across folders for that exact tenant/account
+        let t1 = shared_identity_key("ws-1", "Folder A", "contoso.onmicrosoft.com", "alice@contoso.com");
+        let t2 = shared_identity_key("ws-2", "Folder B", "CONTOSO.ONMICROSOFT.COM", "ALICE@CONTOSO.COM");
+        assert_eq!(t1, t2);
+        assert_eq!(t1, "entra_id:contoso.onmicrosoft.com:alice@contoso.com");
+
+        // B2B guest emails in distinct client folders without explicit tenant_id stay isolated!
+        let g1 = shared_identity_key("ws-1", "Client A", "", "consultant@agency.com");
+        let g2 = shared_identity_key("ws-2", "Client B", "", "consultant@agency.com");
+        assert_ne!(g1, g2);
+        assert_eq!(g1, "entra_grp:client a:consultant@agency.com");
+
+        // Standalone connections without folder/tenant/login_hint remain per-profile isolated
+        let s1 = shared_identity_key("ws-1", "", "", "");
+        let s2 = shared_identity_key("ws-2", "", "", "");
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn extract_jwt_identity_parses_tid_and_upn() {
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            br#"{"tid":"11111111-2222-3333-4444-555555555555","upn":"alice@contoso.com"}"#,
+        );
+        let jwt = format!("{}.{}.sig", hdr, payload);
+        let (tid, upn) = extract_jwt_identity(&jwt);
+        assert_eq!(tid.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+        assert_eq!(upn.as_deref(), Some("alice@contoso.com"));
+        assert_eq!(extract_jwt_identity("not-a-jwt"), (None, None));
     }
 
     #[test]

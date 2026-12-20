@@ -108,8 +108,9 @@ fn fetch_azure_databricks_token() -> Result<String, String> {
 async fn resolve_bearer_token(profile: &ConnectionProfile, base_url: &str) -> Result<String, String> {
     match profile.auth_mode {
         AuthMode::EntraSso => {
-            crate::entra_sso::get_access_token(
+            crate::entra_sso::get_access_token_for_group(
                 &profile.id,
+                &profile.group,
                 &profile.tenant_id,
                 &profile.username,
                 crate::entra_sso::SCOPE_DATABRICKS,

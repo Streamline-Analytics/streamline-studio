@@ -2959,7 +2959,7 @@ pub fn build_e2e_lineage_multi(
                     }
                 }
             }
-            // Also catch bare table-only DAX refs like `COUNTROWS('hs_person')`, `ALL(Dim_Date)`, `FILTER('Fact', ...)`
+            // Also catch bare table-only DAX refs like `COUNTROWS('dim_person')`, `ALL(Dim_Date)`, `FILTER('Fact', ...)`
             for pbi_tid in extract_dax_bare_table_refs(&m.expression, &pbi_table_lookup) {
                 add_edge(pbi_tid, mid.clone(), "table_measure", "table ref".to_string());
             }
@@ -4101,7 +4101,7 @@ mod tests {
             database_name: model_name.into(),
             tables: vec![crate::models::ModelTable {
                 id: "t1".into(),
-                name: "hs_person".into(),
+                name: "dim_person".into(),
                 description: String::new(),
                 is_hidden: false,
                 data_category: String::new(),
@@ -4111,7 +4111,7 @@ mod tests {
             measures: vec![crate::models::ModelMeasure {
                 id: "m1".into(),
                 table_id: "t1".into(),
-                table_name: "hs_person".into(),
+                table_name: "dim_person".into(),
                 name: "Headcount".into(),
                 expression: measure_expr.into(),
                 format_string: String::new(),
@@ -4122,8 +4122,8 @@ mod tests {
             relationships: vec![],
             partitions: vec![crate::models::ModelPartition {
                 id: "p1".into(),
-                table_name: "hs_person".into(),
-                name: "hs_person".into(),
+                table_name: "dim_person".into(),
+                name: "dim_person".into(),
                 mode: "Import".into(),
                 state: "Ready".into(),
                 query_definition: r#"let
@@ -4135,8 +4135,8 @@ mod tests {
             calculation_groups: vec![],
         };
 
-        let m1 = make_model("Finance_KPIs", "COUNTROWS('hs_person')");
-        let m2 = make_model("Workforce_KPIs", "DISTINCTCOUNT('hs_person'[PersonKey])");
+        let m1 = make_model("Finance_KPIs", "COUNTROWS('dim_person')");
+        let m2 = make_model("Workforce_KPIs", "DISTINCTCOUNT('dim_person'[PersonKey])");
         let sql_nodes = vec![ExternalSqlNode {
             id: "hr.vw_employee_summary".into(),
             schema: "hr".into(),
@@ -4162,10 +4162,10 @@ mod tests {
 
         assert_eq!(g.focus_node.as_deref(), Some("sql:hr.vw_employee_summary"));
         assert!(g.warnings.is_empty());
-        assert!(g.nodes.iter().any(|n| n.id == "pbi_table:Finance_KPIs:hs_person"));
-        assert!(g.nodes.iter().any(|n| n.id == "pbi_table:Workforce_KPIs:hs_person"));
-        assert!(g.nodes.iter().any(|n| n.id == "measure:Finance_KPIs:Headcount" && n.subtitle == "Finance_KPIs · hs_person"));
-        assert!(g.nodes.iter().any(|n| n.id == "measure:Workforce_KPIs:Headcount" && n.subtitle == "Workforce_KPIs · hs_person"));
+        assert!(g.nodes.iter().any(|n| n.id == "pbi_table:Finance_KPIs:dim_person"));
+        assert!(g.nodes.iter().any(|n| n.id == "pbi_table:Workforce_KPIs:dim_person"));
+        assert!(g.nodes.iter().any(|n| n.id == "measure:Finance_KPIs:Headcount" && n.subtitle == "Finance_KPIs · dim_person"));
+        assert!(g.nodes.iter().any(|n| n.id == "measure:Workforce_KPIs:Headcount" && n.subtitle == "Workforce_KPIs · dim_person"));
         assert_eq!(g.downstream_count, 4); // 2 model tables + 2 measures across both models!
         assert!(g.title.contains("Contoso Analytics (2 models)"));
 

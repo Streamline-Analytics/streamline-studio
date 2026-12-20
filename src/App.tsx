@@ -156,6 +156,7 @@ export const App: React.FC = () => {
     focusNode?: string | null;
   } | null>(null);
   const [e2eMinimized, setE2eMinimized] = useState(false);
+  const [e2eSessionId, setE2eSessionId] = useState(0);
 
   useEffect(() => {
     if (e2eTarget) {
@@ -499,16 +500,27 @@ export const App: React.FC = () => {
 
   const handleSaveManyConnections = async (profiles: ConnectionProfile[]) => {
     let latest = connections;
-    for (const profile of profiles) {
-      latest = await invoke<ConnectionProfile[]>("save_connection", { profile });
+    let savedCount = 0;
+    try {
+      for (const profile of profiles) {
+        latest = await invoke<ConnectionProfile[]>("save_connection", { profile });
+        savedCount++;
+      }
+      const grp = profiles[0]?.group?.trim();
+      showToast(
+        grp
+          ? `Connected ${savedCount} Power BI workspace(s) in folder "${grp}".`
+          : `Connected ${savedCount} Power BI workspace(s).`
+      );
+    } finally {
+      if (savedCount > 0) {
+        setConnections(latest);
+        if (!selectedConnId && latest.length > 0) {
+          setSelectedConnId(latest[0].id);
+          setSelectedDb(latest[0].database || "");
+        }
+      }
     }
-    setConnections(latest);
-    const grp = profiles[0]?.group?.trim();
-    showToast(
-      grp
-        ? `Connected ${profiles.length} Power BI workspace(s) in folder "${grp}".`
-        : `Connected ${profiles.length} Power BI workspace(s).`
-    );
   };
 
   const handleDeleteConnection = async (id: string) => {
@@ -528,24 +540,35 @@ export const App: React.FC = () => {
 
   const handleMoveConnectionToGroup = async (conn: ConnectionProfile, group: string) => {
     const clean = group.trim();
-    const updated = await invoke<ConnectionProfile[]>("save_connection", {
-      profile: { ...conn, group: clean },
-    });
-    setConnections(updated);
-    showToast(clean ? `Moved "${conn.name}" → ${clean}` : `Removed "${conn.name}" from folder`);
+    try {
+      const updated = await invoke<ConnectionProfile[]>("save_connection", {
+        profile: { ...conn, group: clean },
+      });
+      setConnections(updated);
+      showToast(clean ? `Moved "${conn.name}" → ${clean}` : `Removed "${conn.name}" from folder`);
+    } catch (e) {
+      showToast(`Failed moving "${conn.name}": ${String(e)}`);
+    }
   };
 
   const handleRenameConnectionGroup = async (oldGroup: string, newGroup: string) => {
     const clean = newGroup.trim();
     const targets = connections.filter((c) => (c.group || "").trim() === oldGroup);
     let latest = connections;
-    for (const c of targets) {
-      latest = await invoke<ConnectionProfile[]>("save_connection", {
-        profile: { ...c, group: clean },
-      });
+    let updatedCount = 0;
+    try {
+      for (const c of targets) {
+        latest = await invoke<ConnectionProfile[]>("save_connection", {
+          profile: { ...c, group: clean },
+        });
+        updatedCount++;
+      }
+      showToast(clean ? `Renamed folder "${oldGroup}" → "${clean}"` : `Ungrouped folder "${oldGroup}"`);
+    } catch (e) {
+      showToast(`Failed renaming folder "${oldGroup}": ${String(e)}`);
+    } finally {
+      if (updatedCount > 0) setConnections(latest);
     }
-    setConnections(latest);
-    showToast(clean ? `Renamed folder "${oldGroup}" → "${clean}"` : `Ungrouped folder "${oldGroup}"`);
   };
 
   const runQuery = async (
@@ -1326,19 +1349,18 @@ export const App: React.FC = () => {
     <div className="app-shell">
       {/* Top Toolbar */}
       <header className="topbar" onMouseDown={handleTopbarMouseDown}>
-        <a
-          href="https://www.streamlineanalytics.ai/streamline-studio"
+        <button
+          type="button"
           className="brand"
-          style={{ textDecoration: "none", cursor: "pointer" }}
+          style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
           title="Visit streamlineanalytics.ai/streamline-studio"
-          onClick={(e) => {
-            e.preventDefault();
+          onClick={() => {
             void invoke("open_website").catch((err) => showToast(String(err)));
           }}
         >
           <img src={streamlineMark} alt="Streamline Analytics" className="brand-logo" draggable={false} />
           <span>Streamline Studio</span>
-        </a>
+        </button>
 
         <select
           className="select-input topbar-conn-select"
@@ -1655,7 +1677,12 @@ export const App: React.FC = () => {
                 style={{ padding: "0 7px" }}
                 title="End-to-End Cross-Stack Lineage (SQL Lakehouse/Warehouse → Views → M/DirectLake → DAX → PBIP Report)"
                 onClick={() => {
+                  if (e2eTarget && e2eMinimized) {
+                    setE2eMinimized(false);
+                    return;
+                  }
                   const isPbi = activeConn.engine === "power_bi";
+                  setE2eSessionId((n) => n + 1);
                   setE2eTarget({
                     pbiProfile: isPbi ? activeConn : null,
                     pbiDatabase: isPbi ? activeTab?.database || selectedDb || activeConn.database || "" : "",
@@ -1831,6 +1858,7 @@ export const App: React.FC = () => {
                 setE2eMinimized(false);
                 return;
               }
+              setE2eSessionId((n) => n + 1);
               setE2eTarget({
                 pbiProfile: activeConn,
                 pbiDatabase: activeTab?.database || selectedDb || activeConn.database || "",
@@ -2020,6 +2048,7 @@ export const App: React.FC = () => {
             const isPbi = conn.engine === "power_bi";
             setSelectedConnId(conn.id);
             setSelectedDb(db);
+            setE2eSessionId((n) => n + 1);
             setE2eTarget({
               pbiProfile: isPbi ? conn : null,
               pbiDatabase: isPbi ? db : "",
@@ -2161,18 +2190,19 @@ export const App: React.FC = () => {
 
           {!activeTab ? (
             <div className="empty-workspace">
-              <a
-                href="https://www.streamlineanalytics.ai/streamline-studio"
+              <button
+                type="button"
                 title="Visit streamlineanalytics.ai/streamline-studio"
-                onClick={(e) => {
-                  e.preventDefault();
+                onClick={() => {
                   void invoke("open_website").catch((err) => showToast(String(err)));
                 }}
                 style={{
                   display: "flex",
                   flexDirection: "column",
                   alignItems: "center",
-                  textDecoration: "none",
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
                   cursor: "pointer",
                 }}
               >
@@ -2188,7 +2218,7 @@ export const App: React.FC = () => {
                 <div style={{ fontSize: 11, color: "var(--accent-sql)", marginTop: 2 }}>
                   streamlineanalytics.ai/streamline-studio
                 </div>
-              </a>
+              </button>
               <div style={{ fontSize: 12.5, maxWidth: 420, marginTop: 6, lineHeight: 1.5 }}>
                 Click any table or DAX measure in <strong>Object Explorer</strong> to inspect or query it, or start a new tab below.
               </div>
@@ -3067,6 +3097,7 @@ export const App: React.FC = () => {
       {e2eTarget && (
         <div style={{ display: e2eMinimized ? "none" : "contents" }}>
           <E2eLineageModal
+            key={e2eSessionId}
             allConnections={connections}
             initialPbiProfile={e2eTarget.pbiProfile}
             initialPbiDatabase={e2eTarget.pbiDatabase}
@@ -3076,10 +3107,13 @@ export const App: React.FC = () => {
             initialFocusNode={e2eTarget.focusNode}
             onOpenCode={(code, title, isDax, opts) => {
               const targetConn =
-                opts?.conn ||
-                (isDax
-                  ? e2eTarget.pbiProfile || connections.find((c) => c.engine === "power_bi") || activeConn
-                  : e2eTarget.sqlProfile || activeConn);
+                opts && "conn" in opts
+                  ? opts.conn ?? null
+                  : isDax
+                  ? e2eTarget.pbiProfile ||
+                    connections.find((c) => c.engine === "power_bi") ||
+                    (activeConn?.engine === "power_bi" ? activeConn : null)
+                  : e2eTarget.sqlProfile || (activeConn?.engine !== "power_bi" ? activeConn : null);
               const targetDb =
                 opts?.database ||
                 (isDax

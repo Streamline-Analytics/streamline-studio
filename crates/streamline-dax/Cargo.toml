@@ -3,7 +3,7 @@ name = "streamline-dax"
 version = "0.8.0"
 edition = "2021"
 description = "Clean-room pure-Rust XMLA, DAX, VertiPaq Analyzer (.vpax), Server Timings, Query Plan, Benchmark & Local Power BI Desktop engine for Streamline Studio"
-license = "MIT"
+license = "MS-PL"
 
 [dependencies]
 base64 = "0.22"

@@ -95,8 +95,9 @@ pub async fn resolve_token(profile: &ConnectionProfile) -> Result<Option<String>
     }
     match profile.auth_mode {
         AuthMode::EntraSso => {
-            let tok = crate::entra_sso::get_access_token(
+            let tok = crate::entra_sso::get_access_token_for_group(
                 &profile.id,
+                &profile.group,
                 &profile.tenant_id,
                 &profile.username,
                 crate::entra_sso::SCOPE_POWERBI,
@@ -194,10 +195,28 @@ pub async fn list_workspaces(
     if is_local_desktop(profile) {
         return Ok(vec![]);
     }
-    let tok = resolve_token(profile)
+    // For unsaved workspace discovery (`id == ""`), strip `group` when resolving the token so:
+    // (a) blank tenant/email triggers `force_picker = true` (Client A's browser cookie cannot hijack Client B),
+    // (b) no orphaned `entra_grp:<folder>` Keychain entry is created, and
+    // (c) the token is stored strictly under the exact JWT `entra_id:<tid>:<upn>` identity stamped below.
+    let mut discovery_profile = profile.clone();
+    if discovery_profile.id.trim().is_empty() {
+        discovery_profile.group = String::new();
+    }
+    let tok = resolve_token(&discovery_profile)
         .await?
         .ok_or_else(|| "Power BI token required.".to_string())?;
-    streamline_dax::rest_fallback::list_workspaces(&tok).await
+    let (jwt_tid, jwt_upn) = crate::entra_sso::extract_jwt_identity(&tok);
+    let mut workspaces = streamline_dax::rest_fallback::list_workspaces(&tok).await?;
+    for ws in &mut workspaces {
+        if ws.tenant_id.is_none() {
+            ws.tenant_id = jwt_tid.clone();
+        }
+        if ws.user_principal_name.is_none() {
+            ws.user_principal_name = jwt_upn.clone();
+        }
+    }
+    Ok(workspaces)
 }
 
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
@@ -1453,10 +1472,52 @@ pub async fn build_e2e_lineage_multi_pbi(
         let mut seq_idx = 0usize;
 
         if multi_ws {
+            // Pre-warm Entra tokens once per unique (group, tenant_id, username) sequentially
+            // BEFORE fanning out workspace listing tasks so multi-workspace trace never pops
+            // multiple browser SSO windows or Keychain dialogs. Any failed/cancelled identity is
+            // tracked so remaining workspaces sharing that identity are skipped immediately.
+            let mut warmed_identities = std::collections::HashSet::new();
+            let mut failed_identities = std::collections::HashSet::new();
+            for psrc in capped_pbi {
+                let p = &psrc.profile;
+                if p.auth_mode == AuthMode::EntraSso && !is_local_desktop(p) {
+                    let id_key = crate::entra_sso::shared_identity_key(
+                        &p.id,
+                        &p.group,
+                        &p.tenant_id,
+                        &p.username,
+                    );
+                    if warmed_identities.insert(id_key.clone()) {
+                        if let Err(e) = resolve_token(p).await {
+                            failed_identities.insert(id_key);
+                            extra_warnings.push(format!(
+                                "Entra SSO sign-in failed for '{}': {}",
+                                p.name, e
+                            ));
+                        }
+                    }
+                }
+            }
+
             let list_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
             let mut list_set = tokio::task::JoinSet::new();
             for (ws_idx, psrc) in capped_pbi.iter().enumerate() {
                 let prof = psrc.profile.clone();
+                if prof.auth_mode == AuthMode::EntraSso && !is_local_desktop(&prof) {
+                    let id_key = crate::entra_sso::shared_identity_key(
+                        &prof.id,
+                        &prof.group,
+                        &prof.tenant_id,
+                        &prof.username,
+                    );
+                    if failed_identities.contains(&id_key) {
+                        extra_warnings.push(format!(
+                            "Skipped workspace '{}' because Entra SSO sign-in was cancelled or failed.",
+                            prof.name
+                        ));
+                        continue;
+                    }
+                }
                 let db_req = psrc.database.trim().to_string();
                 let sem_c = list_sem.clone();
                 list_set.spawn(async move {
@@ -1707,6 +1768,9 @@ pub async fn build_e2e_lineage_multi_pbi(
         (0..capped_sources.len()).collect()
     };
 
+    let mut failed_sql_identities: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
     for src_idx in eval_indices {
         let src = &capped_sources[src_idx];
         let sprof = &src.profile;
@@ -1720,6 +1784,34 @@ pub async fn build_e2e_lineage_multi_pbi(
                 sprof.name
             ));
             continue;
+        }
+        let sql_id_key = if sprof.auth_mode == AuthMode::EntraSso {
+            let res_tag = match sprof.engine {
+                crate::models::EngineKind::Databricks => crate::entra_sso::TAG_DATABRICKS,
+                _ => crate::entra_sso::TAG_SQL,
+            };
+            Some(format!(
+                "{}:{}",
+                res_tag,
+                crate::entra_sso::shared_identity_key(
+                    &sprof.id,
+                    &sprof.group,
+                    &sprof.tenant_id,
+                    &sprof.username,
+                )
+            ))
+        } else {
+            None
+        };
+        if let Some(ref skey) = sql_id_key {
+            if failed_sql_identities.contains(skey) {
+                extra_warnings.push(format!(
+                    "Skipped '{}' ({}) because Entra SSO sign-in was cancelled or failed.",
+                    sprof.name,
+                    effective_db_labels[src_idx]
+                ));
+                continue;
+            }
         }
         let sdb = if !src.database.trim().is_empty() {
             src.database.trim()
@@ -1758,7 +1850,7 @@ pub async fn build_e2e_lineage_multi_pbi(
             .await
             {
                 Ok(er) if !er.nodes.is_empty() => Ok(er),
-                _ => {
+                Ok(_) => {
                     crate::power_tools::build_er_lineage_scoped(
                         sprof,
                         sdb,
@@ -1768,6 +1860,7 @@ pub async fn build_e2e_lineage_multi_pbi(
                     )
                     .await
                 }
+                Err(e) => Err(e),
             }
         } else {
             crate::power_tools::build_er_lineage_scoped(
@@ -1849,6 +1942,12 @@ pub async fn build_e2e_lineage_multi_pbi(
                 }
             }
             Err(err) => {
+                if let Some(ref skey) = sql_id_key {
+                    let low = err.to_ascii_lowercase();
+                    if low.contains("entra id") || low.contains("sign-in") {
+                        failed_sql_identities.insert(skey.clone());
+                    }
+                }
                 extra_warnings.push(format!(
                     "SQL lineage expansion on '{}' ({}) failed: {}",
                     sprof.name, db_label, err

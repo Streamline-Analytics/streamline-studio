@@ -3,7 +3,7 @@ name = "streamline-cli"
 version = "0.8.0"
 edition = "2021"
 description = "Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar engine (13 native SQL & DAX engines)"
-license = "MIT"
+license = "MS-PL"
 
 [[bin]]
 name = "streamline"

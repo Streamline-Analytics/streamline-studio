@@ -820,30 +820,18 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .get("clearSecrets")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut p = hydrate_profile_for_save(raw_p, clear_secrets);
-            if p.id.trim().is_empty() {
-                p.id = uuid::Uuid::new_v4().to_string();
-            }
-            if clear_secrets {
+            let p = hydrate_profile_for_save(raw_p, clear_secrets);
+            if clear_secrets && !p.id.trim().is_empty() {
                 store::delete_secrets(&p.id);
             }
-            let mut conns = store::load_connections();
-            if let Some(ex) = conns.iter_mut().find(|c| c.id == p.id) {
-                *ex = p;
-            } else {
-                conns.push(p);
-            }
-            store::save_connections(&conns)?;
+            let conns = store::upsert_connection(p)?;
             let scrubbed: Vec<ConnectionProfile> =
                 conns.into_iter().map(scrub_profile_secrets).collect();
             serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
         }
         "delete_connection" => {
             let id = params.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
-            let mut conns = store::load_connections();
-            conns.retain(|c| c.id != id);
-            store::delete_secrets(id);
-            store::save_connections(&conns)?;
+            let conns = store::remove_connection(id)?;
             let scrubbed: Vec<ConnectionProfile> =
                 conns.into_iter().map(scrub_profile_secrets).collect();
             serde_json::to_value(&scrubbed).map_err(|e| e.to_string())

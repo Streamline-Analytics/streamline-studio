@@ -104,8 +104,9 @@ pub fn clear_azure_token_cache() {
 async fn build_tds_auth(profile: &ConnectionProfile) -> Result<AuthMethod, String> {
     match profile.auth_mode {
         AuthMode::EntraSso => {
-            let token = crate::entra_sso::get_access_token(
+            let token = crate::entra_sso::get_access_token_for_group(
                 &profile.id,
+                &profile.group,
                 &profile.tenant_id,
                 &profile.username,
                 crate::entra_sso::SCOPE_SQL,
@@ -213,7 +214,13 @@ async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> 
                     // or was revoked. Clear the in-memory cache and retry once with a fresh token.
                     match profile.auth_mode {
                         AuthMode::AzureCli => clear_azure_token_cache(),
-                        AuthMode::EntraSso => crate::entra_sso::clear_cached_token(&profile.id),
+                        AuthMode::EntraSso => crate::entra_sso::clear_cached_token_for_group(
+                            &profile.id,
+                            &profile.group,
+                            &profile.tenant_id,
+                            &profile.username,
+                            crate::entra_sso::TAG_SQL,
+                        ),
                         _ => {}
                     }
                     retry_with_fresh_token = true;

@@ -615,6 +615,13 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       if (!authPick) return;
 
+      const folderName = await vscode.window.showInputBox({
+        prompt: "Optional Folder / Client Group for discovered workspaces (e.g. Contoso — press Enter for none)",
+        placeHolder: "Contoso",
+      });
+      if (folderName === undefined) return;
+      const grp = folderName.trim();
+
       let username = "";
       let tenantId = "";
       if (authPick.auth === "entra_sso") {
@@ -635,6 +642,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const probeProfile: Record<string, unknown> = {
         id: "",
         name: "Power BI Discovery",
+        group: grp,
         engine: "power_bi",
         auth_mode: authPick.auth,
         host: "",
@@ -644,7 +652,13 @@ export function activate(context: vscode.ExtensionContext): void {
         tenant_id: tenantId,
       };
 
-      type WsInfo = { id: string; name: string; is_on_dedicated_capacity: boolean };
+      type WsInfo = {
+        id: string;
+        name: string;
+        is_on_dedicated_capacity: boolean;
+        tenant_id?: string;
+        user_principal_name?: string;
+      };
       let discovered: WsInfo[] = [];
       try {
         discovered = await vscode.window.withProgress(
@@ -666,18 +680,32 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
+      const normalizePbiHost = (raw: string): string => {
+        const stripped = raw.trim().replace(/^powerbi:\/\/api\.powerbi\.com\/v1\.0\/myorg\//i, "").replace(/\/+$/, "");
+        try {
+          return decodeURIComponent(stripped).trim().toLowerCase();
+        } catch {
+          return stripped.trim().toLowerCase();
+        }
+      };
+
       const existing = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
-      const existingByHost = new Map(
-        existing
-          .filter((c) => c.engine === "power_bi")
-          .map((c) => [c.host.trim().toLowerCase(), c])
-      );
+      const existingByKey = new Map<string, ConnectionProfile>();
+      for (const c of existing) {
+        if (c.engine !== "power_bi") continue;
+        const nh = normalizePbiHost(c.host);
+        if (nh) existingByKey.set(nh, c);
+        const wid = String(c.warehouse || "").trim().toLowerCase();
+        if (wid) existingByKey.set(wid, c);
+      }
 
       const picks = await vscode.window.showQuickPick(
         discovered.map((w) => ({
           label: w.name,
           description: `${w.is_on_dedicated_capacity ? "Fabric / Premium (XMLA)" : "Power BI Pro (REST)"}${
-            existingByHost.has(w.name.trim().toLowerCase()) ? " · already saved" : ""
+            existingByKey.has(w.id.trim().toLowerCase()) || existingByKey.has(normalizePbiHost(w.name))
+              ? " · already saved"
+              : ""
           }`,
           picked: w.is_on_dedicated_capacity,
           ws: w,
@@ -689,13 +717,6 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       if (!picks || picks.length === 0) return;
 
-      const folderName = await vscode.window.showInputBox({
-        prompt: `Optional Folder / Client Group for these ${picks.length} workspace(s) (e.g. Contoso — press Enter for none)`,
-        placeHolder: "Contoso",
-      });
-      if (folderName === undefined) return;
-      const grp = folderName.trim();
-
       let savedCount = 0;
       try {
         await vscode.window.withProgress(
@@ -705,7 +726,9 @@ export function activate(context: vscode.ExtensionContext): void {
           },
           async () => {
             for (const p of picks) {
-              const prev = existingByHost.get(p.ws.name.trim().toLowerCase());
+              const prev =
+                existingByKey.get(p.ws.id.trim().toLowerCase()) ||
+                existingByKey.get(normalizePbiHost(p.ws.name));
               const prof: Record<string, unknown> = {
                 ...(prev || {}),
                 id: prev ? prev.id : "",
@@ -714,10 +737,11 @@ export function activate(context: vscode.ExtensionContext): void {
                 engine: "power_bi",
                 auth_mode: authPick.auth,
                 host: p.ws.name,
+                warehouse: p.ws.id || prev?.warehouse || "",
                 port: 443,
                 database: prev?.database || "",
-                username,
-                tenant_id: tenantId,
+                username: username || p.ws.user_principal_name || prev?.username || "",
+                tenant_id: tenantId || p.ws.tenant_id || prev?.tenant_id || "",
                 password: "",
                 access_token: "",
                 encrypt: true,
@@ -728,7 +752,6 @@ export function activate(context: vscode.ExtensionContext): void {
             }
           }
         );
-        explorer.refresh(true);
         vscode.window.showInformationMessage(
           grp
             ? `Connected ${savedCount} Power BI workspace(s) into folder "${grp}".`
@@ -736,8 +759,12 @@ export function activate(context: vscode.ExtensionContext): void {
         );
       } catch (err) {
         vscode.window.showErrorMessage(
-          `Bulk workspace import failed: ${err instanceof Error ? err.message : String(err)}`
+          `Bulk workspace import failed (${savedCount} saved): ${err instanceof Error ? err.message : String(err)}`
         );
+      } finally {
+        if (savedCount > 0) {
+          explorer.refresh(true);
+        }
       }
     }),
 
@@ -2336,6 +2363,11 @@ export function activate(context: vscode.ExtensionContext): void {
               focusNode: focus.trim() || null,
             });
             openE2eLineagePanel(graph, {
+              hasSqlSources: sqlSources.length > 0,
+              attachedSqlDbs: sqlSources
+                .map((s) => (s.database || s.profile.database || s.profile.name || "").trim().toLowerCase())
+                .filter(Boolean),
+              hasPbiConnection: !!(pbiConn || pbiSources.length > 0 || allPbiConns.length > 0),
               onOpenOrRun: async (node, autoRun) => {
                 if (node.stage === "dax_measure") {
                   const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
@@ -2349,11 +2381,14 @@ export function activate(context: vscode.ExtensionContext): void {
                   } else if (parts.length === 1) {
                     tableName = parts[0];
                   }
-                  if (node.id.startsWith("measure:")) {
-                    const segs = node.id.split(":");
-                    if (segs.length >= 3 && segs[1]) {
-                      targetModel = segs[1];
-                    }
+                  const suffix = `:${rawName}`;
+                  if (
+                    parts.length < 2 &&
+                    node.id.startsWith("measure:") &&
+                    node.id.endsWith(suffix) &&
+                    node.id.length > "measure:".length + suffix.length
+                  ) {
+                    targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
                   }
                   // Resolve "<WorkspaceName> / <ModelName>" in multi-workspace mode
                   let targetPbiConn: ConnectionProfile | null = pbiConn;
@@ -2378,14 +2413,22 @@ export function activate(context: vscode.ExtensionContext): void {
                   const daxQuery = expr
                     ? `DEFINE\n    MEASURE '${safeTable}'[${safeMeasure}] =\n        ${expr.replace(/\n/g, "\n        ")}\n\nEVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`
                     : `EVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`;
-                  await openBoundSqlEditor(
-                    daxQuery,
-                    targetPbiConn,
-                    targetModel || targetPbiConn?.database || "",
-                    rawName.replace(/[^a-zA-Z0-9._-]/g, "_")
-                  );
-                  if (autoRun) {
-                    await runActiveEditorSql("none");
+                  if (targetPbiConn) {
+                    await openBoundSqlEditor(
+                      daxQuery,
+                      targetPbiConn,
+                      targetModel || targetPbiConn.database || "",
+                      rawName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                    );
+                    if (autoRun) {
+                      await runActiveEditorSql("none");
+                    }
+                  } else {
+                    const doc = await vscode.workspace.openTextDocument({
+                      language: "dax",
+                      content: daxQuery,
+                    });
+                    await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
                   }
                   return;
                 }
@@ -2395,16 +2438,21 @@ export function activate(context: vscode.ExtensionContext): void {
                   const subAfterDot = (node.subtitle || "").includes(" · ")
                     ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
                     : "";
-                  const subParts = subAfterDot.split(".");
+                  const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                  const subParts = cleanedSub.split(".");
                   const dbHint = subParts[0]?.trim() || "";
-                  const schemaHint = subParts[1]?.trim() || "";
-                  const matchedSrc =
-                    sqlSources.find(
-                      (s) => dbHint && (s.database || s.profile.database || "").toLowerCase() === dbHint.toLowerCase()
-                    ) || sqlSources[0];
+                  const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                  const matchedSrc = dbHint
+                    ? sqlSources.find(
+                        (s) =>
+                          (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
+                          dbHint.toLowerCase()
+                      )
+                    : sqlSources[0];
                   const targetConn = matchedSrc?.profile ?? null;
                   const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
                   const cleanName = node.label.trim();
+                  const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
                   const sqlText = autoRun
                     ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
                       ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
@@ -2416,7 +2464,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     targetDb,
                     cleanName.replace(/[^a-zA-Z0-9._-]/g, "_")
                   );
-                  if (autoRun) {
+                  if (autoRun && canAutoRunSql) {
                     await runActiveEditorSql("none");
                   }
                   return;
@@ -2676,22 +2724,6 @@ export function activate(context: vscode.ExtensionContext): void {
           };
           if (input.tmdl_path) {
             params.tmdlPath = String(input.tmdl_path);
-          } else if (Array.isArray(input.pbi_sources) && input.pbi_sources.length > 0) {
-            const pbiSources: { profile: ConnectionProfile; database: string }[] = [];
-            for (const item of input.pbi_sources.slice(0, 24)) {
-              if (item && typeof item === "object" && "connection" in item) {
-                const pc = await findConn(String((item as Record<string, unknown>).connection || ""));
-                if (pc.engine === "power_bi") {
-                  const db = (item as Record<string, unknown>).database
-                    ? String((item as Record<string, unknown>).database)
-                    : "__ALL__";
-                  pbiSources.push({ profile: pc, database: db });
-                }
-              }
-            }
-            if (pbiSources.length > 0) {
-              params.pbiSources = pbiSources;
-            }
           } else if (input.connection) {
             const conn = await findConn(String(input.connection || ""));
             if (conn.engine !== "power_bi") {

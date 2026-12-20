@@ -4,7 +4,7 @@
   "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC/AdomdClient, native Browser SSO, Power BI XMLA/VertiPaq Analyzer (.vpax)/Server Timings, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
   "version": "0.8.0",
   "publisher": "streamline-analytics",
-  "license": "MIT",
+  "license": "MS-PL",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
   "repository": {
     "type": "git",
