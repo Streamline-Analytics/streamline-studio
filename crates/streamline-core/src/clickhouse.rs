@@ -446,6 +446,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "ch-test".to_string(),
             name: "CH Mock".to_string(),
+            group: String::new(),
             engine: EngineKind::Clickhouse,
             auth_mode: AuthMode::SqlAuth,
             host: format!("http://127.0.0.1:{}", port),

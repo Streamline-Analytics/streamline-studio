@@ -155,6 +155,7 @@ async fn verify_sqlserver(port: u16, password: String) {
     let profile = ConnectionProfile {
         id: "docker-sql-verify".into(),
         name: "Docker SQL Verify".into(),
+        group: String::new(),
         engine: EngineKind::SqlServer,
         auth_mode: AuthMode::SqlAuth,
         host: "127.0.0.1".into(),

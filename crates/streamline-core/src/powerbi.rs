@@ -1227,3 +1227,667 @@ pub async fn export_model_tables(
 
     Ok(outcomes)
 }
+
+// ---------------- v0.8.0: Diff, BPA, TMDL, Load Test, Params, Lineage, Refreshes, HTML Report ----------------
+
+pub fn diff_vpax_files(
+    before_path: &str,
+    after_path: &str,
+) -> Result<streamline_dax::models::VpaxDiffReport, String> {
+    DaxEngine::diff_vpax_files(Path::new(before_path), Path::new(after_path))
+}
+
+pub fn diff_vpax_reports(
+    before: &VertiPaqReport,
+    after: &VertiPaqReport,
+) -> streamline_dax::models::VpaxDiffReport {
+    DaxEngine::diff_vpax_reports(before, after)
+}
+
+pub fn load_tmdl(path: &str) -> Result<(ModelSchema, VertiPaqReport), String> {
+    DaxEngine::load_tmdl_folder(Path::new(path))
+}
+
+pub fn run_bpa_vpax(
+    path: &str,
+    min_severity: Option<&str>,
+) -> Result<streamline_dax::models::BpaReport, String> {
+    let vp = DaxEngine::import_vpax(Path::new(path))?;
+    Ok(DaxEngine::run_bpa(None, Some(&vp), "vpax", min_severity))
+}
+
+pub fn run_bpa_tmdl(
+    path: &str,
+    min_severity: Option<&str>,
+) -> Result<streamline_dax::models::BpaReport, String> {
+    let (schema, vp) = DaxEngine::load_tmdl_folder(Path::new(path))?;
+    Ok(DaxEngine::run_bpa(Some(&schema), Some(&vp), "tmdl", min_severity))
+}
+
+pub async fn run_bpa_live(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    min_severity: Option<&str>,
+) -> Result<streamline_dax::models::BpaReport, String> {
+    let db = database.unwrap_or("");
+    let schema = load_schema(profile, db).await?;
+    let vp = analyze_vertipaq(profile, database, &VertiPaqOptions::default(), None)
+        .await
+        .ok();
+    Ok(DaxEngine::run_bpa(
+        Some(&schema),
+        vp.as_ref(),
+        "live",
+        min_severity,
+    ))
+}
+
+pub fn extract_dax_parameters(dax: &str) -> Vec<String> {
+    DaxEngine::extract_dax_parameters(dax)
+}
+
+pub fn bind_dax_parameters(
+    dax: &str,
+    params: &[streamline_dax::models::DaxParameterValue],
+) -> Result<String, String> {
+    DaxEngine::bind_dax_parameters(dax, params)
+}
+
+pub async fn measure_lineage_live(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    focus_measure: Option<&str>,
+) -> Result<streamline_dax::models::MeasureLineageGraph, String> {
+    let db = database.unwrap_or("");
+    let schema = load_schema(profile, db).await?;
+    Ok(DaxEngine::build_measure_lineage(&schema, focus_measure))
+}
+
+pub fn measure_lineage_tmdl(
+    path: &str,
+    focus_measure: Option<&str>,
+) -> Result<streamline_dax::models::MeasureLineageGraph, String> {
+    let (schema, _) = DaxEngine::load_tmdl_folder(Path::new(path))?;
+    Ok(DaxEngine::build_measure_lineage(&schema, focus_measure))
+}
+
+pub async fn run_load_test(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    cfg: &streamline_dax::models::LoadTestConfig,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<streamline_dax::models::LoadTestReport, String> {
+    let tok = resolve_token(profile).await?;
+    let target = build_target(profile, database);
+    let model_label = database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.database.trim());
+    DaxEngine::run_load_test(&target, tok.as_deref(), model_label, cfg, cancel).await
+}
+
+pub async fn get_refresh_history(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    top: usize,
+) -> Result<Vec<streamline_dax::models::RefreshHistoryEntry>, String> {
+    if is_local_desktop(profile) {
+        return Err("Refresh history is only available for Power BI / Microsoft Fabric cloud Semantic Models.".to_string());
+    }
+    let tok = resolve_token(profile)
+        .await?
+        .ok_or_else(|| "Power BI token required for refresh history.".to_string())?;
+    let model = database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.database.trim());
+    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    DaxEngine::get_refresh_history(profile.host.trim(), ws_id, model, ds_id, &tok, top).await
+}
+
+pub fn generate_audit_html_report(
+    input: &streamline_dax::models::AuditHtmlReportInput,
+) -> String {
+    DaxEngine::generate_audit_html_report(input)
+}
+
+pub fn write_audit_html_report(
+    input: &streamline_dax::models::AuditHtmlReportInput,
+    path: &str,
+) -> Result<u64, String> {
+    DaxEngine::write_audit_html_report(input, Path::new(path))
+}
+
+pub fn now_utc_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Build an End-to-End Cross-Stack Data Lineage graph bridging one OR MULTIPLE
+/// Tier 1 & Tier 2 SQL Workspaces / Lakehouses / Databases (e.g. Bronze + Silver + Gold
+/// across different Fabric workspaces or Databricks catalogs!) -> Power Query M / DirectLake
+/// Partitions -> Semantic Model Tables -> DAX Measures -> PBIP Power BI Report Visuals & Pages.
+/// Supports a single Power BI semantic model, ALL models in a workspace (`__ALL__`), or
+/// multiple Power BI workspaces via `build_e2e_lineage_multi_pbi`.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_e2e_lineage(
+    pbi_profile: Option<&ConnectionProfile>,
+    pbi_database: Option<&str>,
+    tmdl_path: Option<&str>,
+    report_path: Option<&str>,
+    sql_sources: &[crate::models::SqlLineageSource],
+    sql_max_objects: usize,
+    focus_node: Option<&str>,
+) -> Result<streamline_dax::models::E2eLineageGraph, String> {
+    let single_pbi: Vec<crate::models::SqlLineageSource> = match pbi_profile {
+        Some(p) => vec![crate::models::SqlLineageSource {
+            profile: p.clone(),
+            database: pbi_database
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| p.database.clone()),
+        }],
+        None => Vec::new(),
+    };
+    build_e2e_lineage_multi_pbi(
+        &single_pbi,
+        tmdl_path,
+        report_path,
+        sql_sources,
+        sql_max_objects,
+        focus_node,
+    )
+    .await
+}
+
+/// Multi-workspace Power BI + Multi-workspace SQL End-to-End Cross-Stack Data Lineage.
+/// Concurrently scans up to 24 Power BI workspaces (and up to 60 semantic models total)
+/// while namespacing models as `<Workspace> / <Model>` whenever multiple workspaces are attached.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_e2e_lineage_multi_pbi(
+    pbi_sources: &[crate::models::SqlLineageSource],
+    tmdl_path: Option<&str>,
+    report_path: Option<&str>,
+    sql_sources: &[crate::models::SqlLineageSource],
+    sql_max_objects: usize,
+    focus_node: Option<&str>,
+) -> Result<streamline_dax::models::E2eLineageGraph, String> {
+    // 1. Load Semantic Model schema(s) + shared expressions (single model, ALL models in 1..24 workspaces, PBIP/TMDL, or SQL-only)
+    let mut extra_warnings: Vec<String> = Vec::new();
+    let mut workspace_label: Option<String> = None;
+    let (schemas, shared_exprs, auto_report_root) = if let Some(tp) = tmdl_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tp_owned = tp.to_string();
+        let (sch, exprs) = tokio::task::spawn_blocking(move || {
+            let p = Path::new(&tp_owned);
+            let (s, _) = DaxEngine::load_tmdl_folder(p)?;
+            let e = streamline_dax::tmdl::load_tmdl_expressions(p);
+            Ok::<_, String>((s, e))
+        })
+        .await
+        .map_err(|e| format!("TMDL load task failed: {}", e))??;
+        (vec![sch], exprs, Some(tp.to_string()))
+    } else if !pbi_sources.is_empty() {
+        const MAX_PBI_WORKSPACES: usize = 24;
+        const MAX_TOTAL_MODELS: usize = 60;
+        const MAX_SINGLE_WS_MODELS: usize = 20;
+
+        let capped_pbi = &pbi_sources[..pbi_sources.len().min(MAX_PBI_WORKSPACES)];
+        if pbi_sources.len() > MAX_PBI_WORKSPACES {
+            extra_warnings.push(format!(
+                "Capped Power BI trace to first {} of {} workspaces.",
+                MAX_PBI_WORKSPACES,
+                pbi_sources.len()
+            ));
+        }
+        let multi_ws = capped_pbi.len() > 1;
+        if multi_ws {
+            workspace_label = Some(format!("{} Workspaces", capped_pbi.len()));
+        }
+
+        // Phase A: Expand each workspace into concrete (workspace_profile, model_name) pairs
+        let mut target_models: Vec<(usize, ConnectionProfile, String)> = Vec::new();
+        let mut seq_idx = 0usize;
+
+        if multi_ws {
+            let list_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let mut list_set = tokio::task::JoinSet::new();
+            for (ws_idx, psrc) in capped_pbi.iter().enumerate() {
+                let prof = psrc.profile.clone();
+                let db_req = psrc.database.trim().to_string();
+                let sem_c = list_sem.clone();
+                list_set.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await.ok();
+                    let want_all = db_req.is_empty()
+                        || db_req.eq_ignore_ascii_case("__all__")
+                        || db_req == "*";
+                    if want_all {
+                        match list_databases(&prof).await {
+                            Ok(all_dbs) => {
+                                let non_sys: Vec<String> = all_dbs
+                                    .iter()
+                                    .filter(|d| !d.eq_ignore_ascii_case("Report Usage Metrics Model"))
+                                    .cloned()
+                                    .collect();
+                                let picked = if non_sys.is_empty() { all_dbs } else { non_sys };
+                                (ws_idx, prof, Ok(picked))
+                            }
+                            Err(e) => (ws_idx, prof, Err(e)),
+                        }
+                    } else {
+                        (ws_idx, prof, Ok(vec![db_req]))
+                    }
+                });
+            }
+            let mut listed: Vec<(usize, ConnectionProfile, Result<Vec<String>, String>)> = Vec::new();
+            while let Some(joined) = list_set.join_next().await {
+                match joined {
+                    Ok(item) => listed.push(item),
+                    Err(e) => extra_warnings.push(format!("Workspace listing task failed: {}", e)),
+                }
+            }
+            listed.sort_by_key(|(ws_idx, _, _)| *ws_idx);
+            for (_ws_idx, prof, res) in listed {
+                match res {
+                    Ok(models) => {
+                        for mdb in models {
+                            target_models.push((seq_idx, prof.clone(), mdb));
+                            seq_idx += 1;
+                        }
+                    }
+                    Err(e) => {
+                        extra_warnings.push(format!("Skipped workspace '{}': {}", prof.name, e));
+                    }
+                }
+            }
+            if target_models.len() > MAX_TOTAL_MODELS {
+                extra_warnings.push(format!(
+                    "Capped multi-workspace trace to first {} of {} semantic models across {} workspaces.",
+                    MAX_TOTAL_MODELS,
+                    target_models.len(),
+                    capped_pbi.len()
+                ));
+                target_models.truncate(MAX_TOTAL_MODELS);
+            }
+        } else {
+            let psrc = &capped_pbi[0];
+            let prof = &psrc.profile;
+            let db = psrc.database.trim();
+            let eff_db = if db.is_empty() { prof.database.trim() } else { db };
+            if eff_db.eq_ignore_ascii_case("__all__") || eff_db == "*" {
+                workspace_label = Some(prof.name.clone());
+                let all_dbs = list_databases(prof).await?;
+                let filtered: Vec<String> = {
+                    let non_sys: Vec<String> = all_dbs
+                        .iter()
+                        .filter(|d| !d.eq_ignore_ascii_case("Report Usage Metrics Model"))
+                        .cloned()
+                        .collect();
+                    if non_sys.is_empty() {
+                        all_dbs
+                    } else {
+                        non_sys
+                    }
+                };
+                if filtered.len() > MAX_SINGLE_WS_MODELS {
+                    extra_warnings.push(format!(
+                        "Capped workspace trace to first {} of {} semantic models.",
+                        MAX_SINGLE_WS_MODELS,
+                        filtered.len()
+                    ));
+                }
+                for mdb in filtered.into_iter().take(MAX_SINGLE_WS_MODELS) {
+                    target_models.push((seq_idx, prof.clone(), mdb));
+                    seq_idx += 1;
+                }
+            } else {
+                target_models.push((0, prof.clone(), eff_db.to_string()));
+            }
+        }
+
+        // Phase B: Load all target semantic model schemas concurrently
+        if target_models.len() == 1 && !multi_ws {
+            let (_, prof, mdb) = &target_models[0];
+            let sch = load_schema(prof, mdb).await?;
+            (vec![sch], std::collections::HashMap::new(), None)
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(if multi_ws { 6 } else { 4 }));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, p_clone, mdb) in target_models {
+                let sem_clone = sem.clone();
+                let ws_name = p_clone.name.clone();
+                join_set.spawn(async move {
+                    let _permit = sem_clone.acquire_owned().await.ok();
+                    let res = load_schema(&p_clone, &mdb).await;
+                    (idx, ws_name, mdb, res)
+                });
+            }
+            let mut loaded: Vec<(usize, streamline_dax::models::ModelSchema)> = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((idx, ws_name, _mdb, Ok(mut sch))) => {
+                        if multi_ws {
+                            sch.database_name = format!("{} / {}", ws_name, sch.database_name);
+                        }
+                        loaded.push((idx, sch));
+                    }
+                    Ok((_idx, ws_name, mdb, Err(err))) => {
+                        extra_warnings.push(format!(
+                            "Skipped '{}' in '{}': {}",
+                            mdb, ws_name, err
+                        ));
+                    }
+                    Err(err) => {
+                        extra_warnings.push(format!("Workspace model load task failed: {}", err));
+                    }
+                }
+            }
+            loaded.sort_by_key(|(idx, _)| *idx);
+            let sch_list: Vec<_> = loaded.into_iter().map(|(_, s)| s).collect();
+            if sch_list.is_empty() && sql_sources.is_empty() {
+                return Err(if multi_ws {
+                    format!(
+                        "Could not load any semantic models across {} selected Power BI workspaces.",
+                        capped_pbi.len()
+                    )
+                } else {
+                    format!(
+                        "Could not load any semantic models from workspace '{}'.",
+                        capped_pbi[0].profile.name
+                    )
+                });
+            }
+            (sch_list, std::collections::HashMap::new(), None)
+        }
+    } else if !sql_sources.is_empty() {
+        (Vec::new(), std::collections::HashMap::new(), None)
+    } else {
+        return Err(
+            "Provide a Power BI Semantic Model, a local PBIP / .SemanticModel TMDL path, or at least one SQL workspace."
+                .to_string(),
+        );
+    };
+
+    // 2. Discover & parse PBIP Power BI .Report visuals & pages (offloaded to blocking pool)
+    let report_source = report_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(auto_report_root.as_deref())
+        .map(String::from);
+    let parsed_report = match report_source {
+        Some(rp) => tokio::task::spawn_blocking(move || {
+            streamline_dax::e2e_lineage::discover_and_parse_pbip_report(Path::new(&rp))
+        })
+        .await
+        .map_err(|e| format!("PBIP report parse task failed: {}", e))??,
+        None => None,
+    };
+
+    // 3. Optionally expand 1..=16 upstream Tier 1 / Tier 2 SQL Workspaces / Lakehouses / Databases
+    let mut sql_nodes: Vec<streamline_dax::models::ExternalSqlNode> = Vec::new();
+    let mut sql_edges: Vec<streamline_dax::models::ExternalSqlEdge> = Vec::new();
+    let mut sql_engines_seen: Vec<String> = Vec::new();
+    let mut sql_dbs_seen: Vec<String> = Vec::new();
+
+    let capped_sources = &sql_sources[..sql_sources.len().min(16)];
+    if sql_sources.len() > 16 {
+        extra_warnings.push(format!(
+            "Capped upstream SQL sources to first 16 (requested {}).",
+            sql_sources.len()
+        ));
+    }
+    let multi_source = capped_sources.len() > 1;
+    let cap_per_source = if multi_source {
+        sql_max_objects.clamp(10, 120)
+    } else {
+        sql_max_objects.clamp(10, 250)
+    };
+    let effective_db_labels: Vec<String> = capped_sources
+        .iter()
+        .map(|src| {
+            let sdb = if !src.database.trim().is_empty() {
+                src.database.trim()
+            } else {
+                src.profile.database.trim()
+            };
+            if !sdb.is_empty() {
+                sdb.to_string()
+            } else {
+                src.profile.name.trim().to_string()
+            }
+        })
+        .collect();
+
+    let sql_focus_for_source: Option<String> = focus_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let low = raw.to_ascii_lowercase();
+            if low.starts_with("measure:")
+                || low.starts_with("pbi_table:")
+                || low.starts_with("visual:")
+                || low.starts_with("page:")
+                || low.starts_with("pbi_model:")
+                || low.starts_with("dataflow:")
+                || low.starts_with("excel_")
+                || low.starts_with("ext:")
+            {
+                return None;
+            }
+            let stripped = if low.starts_with("sql:") { &raw[4..] } else { raw };
+            let obj = if let Some(pos) = stripped.rfind(':') {
+                &stripped[pos + 1..]
+            } else {
+                stripped
+            };
+            let trimmed = obj.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+    // Expand SQL sources from downstream -> upstream (e.g. Silver first, then Bronze) when focused
+    // so upstream Lakehouses (Bronze) can surgically match ALL discovered Silver tables across 500+
+    // objects, while still emitting `sql_nodes` in the user's exact upstream -> downstream chain order!
+    let mut per_source_nodes: Vec<Vec<streamline_dax::models::ExternalSqlNode>> =
+        vec![Vec::new(); capped_sources.len()];
+    let mut per_source_edges: Vec<Vec<streamline_dax::models::ExternalSqlEdge>> =
+        vec![Vec::new(); capped_sources.len()];
+    let mut downstream_target_stems: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    let eval_indices: Vec<usize> = if multi_source && sql_focus_for_source.is_some() {
+        (0..capped_sources.len()).rev().collect()
+    } else {
+        (0..capped_sources.len()).collect()
+    };
+
+    for src_idx in eval_indices {
+        let src = &capped_sources[src_idx];
+        let sprof = &src.profile;
+        let eng_str = serde_json::to_value(&sprof.engine)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("{:?}", sprof.engine).to_ascii_lowercase());
+        if eng_str == "power_bi" {
+            extra_warnings.push(format!(
+                "Skipped '{}': upstream SQL source cannot be a Power BI engine.",
+                sprof.name
+            ));
+            continue;
+        }
+        let sdb = if !src.database.trim().is_empty() {
+            src.database.trim()
+        } else {
+            sprof.database.trim()
+        };
+        if !sql_engines_seen.contains(&eng_str) {
+            sql_engines_seen.push(eng_str.clone());
+        }
+        let db_label = effective_db_labels[src_idx].clone();
+
+        // Prefix node IDs with effective db_label (and workspace index if duplicate DB labels exist across workspaces)
+        let prefix = if multi_source {
+            let dup_db = effective_db_labels
+                .iter()
+                .enumerate()
+                .any(|(j, lbl)| j != src_idx && lbl.eq_ignore_ascii_case(&db_label));
+            if dup_db {
+                format!("{}#{}::", db_label, src_idx + 1)
+            } else {
+                format!("{}:", db_label)
+            }
+        } else {
+            String::new()
+        };
+
+        // If we already found focused downstream Silver/Gold tables and are now expanding an upstream
+        // Lakehouse (e.g. Bronze), check target-matched Bronze objects directly across the full DB!
+        let er_res = if !downstream_target_stems.is_empty() && sql_focus_for_source.is_some() {
+            match crate::power_tools::build_er_lineage_for_targets(
+                sprof,
+                sdb,
+                &downstream_target_stems,
+                cap_per_source,
+            )
+            .await
+            {
+                Ok(er) if !er.nodes.is_empty() => Ok(er),
+                _ => {
+                    crate::power_tools::build_er_lineage_scoped(
+                        sprof,
+                        sdb,
+                        cap_per_source,
+                        sql_focus_for_source.as_deref(),
+                        None,
+                    )
+                    .await
+                }
+            }
+        } else {
+            crate::power_tools::build_er_lineage_scoped(
+                sprof,
+                sdb,
+                cap_per_source,
+                sql_focus_for_source.as_deref(),
+                None,
+            )
+            .await
+        };
+
+        match er_res {
+            Ok(er) => {
+                for n in er.nodes {
+                    // Collect stems & any 3-part SQL refs so earlier Lakehouses (Bronze) can match them!
+                    let nlow = n.name.to_ascii_lowercase();
+                    let qid = format!("{}.{}", n.schema, n.name).to_ascii_lowercase();
+                    let stem = streamline_dax::e2e_lineage::medallion_core_stem(&n.name);
+                    let norm: String = n
+                        .name
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    downstream_target_stems.insert(nlow);
+                    downstream_target_stems.insert(qid);
+                    if !norm.is_empty() {
+                        downstream_target_stems.insert(norm);
+                    }
+                    if stem.len() >= 4 {
+                        downstream_target_stems.insert(stem);
+                    }
+                    if !n.ddl.trim().is_empty() {
+                        for (_rdb, rsch, rtbl) in
+                            streamline_dax::e2e_lineage::extract_qualified_sql_table_refs(&n.ddl)
+                        {
+                            let tl = rtbl.to_ascii_lowercase();
+                            if !rsch.is_empty() {
+                                downstream_target_stems
+                                    .insert(format!("{}.{}", rsch.to_ascii_lowercase(), tl));
+                            }
+                            downstream_target_stems.insert(tl);
+                            let rst = streamline_dax::e2e_lineage::medallion_core_stem(&rtbl);
+                            if rst.len() >= 4 {
+                                downstream_target_stems.insert(rst);
+                            }
+                        }
+                    }
+
+                    per_source_nodes[src_idx].push(streamline_dax::models::ExternalSqlNode {
+                        id: format!("{}{}", prefix, n.id),
+                        schema: n.schema,
+                        name: n.name,
+                        kind: n.kind,
+                        engine: eng_str.clone(),
+                        database: db_label.clone(),
+                        columns: n
+                            .columns
+                            .into_iter()
+                            .map(|c| {
+                                if c.is_primary_key {
+                                    format!("PK {} ({})", c.name, c.data_type)
+                                } else {
+                                    format!("{} ({})", c.name, c.data_type)
+                                }
+                            })
+                            .collect(),
+                        ddl: n.ddl,
+                    });
+                }
+                for e in er.edges {
+                    per_source_edges[src_idx].push(streamline_dax::models::ExternalSqlEdge {
+                        from_id: format!("{}{}", prefix, e.from_id),
+                        to_id: format!("{}{}", prefix, e.to_id),
+                        kind: e.kind,
+                        label: e.label,
+                    });
+                }
+            }
+            Err(err) => {
+                extra_warnings.push(format!(
+                    "SQL lineage expansion on '{}' ({}) failed: {}",
+                    sprof.name, db_label, err
+                ));
+            }
+        }
+    }
+
+    // Emit nodes & DB labels strictly in the user's upstream -> downstream SQL CHAIN order (e.g. Bronze -> Silver -> Gold)
+    for (idx, lbl) in effective_db_labels.into_iter().enumerate() {
+        if !sql_dbs_seen.contains(&lbl) {
+            sql_dbs_seen.push(lbl);
+        }
+        sql_nodes.append(&mut per_source_nodes[idx]);
+        sql_edges.append(&mut per_source_edges[idx]);
+    }
+
+    let sql_engine_out = if sql_engines_seen.is_empty() {
+        None
+    } else {
+        Some(sql_engines_seen.join(", "))
+    };
+    let sql_db_out = if sql_dbs_seen.is_empty() {
+        None
+    } else {
+        Some(sql_dbs_seen.join(" → "))
+    };
+
+    let mut graph = streamline_dax::e2e_lineage::build_e2e_lineage_multi(
+        &schemas,
+        workspace_label.as_deref(),
+        &shared_exprs,
+        parsed_report.as_ref(),
+        &sql_nodes,
+        &sql_edges,
+        sql_engine_out,
+        sql_db_out,
+        focus_node,
+    );
+    graph.warnings.extend(extra_warnings);
+    Ok(graph)
+}

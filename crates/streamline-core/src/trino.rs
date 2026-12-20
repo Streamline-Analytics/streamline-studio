@@ -450,6 +450,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "trino-test".to_string(),
             name: "Trino Mock".to_string(),
+            group: String::new(),
             engine: EngineKind::Trino,
             auth_mode: AuthMode::None,
             host: format!("http://127.0.0.1:{}", port),

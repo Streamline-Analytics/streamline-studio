@@ -447,6 +447,8 @@ html, body, #root {
 .tree-row.active {
   background: var(--active-row-bg);
   color: var(--active-row-text);
+  font-weight: 600;
+  box-shadow: inset 2.5px 0 0 var(--accent-sql);
 }
 
 .tree-meta {
@@ -919,29 +921,47 @@ html, body, #root {
 /* Right-click SSMS Context Menu */
 .ctx-menu {
   position: fixed;
-  min-width: 210px;
+  min-width: 188px;
+  max-width: 280px;
   background: var(--bg-menu);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 4px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+  border-radius: 7px;
+  padding: 3px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   z-index: 100;
+}
+
+.ctx-header {
+  padding: 4px 8px 5px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ctx-item {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 6px;
+  padding: 4px 8px;
   border: none;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 11.5px;
+  line-height: 1.35;
   text-align: left;
   cursor: pointer;
-  max-width: 320px;
+  max-width: 274px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -955,7 +975,7 @@ html, body, #root {
 .ctx-sep {
   height: 1px;
   background: var(--border);
-  margin: 4px 6px;
+  margin: 3px 6px;
 }
 
 /* Settings Modal */
@@ -1879,4 +1899,24 @@ html, body, #root {
   background: rgba(22, 163, 74, 0.12);
   border-color: rgba(22, 163, 74, 0.45);
   color: #15803d;
+}
+
+textarea.text-input {
+  height: auto;
+  min-height: 72px;
+  padding: 6px 9px;
+  line-height: 1.45;
+}
+
+.data-grid-wrap-cells td {
+  white-space: normal;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+  font-family: var(--font-sans);
+}
+
+.spin {
+  animation: ai-spin 1s linear infinite;
 }

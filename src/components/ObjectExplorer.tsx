@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronRight,
@@ -6,6 +6,8 @@ import {
   Database,
   Folder,
   FolderOpen,
+  FolderPlus,
+  FolderInput,
   Table2,
   Eye,
   Code2,
@@ -27,6 +29,9 @@ import {
   Blocks,
   GitBranch,
   Layers,
+  ShieldCheck,
+  History,
+  Workflow,
 } from "lucide-react";
 import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
 
@@ -34,10 +39,13 @@ interface Props {
   width: number;
   connections: ConnectionProfile[];
   activeConnectionId: string | null;
+  activeDatabase?: string | null;
   onSelectConnection: (conn: ConnectionProfile) => void;
   onNewConnection: () => void;
   onEditConnection: (conn: ConnectionProfile) => void;
   onDeleteConnection: (id: string) => void;
+  onMoveConnectionToGroup?: (conn: ConnectionProfile, group: string) => Promise<void> | void;
+  onRenameGroup?: (oldGroup: string, newGroup: string) => Promise<void> | void;
   onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onProfileObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
@@ -48,6 +56,10 @@ interface Props {
   onQueryBuilderDatabase?: (conn: ConnectionProfile, db: string) => void;
   onAllQueriesDatabase?: (conn: ConnectionProfile, db: string) => void;
   onExportDataDatabase?: (conn: ConnectionProfile, db: string, preselectTable?: string) => void;
+  onBpaDatabase?: (conn: ConnectionProfile, db: string) => void;
+  onRefreshHistoryDatabase?: (conn: ConnectionProfile, db: string) => void;
+  onLineageMeasure?: (conn: ConnectionProfile, db: string, measureName?: string) => void;
+  onE2eTrace?: (conn: ConnectionProfile, db: string, focusObj?: string) => void;
   onDatabasesLoaded?: (connId: string, dbs: string[]) => void;
   onSelectDatabase?: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
@@ -57,7 +69,13 @@ interface Props {
 type ContextTarget =
   | { kind: "object"; x: number; y: number; conn: ConnectionProfile; db: string; obj: ObjectItem }
   | { kind: "column"; x: number; y: number; conn: ConnectionProfile; db: string; table: ObjectItem; col: ColumnItem }
-  | { kind: "database"; x: number; y: number; conn: ConnectionProfile; db: string };
+  | { kind: "database"; x: number; y: number; conn: ConnectionProfile; db: string }
+  | { kind: "connection"; x: number; y: number; conn: ConnectionProfile }
+  | { kind: "folder"; x: number; y: number; folderName: string };
+
+type FolderPromptState =
+  | { mode: "new"; conn?: ConnectionProfile }
+  | { mode: "rename"; oldName: string };
 
 interface FolderGroup {
   id: string;
@@ -70,10 +88,13 @@ export const ObjectExplorer: React.FC<Props> = ({
   width,
   connections,
   activeConnectionId,
+  activeDatabase,
   onSelectConnection,
   onNewConnection,
   onEditConnection,
   onDeleteConnection,
+  onMoveConnectionToGroup,
+  onRenameGroup,
   onSelectTop1000,
   onCountRows,
   onProfileObject,
@@ -84,6 +105,10 @@ export const ObjectExplorer: React.FC<Props> = ({
   onQueryBuilderDatabase,
   onAllQueriesDatabase,
   onExportDataDatabase,
+  onBpaDatabase,
+  onRefreshHistoryDatabase,
+  onLineageMeasure,
+  onE2eTrace,
   onDatabasesLoaded,
   onSelectDatabase,
   onCopyText,
@@ -96,9 +121,106 @@ export const ObjectExplorer: React.FC<Props> = ({
   const [objects, setObjects] = useState<Record<string, ObjectItem[]>>({});
   const [columns, setColumns] = useState<Record<string, ColumnItem[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextTarget | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const [ctxPos, setCtxPos] = useState<{ left: number; top: number } | null>(null);
+
+  // Connection Folders (persisted custom folders + collapsed state + inline folder prompt + drag & drop)
+  const [customFolders, setCustomFolders] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("streamline_conn_folders");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x.trim()) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem("streamline_conn_folders_collapsed");
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const [folderPrompt, setFolderPrompt] = useState<FolderPromptState | null>(null);
+  const [folderInput, setFolderInput] = useState("");
+  const [dragConnId, setDragConnId] = useState<string | null>(null);
+  const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("streamline_conn_folders", JSON.stringify(customFolders));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [customFolders]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("streamline_conn_folders_collapsed", JSON.stringify(collapsedFolders));
+    } catch {
+      // ignore
+    }
+  }, [collapsedFolders]);
+
+  const folderNames = useMemo(() => {
+    const set = new Set<string>(customFolders.map((f) => f.trim()).filter(Boolean));
+    for (const c of connections) {
+      const g = (c.group || "").trim();
+      if (g) set.add(g);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [connections, customFolders]);
+
+  const toggleConnFolder = (name: string) => {
+    setCollapsedFolders((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  const commitFolderPrompt = async () => {
+    if (!folderPrompt) return;
+    const clean = folderInput.trim();
+    if (!clean) {
+      setFolderPrompt(null);
+      setFolderInput("");
+      return;
+    }
+    if (folderPrompt.mode === "new") {
+      setCustomFolders((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+      setCollapsedFolders((prev) => ({ ...prev, [clean]: false }));
+      if (folderPrompt.conn && onMoveConnectionToGroup) {
+        await onMoveConnectionToGroup(folderPrompt.conn, clean);
+      }
+    } else if (folderPrompt.mode === "rename") {
+      const oldName = folderPrompt.oldName;
+      if (clean !== oldName) {
+        setCustomFolders((prev) => {
+          const next = prev.filter((f) => f !== oldName);
+          return next.includes(clean) ? next : [...next, clean];
+        });
+        setCollapsedFolders((prev) => {
+          const next = { ...prev };
+          next[clean] = prev[oldName] ?? false;
+          delete next[oldName];
+          return next;
+        });
+        if (onRenameGroup) {
+          await onRenameGroup(oldName, clean);
+        }
+      }
+    }
+    setFolderPrompt(null);
+    setFolderInput("");
+  };
+
+  const handleUngroupFolder = async (folderName: string) => {
+    setCustomFolders((prev) => prev.filter((f) => f !== folderName));
+    if (onRenameGroup) {
+      await onRenameGroup(folderName, "");
+    }
+  };
 
   useLayoutEffect(() => {
     if (!ctxMenu) {
@@ -175,11 +297,13 @@ export const ObjectExplorer: React.FC<Props> = ({
   };
 
   const toggleObject = async (conn: ConnectionProfile, db: string, obj: ObjectItem) => {
+    onSelectDatabase?.(conn, db);
+    const key = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
+    setSelectedKey(key);
     if (conn.engine === "power_bi" && (obj.kind === "FUNCTION" || obj.kind === "CALC_GROUP")) {
       onScriptObject(conn, db, obj);
       return;
     }
-    const key = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
     const willOpen = !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
     if (willOpen && !columns[key] && (obj.kind === "TABLE" || obj.kind === "VIEW")) {
@@ -206,14 +330,27 @@ export const ObjectExplorer: React.FC<Props> = ({
     <aside className="sidebar" style={{ width }}>
       <div className="sidebar-header">
         <span>Object Explorer</span>
-        <button
-          className="btn btn-ghost"
-          style={{ height: 22, padding: "0 6px" }}
-          onClick={onNewConnection}
-          title="New Connection"
-        >
-          <Plus size={14} />
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+          <button
+            className="btn btn-ghost"
+            style={{ height: 22, padding: "0 5px" }}
+            onClick={() => {
+              setFolderPrompt({ mode: "new" });
+              setFolderInput("");
+            }}
+            title="New Connection Folder (group connections by client or environment)"
+          >
+            <FolderPlus size={13} />
+          </button>
+          <button
+            className="btn btn-ghost"
+            style={{ height: 22, padding: "0 6px" }}
+            onClick={onNewConnection}
+            title="New Connection"
+          >
+            <Plus size={14} />
+          </button>
+        </div>
       </div>
       <div className="sidebar-search">
         <input
@@ -224,23 +361,114 @@ export const ObjectExplorer: React.FC<Props> = ({
         />
       </div>
 
-      <div className="sidebar-tree">
-        {connections.length === 0 && (
+      {folderPrompt && (
+        <div
+          style={{
+            margin: "0 8px 6px",
+            padding: "6px 8px",
+            borderRadius: 6,
+            border: "1px solid var(--accent-sql)",
+            background: "var(--bg-elevated)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+          }}
+        >
+          <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-secondary)" }}>
+            {folderPrompt.mode === "rename"
+              ? `Rename folder "${folderPrompt.oldName}"`
+              : folderPrompt.conn
+              ? `New folder for "${folderPrompt.conn.name}"`
+              : "New connection folder"}
+          </div>
+          <div style={{ display: "flex", gap: 4 }}>
+            <input
+              autoFocus
+              className="text-input"
+              style={{ flex: 1, height: 24, fontSize: 11.5 }}
+              placeholder="e.g. Contoso, Production, Finance..."
+              value={folderInput}
+              onChange={(e) => setFolderInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void commitFolderPrompt();
+                if (e.key === "Escape") {
+                  setFolderPrompt(null);
+                  setFolderInput("");
+                }
+              }}
+            />
+            <button
+              className="btn btn-primary"
+              style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+              onClick={() => void commitFolderPrompt()}
+            >
+              Save
+            </button>
+            <button
+              className="btn"
+              style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+              onClick={() => {
+                setFolderPrompt(null);
+                setFolderInput("");
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        className="sidebar-tree"
+        onDragOver={(e) => {
+          if (dragConnId) {
+            e.preventDefault();
+          }
+        }}
+        onDrop={(e) => {
+          if (!dragConnId) return;
+          e.preventDefault();
+          const dragged = connections.find((c) => c.id === dragConnId);
+          setDragConnId(null);
+          setDragOverFolder(null);
+          if (dragged && (dragged.group || "").trim() && onMoveConnectionToGroup) {
+            void onMoveConnectionToGroup(dragged, "");
+          }
+        }}
+      >
+        {connections.length === 0 && folderNames.length === 0 && (
           <div style={{ padding: 14, color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
             No connections yet. Click <strong>+</strong> to add Fabric, SQL Server, Athena, Snowflake, Databricks, PostgreSQL, BigQuery, DuckDB, MySQL, ClickHouse, Trino, or SQLite.
           </div>
         )}
 
-        {connections.map((conn) => {
-          const cKey = `conn:${conn.id}`;
-          const cOpen = !!expanded[cKey];
-          const dbs = databases[conn.id] || [];
-          return (
-            <div key={conn.id}>
-              <div
-                className={`tree-row ${activeConnectionId === conn.id ? "active" : ""}`}
-                onClick={() => toggleConn(conn)}
-              >
+        {(() => {
+          const renderConnection = (conn: ConnectionProfile, nested = false) => {
+            const cKey = `conn:${conn.id}`;
+            const cOpen = !!expanded[cKey];
+            const dbs = databases[conn.id] || [];
+            return (
+              <div key={conn.id} style={nested ? { paddingLeft: 12 } : undefined}>
+                <div
+                  className={`tree-row ${activeConnectionId === conn.id ? "active" : ""}`}
+                  draggable={!!onMoveConnectionToGroup}
+                  onDragStart={(e) => {
+                    setDragConnId(conn.id);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", conn.id);
+                  }}
+                  onDragEnd={() => {
+                    setDragConnId(null);
+                    setDragOverFolder(null);
+                  }}
+                  onClick={() => toggleConn(conn)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectConnection(conn);
+                    setCtxMenu({ kind: "connection", x: e.clientX, y: e.clientY, conn });
+                  }}
+                >
                 {cOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className={`badge badge-${conn.engine}`}>
                   {conn.engine === "sql_server"
@@ -366,14 +594,16 @@ export const ObjectExplorer: React.FC<Props> = ({
                     });
                   }
 
+                  const isActiveDb = activeConnectionId === conn.id && activeDatabase === db;
                   return (
                     <div key={dbKey} style={{ paddingLeft: 12 }}>
                       <div
-                        className="tree-row"
+                        className={`tree-row ${isActiveDb ? "active" : ""}`}
                         onClick={() => toggleDb(conn, db)}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          onSelectDatabase?.(conn, db);
                           setCtxMenu({ kind: "database", x: e.clientX, y: e.clientY, conn, db });
                         }}
                       >
@@ -449,11 +679,13 @@ export const ObjectExplorer: React.FC<Props> = ({
                                   return (
                                     <div key={oKey} style={{ paddingLeft: 14 }}>
                                       <div
-                                        className="tree-row"
+                                        className={`tree-row ${selectedKey === oKey ? "active" : ""}`}
                                         onClick={() => toggleObject(conn, db, obj)}
                                         onContextMenu={(e) => {
                                           e.preventDefault();
                                           e.stopPropagation();
+                                          onSelectDatabase?.(conn, db);
+                                          setSelectedKey(oKey);
                                           setCtxMenu({
                                             kind: "object",
                                             x: e.clientX,
@@ -576,9 +808,86 @@ export const ObjectExplorer: React.FC<Props> = ({
                     </div>
                   );
                 })}
-            </div>
+              </div>
+            );
+          };
+
+          const ungrouped = connections.filter((c) => !(c.group || "").trim());
+          return (
+            <>
+              {folderNames.map((fname) => {
+                const members = connections.filter((c) => (c.group || "").trim() === fname);
+                const isOpen = !!q || !collapsedFolders[fname];
+                const isDropTarget = dragOverFolder === fname;
+                return (
+                  <div
+                    key={`folder:${fname}`}
+                    onDragOver={(e) => {
+                      if (!dragConnId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (dragOverFolder !== fname) setDragOverFolder(fname);
+                    }}
+                    onDragLeave={(e) => {
+                      e.stopPropagation();
+                      if (dragOverFolder === fname) setDragOverFolder(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!dragConnId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const dragged = connections.find((c) => c.id === dragConnId);
+                      setDragConnId(null);
+                      setDragOverFolder(null);
+                      if (dragged && (dragged.group || "").trim() !== fname && onMoveConnectionToGroup) {
+                        setCollapsedFolders((prev) => ({ ...prev, [fname]: false }));
+                        void onMoveConnectionToGroup(dragged, fname);
+                      }
+                    }}
+                  >
+                    <div
+                      className="tree-row"
+                      style={{
+                        fontWeight: 700,
+                        background: isDropTarget ? "rgba(56, 189, 248, 0.16)" : undefined,
+                        outline: isDropTarget ? "1px dashed var(--accent-sql)" : undefined,
+                        borderRadius: 6,
+                      }}
+                      onClick={() => toggleConnFolder(fname)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCtxMenu({ kind: "folder", x: e.clientX, y: e.clientY, folderName: fname });
+                      }}
+                    >
+                      {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      {isOpen ? (
+                        <FolderOpen size={13} color="var(--accent-sql)" />
+                      ) : (
+                        <Folder size={13} color="var(--accent-sql)" />
+                      )}
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{fname}</span>
+                      <span className="tree-meta">{members.length}</span>
+                    </div>
+                    {isOpen && (
+                      <div style={{ borderLeft: "1px solid var(--border)", marginLeft: 13 }}>
+                        {members.length === 0 ? (
+                          <div style={{ padding: "4px 16px", fontSize: 11, color: "var(--text-muted)", fontStyle: "italic" }}>
+                            Drag connections here or right-click a connection → Move to Folder
+                          </div>
+                        ) : (
+                          members.map((c) => renderConnection(c, true))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {ungrouped.map((c) => renderConnection(c, false))}
+            </>
           );
-        })}
+        })()}
       </div>
 
       {ctxMenu && (
@@ -591,8 +900,119 @@ export const ObjectExplorer: React.FC<Props> = ({
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          {ctxMenu.kind === "database" ? (
+          {ctxMenu.kind === "connection" ? (
             <>
+              <div className="ctx-header" title={ctxMenu.conn.name}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{ctxMenu.conn.name}</span>
+                <span style={{ fontWeight: 500, opacity: 0.75, flexShrink: 0 }}>
+                  {ctxMenu.conn.engine.toUpperCase()}
+                </span>
+              </div>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  toggleConn(ctxMenu.conn, true);
+                  setCtxMenu(null);
+                }}
+              >
+                <RefreshCw size={12} /> Refresh Databases
+              </button>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  onEditConnection(ctxMenu.conn);
+                  setCtxMenu(null);
+                }}
+              >
+                <Pencil size={12} /> Edit Connection
+              </button>
+              {onMoveConnectionToGroup && (
+                <>
+                  <div className="ctx-sep" />
+                  {folderNames
+                    .filter((f) => f !== (ctxMenu.conn.group || "").trim())
+                    .map((f) => (
+                      <button
+                        key={f}
+                        className="ctx-item"
+                        onClick={() => {
+                          setCollapsedFolders((prev) => ({ ...prev, [f]: false }));
+                          void onMoveConnectionToGroup(ctxMenu.conn, f);
+                          setCtxMenu(null);
+                        }}
+                      >
+                        <FolderInput size={12} /> Move to &ldquo;{f}&rdquo;
+                      </button>
+                    ))}
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      setFolderPrompt({ mode: "new", conn: ctxMenu.conn });
+                      setFolderInput("");
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <FolderPlus size={12} /> Move to New Folder...
+                  </button>
+                  {(ctxMenu.conn.group || "").trim() && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        void onMoveConnectionToGroup(ctxMenu.conn, "");
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Folder size={12} /> Remove from Folder
+                    </button>
+                  )}
+                </>
+              )}
+              <div className="ctx-sep" />
+              <button
+                className="ctx-item"
+                style={{ color: "var(--accent-red)" }}
+                onClick={() => {
+                  onDeleteConnection(ctxMenu.conn.id);
+                  setCtxMenu(null);
+                }}
+              >
+                <Trash2 size={12} /> Delete Connection
+              </button>
+            </>
+          ) : ctxMenu.kind === "folder" ? (
+            <>
+              <div className="ctx-header" title={ctxMenu.folderName}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{ctxMenu.folderName}</span>
+                <span style={{ fontWeight: 500, opacity: 0.75, flexShrink: 0 }}>FOLDER</span>
+              </div>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  setFolderPrompt({ mode: "rename", oldName: ctxMenu.folderName });
+                  setFolderInput(ctxMenu.folderName);
+                  setCtxMenu(null);
+                }}
+              >
+                <Pencil size={12} /> Rename Folder...
+              </button>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  void handleUngroupFolder(ctxMenu.folderName);
+                  setCtxMenu(null);
+                }}
+              >
+                <Folder size={12} /> Ungroup &amp; Remove Folder
+              </button>
+            </>
+          ) : ctxMenu.kind === "database" ? (
+            <>
+              <div className="ctx-header" title={`${ctxMenu.conn.name} · ${ctxMenu.db}`}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{ctxMenu.db}</span>
+                <span style={{ fontWeight: 500, opacity: 0.75, flexShrink: 0 }}>
+                  {ctxMenu.conn.engine === "power_bi" ? "MODEL" : "DB"}
+                </span>
+              </div>
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -600,7 +1020,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                   setCtxMenu(null);
                 }}
               >
-                <Plus size={13} /> New {ctxMenu.conn.engine === "power_bi" ? "DAX" : "SQL"} Query in {ctxMenu.db}
+                <Plus size={12} /> New {ctxMenu.conn.engine === "power_bi" ? "DAX" : "SQL"} Query
               </button>
               {ctxMenu.conn.engine === "power_bi" && onVertipaqDatabase && (
                 <button
@@ -646,6 +1066,50 @@ export const ObjectExplorer: React.FC<Props> = ({
                   <Download size={13} /> Export Model Data...
                 </button>
               )}
+              {ctxMenu.conn.engine === "power_bi" && onBpaDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onBpaDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <ShieldCheck size={13} /> Best Practice Analyzer (BPA)
+                </button>
+              )}
+              {ctxMenu.conn.engine === "power_bi" && onLineageMeasure && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onLineageMeasure(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <GitBranch size={12} /> Measure Dependency Graph
+                </button>
+              )}
+              {onE2eTrace && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onE2eTrace(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Workflow size={12} /> End-to-End Lineage (SQL → Report)
+                </button>
+              )}
+              {ctxMenu.conn.engine === "power_bi" && onRefreshHistoryDatabase && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onRefreshHistoryDatabase(ctxMenu.conn, ctxMenu.db);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <History size={13} /> Refresh History
+                </button>
+              )}
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -658,6 +1122,14 @@ export const ObjectExplorer: React.FC<Props> = ({
             </>
           ) : ctxMenu.kind === "column" ? (
             <>
+              <div className="ctx-header" title={`${ctxMenu.db} · ${ctxMenu.table.name} · ${ctxMenu.col.name}`}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {ctxMenu.col.data_type === "measure"
+                    ? ctxMenu.col.name
+                    : `${ctxMenu.table.name}[${ctxMenu.col.name}]`}
+                </span>
+                <span style={{ fontWeight: 500, opacity: 0.75, flexShrink: 0 }}>{ctxMenu.db}</span>
+              </div>
               {ctxMenu.col.data_type === "measure" ? (
                 <>
                   <button
@@ -688,6 +1160,18 @@ export const ObjectExplorer: React.FC<Props> = ({
                   >
                     <GitBranch size={13} /> Define Measure + All Dependencies
                   </button>
+                  {onLineageMeasure && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        const mName = ctxMenu.col.name.replace(/^\[/, "").replace(/\]$/, "");
+                        onLineageMeasure(ctxMenu.conn, ctxMenu.db, mName);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Network size={13} /> View Dependency &amp; Blast-Radius Graph
+                    </button>
+                  )}
                 </>
               ) : (
                 <button
@@ -721,6 +1205,14 @@ export const ObjectExplorer: React.FC<Props> = ({
             </>
           ) : (
             <>
+              <div className="ctx-header" title={`${ctxMenu.db} · ${ctxMenu.obj.schema ? `${ctxMenu.obj.schema}.` : ""}${ctxMenu.obj.name}`}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {ctxMenu.conn.engine === "power_bi" && ctxMenu.obj.kind === "FUNCTION"
+                    ? `[${ctxMenu.obj.name}]`
+                    : ctxMenu.obj.name}
+                </span>
+                <span style={{ fontWeight: 500, opacity: 0.75, flexShrink: 0 }}>{ctxMenu.db}</span>
+              </div>
               {(ctxMenu.obj.kind === "TABLE" || ctxMenu.obj.kind === "VIEW") && (
                 <button
                   className="ctx-item"
@@ -756,20 +1248,33 @@ export const ObjectExplorer: React.FC<Props> = ({
                   : "Script as CREATE"}
               </button>
               {ctxMenu.conn.engine === "power_bi" && ctxMenu.obj.kind === "FUNCTION" && (
-                <button
-                  className="ctx-item"
-                  onClick={() => {
-                    onScriptObject(
-                      ctxMenu.conn,
-                      ctxMenu.db,
-                      { ...ctxMenu.obj, kind: "MEASURE_DEPS" },
-                      false
-                    );
-                    setCtxMenu(null);
-                  }}
-                >
-                  <GitBranch size={13} /> Define Measure + All Dependencies
-                </button>
+                <>
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      onScriptObject(
+                        ctxMenu.conn,
+                        ctxMenu.db,
+                        { ...ctxMenu.obj, kind: "MEASURE_DEPS" },
+                        false
+                      );
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <GitBranch size={13} /> Define Measure + All Dependencies
+                  </button>
+                  {onLineageMeasure && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        onLineageMeasure(ctxMenu.conn, ctxMenu.db, ctxMenu.obj.name);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Network size={13} /> View Dependency &amp; Blast-Radius Graph
+                    </button>
+                  )}
+                </>
               )}
               {ctxMenu.conn.engine === "power_bi" && ctxMenu.obj.kind === "TABLE" && onExportDataDatabase && (
                 <button
@@ -825,7 +1330,24 @@ export const ObjectExplorer: React.FC<Props> = ({
                         setCtxMenu(null);
                       }}
                     >
-                      <Network size={13} /> ER Diagram &amp; Lineage
+                      <Network size={12} /> ER Diagram &amp; Lineage
+                    </button>
+                  )}
+                  {onE2eTrace && (
+                    <button
+                      className="ctx-item"
+                      onClick={() => {
+                        const focus =
+                          ctxMenu.conn.engine === "power_bi"
+                            ? ctxMenu.obj.name
+                            : ctxMenu.obj.schema
+                            ? `${ctxMenu.obj.schema}.${ctxMenu.obj.name}`
+                            : ctxMenu.obj.name;
+                        onE2eTrace(ctxMenu.conn, ctxMenu.db, focus);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      <Workflow size={12} /> Trace End-to-End (SQL → Report)
                     </button>
                   )}
                 </>

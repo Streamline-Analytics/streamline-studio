@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { ColumnItem, ConnectionProfile, ObjectItem, StreamlineRpcClient } from "./rpcClient";
 
 export type ExplorerNode =
+  | { kind: "connGroup"; group: string; conns: ConnectionProfile[] }
   | { kind: "connection"; conn: ConnectionProfile }
   | { kind: "database"; conn: ConnectionProfile; db: string }
   | {
@@ -88,6 +89,17 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
 
   getTreeItem(node: ExplorerNode): vscode.TreeItem {
     switch (node.kind) {
+      case "connGroup": {
+        const item = new vscode.TreeItem(
+          node.group,
+          vscode.TreeItemCollapsibleState.Expanded
+        );
+        item.description = `${node.conns.length}`;
+        item.tooltip = `Connection folder: ${node.group} (${node.conns.length} connections)`;
+        item.contextValue = "connGroup";
+        item.iconPath = new vscode.ThemeIcon("folder-library");
+        return item;
+      }
       case "connection": {
         const item = new vscode.TreeItem(
           node.conn.name,
@@ -198,7 +210,29 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
     try {
       if (!node) {
         this.connectionsCache = await this.rpc.call<ConnectionProfile[]>("get_connections");
-        return this.connectionsCache.map((conn) => ({ kind: "connection", conn }));
+        const grouped = new Map<string, ConnectionProfile[]>();
+        const ungrouped: ConnectionProfile[] = [];
+        for (const c of this.connectionsCache) {
+          const g = (c.group || "").trim();
+          if (g) {
+            const list = grouped.get(g) ?? [];
+            list.push(c);
+            grouped.set(g, list);
+          } else {
+            ungrouped.push(c);
+          }
+        }
+        const roots: ExplorerNode[] = [];
+        for (const g of Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b))) {
+          roots.push({ kind: "connGroup", group: g, conns: grouped.get(g)! });
+        }
+        for (const conn of ungrouped) {
+          roots.push({ kind: "connection", conn });
+        }
+        return roots;
+      }
+      if (node.kind === "connGroup") {
+        return node.conns.map((conn) => ({ kind: "connection", conn }));
       }
       if (node.kind === "connection") {
         const dbs = await this.rpc.call<string[]>("list_databases", { profile: node.conn });

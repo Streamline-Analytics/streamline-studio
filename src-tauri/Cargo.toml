@@ -1,6 +1,6 @@
 [package]
 name = "streamline-studio"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 description = "Native macOS/Windows/Linux SQL & DAX Management Studio (with VertiPaq Analyzer & Server Timings) for 13 Cloud & Local Engines in pure Rust"
 license = "MIT"

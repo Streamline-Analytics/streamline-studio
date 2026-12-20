@@ -191,9 +191,24 @@ pub fn interactive_google_sso_login(
         .set_nonblocking(true)
         .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(180);
-    let mut stream = loop {
+    let (mut stream, path) = loop {
         match listener.accept() {
-            Ok((s, _)) => break s,
+            Ok((mut s, _)) => {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if target.starts_with("/favicon.ico") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                break (s, target);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
                     return Err("Google OAuth sign-in timed out after 3 minutes.".to_string());
@@ -203,13 +218,6 @@ pub fn interactive_google_sso_login(
             Err(e) => return Err(format!("OAuth loopback wait failed: {}", e)),
         }
     };
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
     let parsed = url::Url::parse(&format!("http://127.0.0.1{}", path)).map_err(|e| e.to_string())?;
 
     let mut code = None;

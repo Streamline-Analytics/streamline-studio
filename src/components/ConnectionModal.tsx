@@ -5,7 +5,10 @@ import { ConnectionProfile, EngineKind, AuthMode, LocalPbiInstance } from "../ty
 
 interface Props {
   initial?: ConnectionProfile | null;
+  existingGroups?: string[];
+  existingConnections?: ConnectionProfile[];
   onSave: (profile: ConnectionProfile) => Promise<void>;
+  onSaveMany?: (profiles: ConnectionProfile[]) => Promise<void>;
   onClose: () => void;
 }
 
@@ -69,6 +72,7 @@ function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
   return {
     id: newProfileId(),
     name: "",
+    group: "",
     engine,
     auth_mode: defaultAuthForEngine(engine),
     host: engine === "postgres" || engine === "mysql" || engine === "clickhouse" || engine === "trino" ? "localhost" : "",
@@ -125,7 +129,14 @@ function emptyProfile(engine: EngineKind = "fabric"): ConnectionProfile {
   };
 }
 
-export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
+export const ConnectionModal: React.FC<Props> = ({
+  initial,
+  existingGroups = [],
+  existingConnections = [],
+  onSave,
+  onSaveMany,
+  onClose,
+}) => {
   const [form, setForm] = useState<ConnectionProfile>(
     initial ? { ...emptyProfile(initial.engine), ...initial } : emptyProfile("fabric")
   );
@@ -134,8 +145,39 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
   const [saving, setSaving] = useState(false);
   const [localInstances, setLocalInstances] = useState<LocalPbiInstance[]>([]);
   const [pbiWorkspaces, setPbiWorkspaces] = useState<PbiWorkspaceOption[]>([]);
+  const [selectedWsIds, setSelectedWsIds] = useState<Set<string>>(new Set());
+  const [wsSearch, setWsSearch] = useState("");
   const [pbiModels, setPbiModels] = useState<string[]>([]);
   const [browsingPbi, setBrowsingPbi] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+
+  const handleBrowserSignIn = async () => {
+    setSigningIn(true);
+    setTestMsg(null);
+    try {
+      let msg: string;
+      if (form.auth_mode === "entra_sso") {
+        msg = await invoke<string>("entra_sso_login", { profile: form });
+      } else if (form.auth_mode === "azure_cli") {
+        msg = await invoke<string>("azure_cli_login");
+      } else if (form.auth_mode === "aws_sso") {
+        msg = await invoke<string>("aws_native_sso_login", { profile: form });
+      } else if (form.auth_mode === "aws_profile") {
+        msg = await invoke<string>("aws_sso_login", { awsProfile: form.aws_profile || "default" });
+      } else if (form.auth_mode === "google_sso") {
+        msg = await invoke<string>("google_sso_login", { profile: form });
+      } else if (form.auth_mode === "external_browser") {
+        msg = await invoke<string>("test_connection", { profile: form });
+      } else {
+        return;
+      }
+      setTestMsg({ ok: true, text: msg });
+    } catch (e) {
+      setTestMsg({ ok: false, text: String(e) });
+    } finally {
+      setSigningIn(false);
+    }
+  };
 
   const handleBrowsePbiWorkspaces = async () => {
     setBrowsingPbi(true);
@@ -143,6 +185,8 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
     try {
       const list = await invoke<PbiWorkspaceOption[]>("dax_list_workspaces", { profile: form });
       setPbiWorkspaces(list);
+      setSelectedWsIds(new Set());
+      setWsSearch("");
       if (list.length === 0) {
         setTestMsg({
           ok: false,
@@ -152,7 +196,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
         const capCount = list.filter((w) => w.is_on_dedicated_capacity).length;
         setTestMsg({
           ok: true,
-          text: `Signed in! Found ${list.length} workspace(s) (${capCount} Fabric/Premium XMLA, ${list.length - capCount} Power BI Pro). Pick one below.`,
+          text: `Signed in! Found ${list.length} workspace(s) (${capCount} Fabric/Premium XMLA, ${list.length - capCount} Power BI Pro). Click one or tick multiple to connect all at once.`,
         });
       }
     } catch (e) {
@@ -191,6 +235,7 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
       ...fresh,
       id: f.id,
       name: f.name,
+      group: f.group || "",
     }));
     setTestMsg(null);
   };
@@ -218,6 +263,43 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
     }
   };
 
+  const handleBulkSavePbiWorkspaces = async () => {
+    if (!onSaveMany || selectedWsIds.size === 0) return;
+    setSaving(true);
+    setTestMsg(null);
+    try {
+      const existingByHost = new Map(
+        existingConnections
+          .filter((c) => c.engine === "power_bi")
+          .map((c) => [c.host.trim().toLowerCase(), c])
+      );
+      const chosen = pbiWorkspaces.filter((w) => selectedWsIds.has(w.id));
+      const batch: ConnectionProfile[] = chosen.map((w) => {
+        const prev = existingByHost.get(w.name.trim().toLowerCase());
+        const grp = form.group?.trim() || prev?.group || "";
+        return {
+          ...emptyProfile("power_bi"),
+          ...(prev || {}),
+          id: prev ? prev.id : newProfileId(),
+          name: prev ? prev.name : w.name,
+          group: grp,
+          engine: "power_bi",
+          auth_mode: form.auth_mode,
+          host: w.name,
+          username: form.username,
+          tenant_id: form.tenant_id,
+          access_token: form.access_token,
+        };
+      });
+      await onSaveMany(batch);
+      onClose();
+    } catch (e) {
+      setTestMsg({ ok: false, text: String(e) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!form.name.trim()) {
       setTestMsg({ ok: false, text: "Please enter a connection name." });
@@ -242,14 +324,32 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
         <h3>{initial ? "Edit Connection" : "New Connection"}</h3>
 
         <div className="form-grid">
-          <div className="form-field full">
+          <div className="form-field">
             <label>Connection Name</label>
             <input
               className="text-input"
-              placeholder="e.g. Prod Fabric, Local DuckDB, Analytics Postgres, BigQuery Prod"
+              placeholder="e.g. Prod Fabric, Local DuckDB, Analytics Postgres"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
+          </div>
+
+          <div className="form-field">
+            <label>Folder / Client Group (optional)</label>
+            <input
+              className="text-input"
+              list="conn-groups-list"
+              placeholder="e.g. Contoso, Production, Internal"
+              value={form.group || ""}
+              onChange={(e) => setForm({ ...form, group: e.target.value })}
+            />
+            {existingGroups.length > 0 && (
+              <datalist id="conn-groups-list">
+                {existingGroups.map((g) => (
+                  <option key={g} value={g} />
+                ))}
+              </datalist>
+            )}
           </div>
 
           <div className="form-field">
@@ -517,21 +617,173 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       value={form.host}
                       onChange={(e) => setForm({ ...form, host: e.target.value })}
                     />
-                    {pbiWorkspaces.length > 0 && (
-                      <select
-                        className="select-input"
-                        style={{ marginTop: 6 }}
-                        value={pbiWorkspaces.some((w) => w.name === form.host) ? form.host : ""}
-                        onChange={(e) => void handleSelectPbiWorkspace(e.target.value)}
-                      >
-                        <option value="">Select a discovered workspace ({pbiWorkspaces.length})...</option>
-                        {pbiWorkspaces.map((w) => (
-                          <option key={w.id} value={w.name}>
-                            {w.name} — {w.is_on_dedicated_capacity ? "Fabric / Premium (XMLA)" : "Power BI Pro (REST)"}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                    {pbiWorkspaces.length > 0 && (() => {
+                      const existingHosts = new Set(
+                        existingConnections
+                          .filter((c) => c.engine === "power_bi")
+                          .map((c) => c.host.trim().toLowerCase())
+                      );
+                      const q = wsSearch.trim().toLowerCase();
+                      const filteredWs = q
+                        ? pbiWorkspaces.filter((w) => w.name.toLowerCase().includes(q))
+                        : pbiWorkspaces;
+                      const capWs = pbiWorkspaces.filter((w) => w.is_on_dedicated_capacity);
+                      return (
+                        <div
+                          style={{
+                            marginTop: 8,
+                            border: "1px solid var(--border-strong)",
+                            borderRadius: 7,
+                            background: "var(--bg-surface)",
+                            padding: 8,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-primary)" }}>
+                              Discovered Workspaces ({pbiWorkspaces.length})
+                            </span>
+                            {onSaveMany && !initial && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
+                                  onClick={() => setSelectedWsIds(new Set(pbiWorkspaces.map((w) => w.id)))}
+                                >
+                                  Select All ({pbiWorkspaces.length})
+                                </button>
+                                {capWs.length > 0 && capWs.length < pbiWorkspaces.length && (
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
+                                    onClick={() => setSelectedWsIds(new Set(capWs.map((w) => w.id)))}
+                                    title="Select only Fabric / Premium XMLA-enabled workspaces"
+                                  >
+                                    Fabric/Premium ({capWs.length})
+                                  </button>
+                                )}
+                                {selectedWsIds.size > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost"
+                                    style={{ height: 22, fontSize: 10.5, padding: "0 6px" }}
+                                    onClick={() => setSelectedWsIds(new Set())}
+                                  >
+                                    Clear
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          {pbiWorkspaces.length >= 6 && (
+                            <input
+                              className="text-input"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              placeholder={`Filter ${pbiWorkspaces.length} workspaces...`}
+                              value={wsSearch}
+                              onChange={(e) => setWsSearch(e.target.value)}
+                            />
+                          )}
+                          <div style={{ maxHeight: 175, overflowY: "auto", display: "flex", flexDirection: "column", gap: 3 }}>
+                            {filteredWs.map((w) => {
+                              const checked = selectedWsIds.has(w.id);
+                              const alreadySaved = existingHosts.has(w.name.trim().toLowerCase());
+                              const isCurrent = form.host === w.name;
+                              return (
+                                <div
+                                  key={w.id}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 7,
+                                    padding: "4px 6px",
+                                    borderRadius: 5,
+                                    background: isCurrent || checked ? "var(--bg-hover)" : "transparent",
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  {onSaveMany && !initial && (
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        setSelectedWsIds((prev) => {
+                                          const next = new Set(prev);
+                                          if (e.target.checked) next.add(w.id);
+                                          else next.delete(w.id);
+                                          return next;
+                                        });
+                                      }}
+                                      style={{ cursor: "pointer", flexShrink: 0 }}
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSelectPbiWorkspace(w.name)}
+                                    style={{
+                                      border: "none",
+                                      background: "transparent",
+                                      color: "var(--text-primary)",
+                                      fontWeight: isCurrent ? 700 : 500,
+                                      textAlign: "left",
+                                      cursor: "pointer",
+                                      padding: 0,
+                                      flex: 1,
+                                      minWidth: 0,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    title={`Use "${w.name}" for single connection`}
+                                  >
+                                    {w.name}
+                                  </button>
+                                  {alreadySaved && (
+                                    <span style={{ fontSize: 10, color: "var(--accent-green)", flexShrink: 0 }}>
+                                      saved
+                                    </span>
+                                  )}
+                                  <span
+                                    style={{
+                                      fontSize: 10,
+                                      padding: "1px 5px",
+                                      borderRadius: 4,
+                                      border: "1px solid var(--border)",
+                                      color: w.is_on_dedicated_capacity ? "var(--accent-fabric)" : "var(--text-muted)",
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    {w.is_on_dedicated_capacity ? "XMLA" : "Pro"}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {onSaveMany && !initial && selectedWsIds.size > 0 && (
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 4, borderTop: "1px solid var(--border)" }}>
+                              <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                                {form.group?.trim()
+                                  ? `Will add ${selectedWsIds.size} workspace(s) into folder "${form.group.trim()}"`
+                                  : `Tip: set "Folder / Client Group" above to group all ${selectedWsIds.size} workspaces together`}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                                disabled={saving}
+                                onClick={() => void handleBulkSavePbiWorkspaces()}
+                              >
+                                {saving ? "Connecting..." : `Connect Selected (${selectedWsIds.size})`}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="form-field">
                     <label>Semantic Model (Dataset Name)</label>
@@ -637,6 +889,29 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                   onChange={(e) => setForm({ ...form, port: Number(e.target.value) || 1433 })}
                 />
               </div>
+
+              {(form.auth_mode === "entra_sso" || form.auth_mode === "azure_cli") && (
+                <div className="form-field full" style={{ display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", borderRadius: 6, background: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    {form.auth_mode === "entra_sso"
+                      ? "Opens your system browser for Microsoft Entra ID MFA sign-in (works before entering hostname)."
+                      : "Opens your system browser via Azure CLI (`az login`) to refresh local Entra credentials."}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                    disabled={signingIn}
+                    onClick={() => void handleBrowserSignIn()}
+                  >
+                    {signingIn
+                      ? "Waiting for browser..."
+                      : form.auth_mode === "entra_sso"
+                      ? "Sign in with Microsoft"
+                      : "Sign in via az login"}
+                  </button>
+                </div>
+              )}
 
               {form.auth_mode === "entra_sso" && (
                 <>
@@ -798,10 +1073,35 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       onChange={(e) => setForm({ ...form, aws_sso_role_name: e.target.value })}
                     />
                   </div>
+                  <div className="form-field full" style={{ display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", borderRadius: 6, background: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Opens your system browser for AWS IAM Identity Center sign-in (token cached in OS Keychain).
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                      disabled={signingIn}
+                      onClick={() => void handleBrowserSignIn()}
+                    >
+                      {signingIn ? "Waiting for browser..." : "Sign in with AWS SSO"}
+                    </button>
+                  </div>
                 </>
               ) : form.auth_mode === "aws_profile" ? (
                 <div className="form-field full">
-                  <label>AWS CLI Profile Name</label>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <label>AWS CLI Profile Name</label>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 24, fontSize: 11 }}
+                      disabled={signingIn}
+                      onClick={() => void handleBrowserSignIn()}
+                    >
+                      {signingIn ? "Waiting for browser..." : "Sign in via AWS SSO CLI"}
+                    </button>
+                  </div>
                   <input
                     className="text-input"
                     placeholder="default"
@@ -895,7 +1195,18 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
               )}
               {form.auth_mode === "external_browser" && (
                 <div className="form-field full">
-                  <label>Snowflake Username / Email (opens browser SSO)</label>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <label>Snowflake Username / Email (opens browser SSO)</label>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ height: 24, fontSize: 11 }}
+                      disabled={signingIn}
+                      onClick={() => void handleBrowserSignIn()}
+                    >
+                      {signingIn ? "Waiting for browser..." : "Sign in with Browser SSO"}
+                    </button>
+                  </div>
                   <input
                     className="text-input"
                     placeholder="you@company.com"
@@ -976,6 +1287,28 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                     value={form.access_token}
                     onChange={(e) => setForm({ ...form, access_token: e.target.value })}
                   />
+                </div>
+              )}
+              {(form.auth_mode === "entra_sso" || form.auth_mode === "azure_cli") && (
+                <div className="form-field full" style={{ display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", borderRadius: 6, background: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    {form.auth_mode === "entra_sso"
+                      ? "Opens your system browser for Azure Databricks Microsoft Entra ID MFA sign-in."
+                      : "Opens your system browser via Azure CLI (`az login`)."}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                    disabled={signingIn}
+                    onClick={() => void handleBrowserSignIn()}
+                  >
+                    {signingIn
+                      ? "Waiting for browser..."
+                      : form.auth_mode === "entra_sso"
+                      ? "Sign in with Microsoft"
+                      : "Sign in via az login"}
+                  </button>
                 </div>
               )}
               {form.auth_mode === "entra_sso" && (
@@ -1063,6 +1396,20 @@ export const ConnectionModal: React.FC<Props> = ({ initial, onSave, onClose }) =
                       value={form.google_client_secret || ""}
                       onChange={(e) => setForm({ ...form, google_client_secret: e.target.value })}
                     />
+                  </div>
+                  <div className="form-field full" style={{ display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", borderRadius: 6, background: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Opens your system browser for Google OAuth2 PKCE sign-in (BigQuery scope).
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                      disabled={signingIn}
+                      onClick={() => void handleBrowserSignIn()}
+                    >
+                      {signingIn ? "Waiting for browser..." : "Sign in with Google"}
+                    </button>
                   </div>
                 </>
               )}

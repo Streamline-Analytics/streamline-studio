@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
   "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — zero ODBC/AdomdClient, native Browser SSO, Power BI XMLA/VertiPaq Analyzer (.vpax)/Server Timings, visual execution plans, table profiler, ER lineage, schema diff, and AI database tools.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
@@ -205,6 +205,36 @@
         "icon": "$(radio-tower)"
       },
       {
+        "command": "streamline.daxDiffVpax",
+        "title": "Streamline DAX: Compare Two .vpax Archives (Before vs. After Diff)",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "streamline.daxBpa",
+        "title": "Streamline DAX: Run Best Practice Analyzer (Live / .vpax / TMDL)",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "streamline.daxBpaTmdl",
+        "title": "Streamline: Run BPA on TMDL / PBIP Model",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "streamline.daxLoadTest",
+        "title": "Streamline DAX: Concurrent Load Test (Capacity Stress Test)",
+        "icon": "$(flame)"
+      },
+      {
+        "command": "streamline.daxMeasureLineage",
+        "title": "Streamline DAX: Measure Dependency & Blast-Radius Graph",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "streamline.daxRefreshHistory",
+        "title": "Streamline DAX: View Semantic Model Refresh History",
+        "icon": "$(history)"
+      },
+      {
         "command": "streamline.profileTable",
         "title": "Profile Table (Stats & Null %)",
         "icon": "$(graph)"
@@ -273,6 +303,16 @@
         "command": "streamline.checkUpdates",
         "title": "Streamline: Check for Updates",
         "icon": "$(cloud-download)"
+      },
+      {
+        "command": "streamline.daxE2eLineage",
+        "title": "Streamline: End-to-End Lineage (SQL Lakehouse → Views → DAX → PBIP Report)",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "streamline.daxBulkConnectWorkspaces",
+        "title": "Streamline: Discover & Bulk-Connect Power BI Workspaces",
+        "icon": "$(cloud)"
       }
     ],
     "menus": {
@@ -296,6 +336,11 @@
           "command": "streamline.refreshExplorer",
           "when": "view == streamline.explorer",
           "group": "navigation@4"
+        },
+        {
+          "command": "streamline.daxBulkConnectWorkspaces",
+          "when": "view == streamline.explorer",
+          "group": "1_tools@0"
         },
         {
           "command": "streamline.openHistory",
@@ -355,6 +400,31 @@
           "group": "1_query@3"
         },
         {
+          "command": "streamline.daxBpa",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@4"
+        },
+        {
+          "command": "streamline.daxMeasureLineage",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@5"
+        },
+        {
+          "command": "streamline.daxRefreshHistory",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@6"
+        },
+        {
+          "command": "streamline.daxLoadTest",
+          "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
+          "group": "1_query@7"
+        },
+        {
+          "command": "streamline.daxE2eLineage",
+          "when": "view == streamline.explorer && (viewItem =~ /^connection/ || viewItem =~ /^database/ || viewItem == connGroup)",
+          "group": "1_query@8"
+        },
+        {
           "command": "streamline.testConnection",
           "when": "view == streamline.explorer && viewItem =~ /^connection/",
           "group": "2_manage@1"
@@ -405,6 +475,16 @@
           "group": "2_inspect@2"
         },
         {
+          "command": "streamline.daxMeasureLineage",
+          "when": "view == streamline.explorer && viewItem == measure",
+          "group": "2_inspect@3"
+        },
+        {
+          "command": "streamline.daxE2eLineage",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == measure)",
+          "group": "2_inspect@4"
+        },
+        {
           "command": "streamline.profileTable",
           "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
           "group": "2_inspect@2"
@@ -417,7 +497,7 @@
         {
           "command": "streamline.compareTables",
           "when": "view == streamline.explorer && (viewItem == table || viewItem == view)",
-          "group": "2_inspect@4"
+          "group": "2_inspect@5"
         },
         {
           "command": "streamline.copyQualifiedName",
@@ -497,6 +577,18 @@
           "command": "streamline.saveSnippet",
           "when": "editorLangId == sql || editorLangId == dax",
           "group": "1_streamline@6"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "streamline.daxBpaTmdl",
+          "when": "resourceExtname == .tmdl || resourceExtname == .pbip || resourceFilename =~ /\\.SemanticModel$/",
+          "group": "streamline@1"
+        },
+        {
+          "command": "streamline.daxE2eLineage",
+          "when": "resourceExtname == .tmdl || resourceExtname == .pbip || resourceFilename =~ /\\.SemanticModel$/ || resourceFilename =~ /\\.Report$/",
+          "group": "streamline@2"
         }
       ]
     },
@@ -641,6 +733,76 @@
             "query": { "type": "string", "description": "Raw DAX query or measure expression to format" }
           },
           "required": ["query"]
+        }
+      },
+      {
+        "name": "streamline_dax_bpa",
+        "displayName": "Streamline DAX: Best Practice Analyzer (36 Rules)",
+        "modelDescription": "Run Streamline's pure-Rust Best Practice Analyzer (36 rules across Performance, DAX Expressions, Formatting, Maintenance, and Error Prevention) on a live Power BI / Fabric Semantic Model, offline .vpax archive, or local PBIP/TMDL folder.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved Power BI connection name or ID (optional if vpax_path or tmdl_path is given)" },
+            "database": { "type": "string" },
+            "vpax_path": { "type": "string", "description": "Optional offline .vpax path" },
+            "tmdl_path": { "type": "string", "description": "Optional offline PBIP / .SemanticModel TMDL folder path" },
+            "min_severity": { "type": "string", "description": "Optional minimum severity: info | warning | error" }
+          }
+        }
+      },
+      {
+        "name": "streamline_dax_measure_lineage",
+        "displayName": "Streamline DAX: Measure Dependency & Blast-Radius Graph",
+        "modelDescription": "Compute upstream dependencies and downstream blast-radius impact graph for a DAX measure (or full model) with Mermaid flowchart export.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string" },
+            "database": { "type": "string" },
+            "tmdl_path": { "type": "string" },
+            "measure": { "type": "string", "description": "Optional focus measure name" }
+          }
+        }
+      },
+      {
+        "name": "streamline_dax_e2e_lineage",
+        "displayName": "Streamline: End-to-End Cross-Stack Lineage (SQL → Model → DAX → Report)",
+        "modelDescription": "Trace full end-to-end lineage across Tier 1 & Tier 2 SQL tables/views (Fabric, Databricks, Snowflake, SQL Server, Athena, Postgres, BigQuery, DuckDB, etc.) -> Power Query M / DirectLake partitions -> Semantic Model tables -> DAX measures -> PBIP Power BI Report visuals & pages.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved Power BI connection (omit when using tmdl_path)" },
+            "database": { "type": "string", "description": "Semantic model name or '__ALL__' for all models in workspace" },
+            "pbi_sources": {
+              "type": "array",
+              "description": "Optional list of multiple Power BI workspaces (up to 24) to trace simultaneously",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connection": { "type": "string" },
+                  "database": { "type": "string" }
+                },
+                "required": ["connection"]
+              }
+            },
+            "tmdl_path": { "type": "string", "description": "Optional local PBIP / .SemanticModel folder path" },
+            "report_path": { "type": "string", "description": "Optional explicit .Report folder path" },
+            "sql_connection": { "type": "string", "description": "Optional saved SQL Warehouse/Lakehouse connection to expand upstream SQL views" },
+            "sql_database": { "type": "string" },
+            "sql_sources": {
+              "type": "array",
+              "description": "Optional list of multiple upstream SQL connections/databases across workspaces (e.g. Bronze + Silver + Gold Lakehouses)",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connection": { "type": "string" },
+                  "database": { "type": "string" }
+                },
+                "required": ["connection"]
+              }
+            },
+            "focus": { "type": "string", "description": "Optional focus node (SQL table/view, model table, measure, or visual/page) for full blast radius" }
+          }
         }
       }
     ],

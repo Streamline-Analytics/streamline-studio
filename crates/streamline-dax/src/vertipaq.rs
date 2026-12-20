@@ -440,6 +440,7 @@ pub fn build_vertipaq_report(
         columns,
         relationships,
         diagnostics,
+        measures: schema.measures.clone(),
     }
 }
 
@@ -852,7 +853,27 @@ pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
     columns.sort_by(|a, b| b.total_size_bytes.cmp(&a.total_size_bytes));
 
     let max_table_rows = tables.iter().map(|t| t.row_count).max().unwrap_or(0);
-    let measure_count = json_u64(model_obj, &["MeasureCount", "MeasuresCount"]) as usize;
+    let mut measures: Vec<crate::models::ModelMeasure> = Vec::new();
+    if let Some(arr) = root.get("Measures").and_then(|v| v.as_array()) {
+        for m in arr {
+            let name = json_str(m, &["MeasureName", "Name"]).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            measures.push(crate::models::ModelMeasure {
+                id: String::new(),
+                table_id: String::new(),
+                table_name: json_str(m, &["TableName", "Table"]).unwrap_or_default(),
+                name,
+                expression: json_str(m, &["MeasureExpression", "Expression"]).unwrap_or_default(),
+                format_string: json_str(m, &["FormatString"]).unwrap_or_default(),
+                display_folder: json_str(m, &["DisplayFolder"]).unwrap_or_default(),
+                is_hidden: json_bool(m, &["IsHidden"], false),
+                description: json_str(m, &["Description"]).unwrap_or_default(),
+            });
+        }
+    }
+    let measure_count = (json_u64(model_obj, &["MeasureCount", "MeasuresCount"]) as usize).max(measures.len());
 
     let diagnostics = if let Some(arr) = root.get("Diagnostics").and_then(|v| v.as_array()) {
         arr.iter()
@@ -879,6 +900,7 @@ pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
         columns,
         relationships,
         diagnostics,
+        measures,
     })
 }
 
@@ -1042,6 +1064,7 @@ mod tests {
                     is_hidden: true,
                     is_key: false,
                     is_available_in_mdx: true,
+                    summarize_by: String::new(),
                     description: "".into(),
                 },
             ],

@@ -730,6 +730,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "bq-test".to_string(),
             name: "BQ Mock".to_string(),
+            group: String::new(),
             engine: EngineKind::Bigquery,
             auth_mode: AuthMode::AccessToken,
             host: format!("http://127.0.0.1:{}", port),

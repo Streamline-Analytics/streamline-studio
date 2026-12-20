@@ -910,6 +910,7 @@ Output [2]: [id#1, total#2]";
         let profile = ConnectionProfile {
             id: "dbx-mock".into(),
             name: "Mock Databricks".into(),
+            group: String::new(),
             engine: EngineKind::Databricks,
             auth_mode: AuthMode::Pat,
             host: format!("http://{}", addr),
@@ -1001,6 +1002,7 @@ Output [2]: [id#1, total#2]";
         let profile = ConnectionProfile {
             id: "dbx-act".into(),
             name: "Mock DBX".into(),
+            group: String::new(),
             engine: EngineKind::Databricks,
             auth_mode: AuthMode::Pat,
             host: format!("http://{}", addr),

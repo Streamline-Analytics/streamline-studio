@@ -68,6 +68,8 @@ pub enum AuthMode {
 pub struct ConnectionProfile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub group: String,
     pub engine: EngineKind,
     pub auth_mode: AuthMode,
     // Host / Port / DB / User / Password / Token
@@ -371,6 +373,15 @@ pub struct ErNode {
     pub name: String,
     pub kind: String, // "TABLE" | "VIEW"
     pub columns: Vec<ColumnItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ddl: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlLineageSource {
+    pub profile: ConnectionProfile,
+    #[serde(default)]
+    pub database: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

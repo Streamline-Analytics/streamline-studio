@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Copy, Download, FolderOpen, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
-import { ConnectionProfile, VertiPaqReport } from "../types";
+import { AlertTriangle, Copy, Download, FileSpreadsheet, FolderOpen, GitCompare, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
+import { ConnectionProfile, VertiPaqReport, VpaxDiffReport } from "../types";
 
 interface Props {
   profile?: ConnectionProfile | null;
@@ -28,7 +28,9 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importedFile, setImportedFile] = useState<string | null>(initialVpaxPath ?? null);
-  const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics">("tables");
+  const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics" | "diff">("tables");
+  const [diffReport, setDiffReport] = useState<VpaxDiffReport | null>(null);
+  const [baselineLabel, setBaselineLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -79,6 +81,9 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
     setLoading(true);
     setError(null);
     setImportedFile(null);
+    setDiffReport(null);
+    setBaselineLabel(null);
+    setTab((prev) => (prev === "diff" ? "tables" : prev));
     try {
       const rep = await invoke<VertiPaqReport>("dax_vertipaq", {
         profile,
@@ -105,6 +110,9 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
+    setDiffReport(null);
+    setBaselineLabel(null);
+    setTab((prev) => (prev === "diff" ? "tables" : prev));
     try {
       const rep = await invoke<VertiPaqReport>("dax_import_vpax", { path: vpaxPath });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -224,6 +232,22 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
             `${safeTsvCell(`${r.from_table}[${r.from_column}]`)}\t${safeTsvCell(`${r.to_table}[${r.to_column}]`)}\t${r.is_active}\t${safeTsvCell(r.cross_filtering)}\t${r.from_cardinality}\t${r.to_cardinality}\t${r.missing_keys}`
         ),
       ];
+    } else if (tab === "diff" && diffReport) {
+      lines = [
+        "ObjectType\tObject\tStatus\tBeforeBytes\tAfterBytes\tDeltaBytes\tDetail",
+        ...diffReport.tables
+          .filter((t) => t.status !== "unchanged")
+          .map(
+            (t) =>
+              `Table\t${safeTsvCell(t.table_name)}\t${safeTsvCell(t.status)}\t${t.before_bytes}\t${t.after_bytes}\t${t.bytes_delta}\trows ${t.rows_delta}`
+          ),
+        ...diffReport.columns
+          .filter((c) => c.status !== "unchanged")
+          .map(
+            (c) =>
+              `Column\t${safeTsvCell(`'${c.table_name}'[${c.column_name}]`)}\t${safeTsvCell(c.status)}\t${c.before_bytes}\t${c.after_bytes}\t${c.bytes_delta}\t${safeTsvCell(c.encoding_changed ? `${c.before_encoding}->${c.after_encoding}` : c.after_encoding)}`
+          ),
+      ];
     } else {
       lines = [
         "Severity\tCategory\tObject\tMessage\tRecommendation",
@@ -250,6 +274,61 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
     });
     if (dest) {
       await loadReport(dest);
+    }
+  };
+
+  const handleCompareVpax = async () => {
+    if (!report) return;
+    const selected = await open({
+      multiple: false,
+      title: "Select Baseline .vpax Archive (Before)",
+      filters: [{ name: "VertiPaq Analyzer Archive (.vpax)", extensions: ["vpax"] }],
+    });
+    if (!selected || typeof selected !== "string") return;
+    try {
+      const diff = await invoke<VpaxDiffReport>("dax_diff_vpax", {
+        beforePath: selected,
+        afterPath: null,
+        beforeReport: null,
+        afterReport: report,
+      });
+      if (!mountedRef.current) return;
+      setDiffReport(diff);
+      const base = selected.split(/[\\/]/).pop() || selected;
+      setBaselineLabel(base);
+      setTab("diff");
+      const sign = diff.summary.size_delta_bytes > 0 ? "+" : diff.summary.size_delta_bytes < 0 ? "-" : "";
+      onToast(
+        `Compared against ${base}: ${sign}${fmtMb(Math.abs(diff.summary.size_delta_bytes))} (${diff.summary.size_delta_pct >= 0 ? "+" : ""}${diff.summary.size_delta_pct}%)`
+      );
+    } catch (e) {
+      onToast(`VPAX comparison failed: ${String(e)}`);
+    }
+  };
+
+  const handleExportHtmlReport = async () => {
+    if (!report) return;
+    const safeBase = (report.summary.model_name || "model").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const dest = await save({
+      defaultPath: `${safeBase}_health_report.html`,
+      filters: [{ name: "HTML Client Health Report", extensions: ["html"] }],
+    });
+    if (!dest) return;
+    try {
+      await invoke<number>("dax_export_html_report", {
+        report: {
+          title: `Semantic Model Health Report — ${report.summary.model_name}`,
+          model_name: report.summary.model_name,
+          generated_at_utc: new Date().toISOString(),
+          vertipaq: report,
+          bpa: null,
+          vpax_diff: diffReport,
+        },
+        outputPath: dest,
+      });
+      onToast(`Exported HTML Health Report to ${dest}`);
+    } catch (e) {
+      onToast(`HTML export failed: ${String(e)}`);
     }
   };
 
@@ -348,6 +427,22 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
               title="Open an existing .vpax archive offline (Streamline Studio, DAX Studio, or Bravo)"
             >
               <FolderOpen size={13} /> Open .vpax
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleCompareVpax()}
+              disabled={!report || loading}
+              title="Compare current model against a baseline .vpax archive (Before vs. After Diff)"
+            >
+              <GitCompare size={13} /> Compare .vpax
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleExportHtmlReport()}
+              disabled={!report || loading}
+              title="Export self-contained print-to-PDF HTML Client Health Report"
+            >
+              <FileSpreadsheet size={13} /> HTML Report
             </button>
             <button
               className="btn"
@@ -483,6 +578,14 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                   {t === "diagnostics" && `Diagnostics (${filteredDiagnostics.length})`}
                 </button>
               ))}
+              {diffReport && (
+                <button
+                  className={`output-tab ${tab === "diff" ? "active" : ""}`}
+                  onClick={() => setTab("diff")}
+                >
+                  Before/After Diff ({diffReport.summary.size_delta_pct >= 0 ? "+" : ""}{diffReport.summary.size_delta_pct}%)
+                </button>
+              )}
               <input
                 className="text-input"
                 style={{ marginLeft: "auto", width: 240, height: 28 }}
@@ -717,6 +820,184 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {tab === "diff" && diffReport && (
+                <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10 }}>
+                    <div className="vp-kpi-card">
+                      <div className="vp-kpi-label">Size Delta vs. {baselineLabel || "Baseline"}</div>
+                      <div
+                        className="vp-kpi-val"
+                        style={{
+                          color: diffReport.summary.size_delta_bytes <= 0 ? "var(--accent-green)" : "var(--accent-red)",
+                        }}
+                      >
+                        {diffReport.summary.size_delta_bytes > 0 ? "+" : diffReport.summary.size_delta_bytes < 0 ? "-" : ""}
+                        {fmtMb(Math.abs(diffReport.summary.size_delta_bytes))} ({diffReport.summary.size_delta_pct >= 0 ? "+" : ""}
+                        {diffReport.summary.size_delta_pct}%)
+                      </div>
+                    </div>
+                    <div className="vp-kpi-card">
+                      <div className="vp-kpi-label">Before → After</div>
+                      <div className="vp-kpi-val" style={{ fontSize: 15 }}>
+                        {fmtMb(diffReport.summary.before_size_bytes)} → {fmtMb(diffReport.summary.after_size_bytes)}
+                      </div>
+                    </div>
+                    <div className="vp-kpi-card">
+                      <div className="vp-kpi-label">Diagnostics Resolved / Added</div>
+                      <div className="vp-kpi-val" style={{ fontSize: 16 }}>
+                        <span style={{ color: "var(--accent-green)" }}>-{diffReport.summary.diagnostics_resolved}</span>
+                        {" / "}
+                        <span style={{ color: diffReport.summary.diagnostics_added > 0 ? "var(--accent-red)" : "var(--text-secondary)" }}>
+                          +{diffReport.summary.diagnostics_added}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="vp-kpi-card">
+                      <div className="vp-kpi-label">Measures Changed</div>
+                      <div className="vp-kpi-val">{diffReport.measures.length}</div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 6, color: "var(--text-secondary)" }}>
+                      TABLE SIZE DELTAS
+                    </div>
+                    <table className="data-grid" style={{ width: "100%" }}>
+                      <thead>
+                        <tr>
+                          <th>Table</th>
+                          <th>Status</th>
+                          <th>Before</th>
+                          <th>After</th>
+                          <th>Size Delta</th>
+                          <th>Rows Delta</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {diffReport.tables
+                          .filter((t) => t.status !== "unchanged" && (!q || t.table_name.toLowerCase().includes(q)))
+                          .map((t) => (
+                          <tr key={t.table_name}>
+                            <td>{t.table_name}</td>
+                            <td>{t.status}</td>
+                            <td>{fmtMb(t.before_bytes)}</td>
+                            <td>{fmtMb(t.after_bytes)}</td>
+                            <td style={{ color: t.bytes_delta <= 0 ? "var(--accent-green)" : "var(--accent-red)", fontWeight: 600 }}>
+                              {t.bytes_delta > 0 ? "+" : t.bytes_delta < 0 ? "-" : ""}
+                              {fmtMb(Math.abs(t.bytes_delta))} ({t.bytes_delta_pct >= 0 ? "+" : ""}{t.bytes_delta_pct}%)
+                            </td>
+                            <td>{t.rows_delta >= 0 ? `+${t.rows_delta.toLocaleString()}` : t.rows_delta.toLocaleString()}</td>
+                          </tr>
+                        ))}
+                        {diffReport.tables.filter((t) => t.status !== "unchanged" && (!q || t.table_name.toLowerCase().includes(q))).length === 0 && (
+                          <tr>
+                            <td colSpan={6} style={{ textAlign: "center", color: "var(--text-secondary)", padding: 12 }}>
+                              No table changes match the current filter.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 6, color: "var(--text-secondary)" }}>
+                      TOP COLUMN DELTAS &amp; ENCODING CHANGES
+                    </div>
+                    <table className="data-grid" style={{ width: "100%" }}>
+                      <thead>
+                        <tr>
+                          <th>Column</th>
+                          <th>Status</th>
+                          <th>Encoding</th>
+                          <th>Before</th>
+                          <th>After</th>
+                          <th>Delta</th>
+                          <th>Cardinality Delta</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {diffReport.columns
+                          .filter(
+                            (c) =>
+                              c.status !== "unchanged" &&
+                              (!q ||
+                                c.table_name.toLowerCase().includes(q) ||
+                                c.column_name.toLowerCase().includes(q) ||
+                                c.after_encoding.toLowerCase().includes(q))
+                          )
+                          .slice(0, 40)
+                          .map((c) => (
+                          <tr key={`${c.table_name}.${c.column_name}`}>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>'{c.table_name}'[{c.column_name}]</td>
+                            <td>{c.status}</td>
+                            <td style={{ color: c.encoding_changed ? "var(--accent-warn)" : undefined }}>
+                              {c.encoding_changed ? `${c.before_encoding} → ${c.after_encoding}` : c.after_encoding || c.before_encoding}
+                            </td>
+                            <td>{fmtMb(c.before_bytes)}</td>
+                            <td>{fmtMb(c.after_bytes)}</td>
+                            <td style={{ color: c.bytes_delta <= 0 ? "var(--accent-green)" : "var(--accent-red)", fontWeight: 600 }}>
+                              {c.bytes_delta > 0 ? "+" : c.bytes_delta < 0 ? "-" : ""}
+                              {fmtMb(Math.abs(c.bytes_delta))}
+                            </td>
+                            <td>{c.cardinality_delta >= 0 ? `+${c.cardinality_delta.toLocaleString()}` : c.cardinality_delta.toLocaleString()}</td>
+                          </tr>
+                        ))}
+                        {diffReport.columns.filter(
+                          (c) =>
+                            c.status !== "unchanged" &&
+                            (!q ||
+                              c.table_name.toLowerCase().includes(q) ||
+                              c.column_name.toLowerCase().includes(q) ||
+                              c.after_encoding.toLowerCase().includes(q))
+                        ).length === 0 && (
+                          <tr>
+                            <td colSpan={7} style={{ textAlign: "center", color: "var(--text-secondary)", padding: 12 }}>
+                              No column deltas match the current filter.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {diffReport.measures.length > 0 && (
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 6, color: "var(--text-secondary)" }}>
+                        MEASURE EXPRESSION CHANGES ({diffReport.measures.length})
+                      </div>
+                      <table className="data-grid data-grid-wrap-cells" style={{ width: "100%" }}>
+                        <thead>
+                          <tr>
+                            <th>Measure</th>
+                            <th>Status</th>
+                            <th>Before</th>
+                            <th>After</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {diffReport.measures
+                            .filter(
+                              (m) =>
+                                !q ||
+                                m.table_name.toLowerCase().includes(q) ||
+                                m.measure_name.toLowerCase().includes(q)
+                            )
+                            .map((m) => (
+                            <tr key={`${m.table_name}.${m.measure_name}`}>
+                              <td style={{ fontFamily: "var(--font-mono)" }}>'{m.table_name}'[{m.measure_name}]</td>
+                              <td>{m.status}</td>
+                              <td style={{ fontFamily: "var(--font-mono)", fontSize: 11, whiteSpace: "pre-wrap" }}>{m.before_expression || "—"}</td>
+                              <td style={{ fontFamily: "var(--font-mono)", fontSize: 11, whiteSpace: "pre-wrap" }}>{m.after_expression || "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

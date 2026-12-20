@@ -8,14 +8,21 @@
 //! workspaces so Pro workspaces go straight to REST `executeQueries` + `INFO.VIEW.*()` cleanly!
 
 pub mod benchmark;
+pub mod bpa;
 pub mod dmv;
+pub mod e2e_lineage;
 pub mod formatter;
+pub mod html_report;
+pub mod load_test;
 pub mod local_pbi;
 pub mod models;
+pub mod params;
 pub mod rest_fallback;
 pub mod safety;
+pub mod tmdl;
 pub mod trace;
 pub mod vertipaq;
+pub mod vpax_diff;
 pub mod xml_parse;
 pub mod xmla_http;
 
@@ -570,6 +577,108 @@ impl DaxEngine {
     /// into a `VertiPaqReport` for offline viewing.
     pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
         vertipaq::import_vpax(input_path)
+    }
+
+    /// Compare two `.vpax` archives on disk (Before vs. After optimization diff).
+    pub fn diff_vpax_files(
+        before_path: &Path,
+        after_path: &Path,
+    ) -> Result<crate::models::VpaxDiffReport, String> {
+        vpax_diff::diff_vpax_files(before_path, after_path)
+    }
+
+    /// Compare two in-memory `VertiPaqReport` snapshots.
+    pub fn diff_vpax_reports(
+        before: &VertiPaqReport,
+        after: &VertiPaqReport,
+    ) -> crate::models::VpaxDiffReport {
+        vpax_diff::diff_vpax_reports(before, after)
+    }
+
+    /// Run Best Practice Analyzer (36 rules) against a schema and/or VertiPaq report.
+    pub fn run_bpa(
+        schema: Option<&ModelSchema>,
+        vertipaq: Option<&VertiPaqReport>,
+        source_kind: &str,
+        min_severity: Option<&str>,
+    ) -> crate::models::BpaReport {
+        bpa::run_bpa(schema, vertipaq, source_kind, min_severity)
+    }
+
+    /// Load an offline PBIP / `.SemanticModel` / TMDL folder into `(ModelSchema, VertiPaqReport)`.
+    pub fn load_tmdl_folder(path: &Path) -> Result<(ModelSchema, VertiPaqReport), String> {
+        tmdl::load_tmdl_folder(path)
+    }
+
+    /// Extract unique `@ParamName` parameters from a DAX query (comment/string/bracket-aware).
+    pub fn extract_dax_parameters(dax: &str) -> Vec<String> {
+        params::extract_dax_parameters(dax)
+    }
+
+    /// Bind typed `@ParamName` values safely into a DAX query.
+    pub fn bind_dax_parameters(
+        dax: &str,
+        values: &[crate::models::DaxParameterValue],
+    ) -> Result<String, String> {
+        params::bind_dax_parameters(dax, values)
+    }
+
+    /// Build interactive DAX Measure Dependency & Blast-Radius Graph (with Mermaid export).
+    pub fn build_measure_lineage(
+        schema: &ModelSchema,
+        focus_measure: Option<&str>,
+    ) -> crate::models::MeasureLineageGraph {
+        dmv::build_measure_lineage(schema, focus_measure)
+    }
+
+    /// Run a bounded, cancellable concurrent load test against a Semantic Model.
+    pub async fn run_load_test(
+        target: &DaxTarget,
+        token: Option<&str>,
+        model_label: &str,
+        cfg: &crate::models::LoadTestConfig,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<crate::models::LoadTestReport, String> {
+        load_test::run_load_test(target, token, model_label, cfg, cancel).await
+    }
+
+    /// Fetch Power BI / Fabric Semantic Model refresh history (`GET /refreshes?$top=N`).
+    pub async fn get_refresh_history(
+        endpoint: &str,
+        workspace_id: Option<&str>,
+        model: &str,
+        dataset_id: Option<&str>,
+        token: &str,
+        top: usize,
+    ) -> Result<Vec<crate::models::RefreshHistoryEntry>, String> {
+        let ctx = resolve_pbi_context(token, endpoint, workspace_id, model, dataset_id)
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "Could not resolve Power BI workspace/dataset for refresh history of '{}'.",
+                    model
+                )
+            })?;
+        let did = ctx.dataset_id.ok_or_else(|| {
+            format!(
+                "Semantic model '{}' not found in workspace '{}' (or ambiguous — specify Dataset GUID).",
+                model, ctx.workspace_name
+            )
+        })?;
+        rest_fallback::get_refresh_history(token, &ctx.workspace_id, &did, top).await
+    }
+
+    /// Generate a self-contained, print-to-PDF HTML Semantic Model Health Report.
+    pub fn generate_audit_html_report(input: &crate::models::AuditHtmlReportInput) -> String {
+        html_report::generate_audit_html_report(input)
+    }
+
+    /// Write a self-contained HTML Semantic Model Health Report safely to disk.
+    pub fn write_audit_html_report(
+        input: &crate::models::AuditHtmlReportInput,
+        path: &Path,
+    ) -> Result<u64, String> {
+        html_report::write_audit_html_report(input, path)
     }
 
     /// Capture live multi-session queries (`All Queries` server trace) on a Fabric / Premium

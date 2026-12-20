@@ -7,6 +7,7 @@ import * as vscode from "vscode";
 export interface ConnectionProfile {
   id: string;
   name: string;
+  group?: string;
   engine: string;
   auth_mode: string;
   host: string;
@@ -202,6 +203,206 @@ export interface LocalPbiInstance {
   workspace_dir: string;
   instance_name: string;
   pid?: number | null;
+}
+
+export interface VpaxDiffReport {
+  summary: {
+    before_model: string;
+    after_model: string;
+    before_collected_at: string;
+    after_collected_at: string;
+    before_size_bytes: number;
+    after_size_bytes: number;
+    size_delta_bytes: number;
+    size_delta_pct: number;
+    before_table_count: number;
+    after_table_count: number;
+    table_count_delta: number;
+    before_column_count: number;
+    after_column_count: number;
+    column_count_delta: number;
+    before_measure_count: number;
+    after_measure_count: number;
+    measure_count_delta: number;
+    before_relationship_count: number;
+    after_relationship_count: number;
+    relationship_count_delta: number;
+    ri_violations_before: number;
+    ri_violations_after: number;
+    ri_violations_delta: number;
+    diagnostics_resolved: number;
+    diagnostics_added: number;
+  };
+  tables: {
+    table_name: string;
+    status: string;
+    before_rows: number;
+    after_rows: number;
+    rows_delta: number;
+    before_bytes: number;
+    after_bytes: number;
+    bytes_delta: number;
+    bytes_delta_pct: number;
+    data_delta_bytes: number;
+    dict_delta_bytes: number;
+    hier_delta_bytes: number;
+  }[];
+  columns: {
+    table_name: string;
+    column_name: string;
+    status: string;
+    before_cardinality: number;
+    after_cardinality: number;
+    cardinality_delta: number;
+    before_bytes: number;
+    after_bytes: number;
+    bytes_delta: number;
+    before_encoding: string;
+    after_encoding: string;
+    encoding_changed: boolean;
+  }[];
+  measures: {
+    table_name: string;
+    measure_name: string;
+    status: string;
+    before_expression: string;
+    after_expression: string;
+  }[];
+  diagnostics: {
+    resolved: VertiPaqReport["diagnostics"];
+    added: VertiPaqReport["diagnostics"];
+    persisting_count: number;
+  };
+}
+
+export interface BpaReport {
+  model_name: string;
+  source_kind: string;
+  analyzed_at_utc: string;
+  health_score: number;
+  total_rules_evaluated: number;
+  error_count: number;
+  warning_count: number;
+  info_count: number;
+  rules_summary: {
+    rule_id: string;
+    rule_name: string;
+    category: string;
+    severity: string;
+    count: number;
+  }[];
+  findings: {
+    rule_id: string;
+    rule_name: string;
+    category: string;
+    severity: string;
+    object_type: string;
+    object_name: string;
+    message: string;
+    recommendation: string;
+  }[];
+}
+
+export interface LoadTestReport {
+  model: string;
+  virtual_users: number;
+  total_executions: number;
+  succeeded: number;
+  failed: number;
+  throttled_429: number;
+  timeouts: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  queries_per_sec: number;
+  min_ms: number;
+  p50_ms: number;
+  p90_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  max_ms: number;
+  avg_ms: number;
+  histogram: { label: string; min_ms: number; max_ms: number; count: number }[];
+  per_query: {
+    query_name: string;
+    executions: number;
+    successes: number;
+    errors: number;
+    min_ms: number;
+    p50_ms: number;
+    p95_ms: number;
+    max_ms: number;
+  }[];
+  sample_errors: string[];
+}
+
+export interface MeasureLineageGraph {
+  model_name: string;
+  focus_measure: string | null;
+  total_measures: number;
+  upstream_count: number;
+  downstream_count: number;
+  has_cycles: boolean;
+  nodes: {
+    id: string;
+    label: string;
+    table_name: string;
+    node_type: string;
+    role: string;
+    depth: number;
+    expression: string;
+    description?: string;
+    upstream_count: number;
+    downstream_count: number;
+  }[];
+  edges: { from_id: string; to_id: string; kind: string }[];
+  mermaid: string;
+}
+
+export interface RefreshHistoryEntry {
+  request_id: string;
+  id: string;
+  refresh_type: string;
+  status: string;
+  start_time: string;
+  end_time: string;
+  duration_secs: number | null;
+  error_message: string;
+  service_exception_json: string;
+}
+
+export interface E2eLineageGraph {
+  title: string;
+  focus_node: string | null;
+  sql_engine: string | null;
+  sql_database: string | null;
+  model_name: string;
+  report_name: string | null;
+  total_nodes: number;
+  upstream_count: number;
+  downstream_count: number;
+  nodes: {
+    id: string;
+    stage: string;
+    label: string;
+    subtitle: string;
+    engine: string;
+    role: string;
+    depth: number;
+    upstream_count: number;
+    downstream_count: number;
+    detail_code: string;
+    description?: string;
+    metadata: string[];
+  }[];
+  edges: {
+    from_id: string;
+    to_id: string;
+    edge_type: string;
+    label: string;
+  }[];
+  stage_counts: Record<string, number>;
+  warnings: string[];
+  mermaid: string;
 }
 
 export interface DaxPlanNode {

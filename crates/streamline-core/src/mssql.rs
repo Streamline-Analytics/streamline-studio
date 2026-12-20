@@ -400,6 +400,52 @@ pub async fn list_columns(
     Ok(cols)
 }
 
+/// Fetch all view definitions in a SQL Server / Fabric database in a single fast round trip
+/// (eliminating N+1 `script_object` calls during cross-schema view lineage & blast-radius tracing).
+pub async fn list_all_view_definitions(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut client = connect_tds(profile, Some(database)).await?;
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    let queries = [
+        "SELECT s.name AS schema_name, o.name AS view_name, m.definition \
+         FROM sys.sql_modules m \
+         INNER JOIN sys.objects o ON m.object_id = o.object_id \
+         INNER JOIN sys.schemas s ON o.schema_id = s.schema_id \
+         WHERE o.type = 'V' AND m.definition IS NOT NULL",
+        "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION \
+         FROM INFORMATION_SCHEMA.VIEWS \
+         WHERE VIEW_DEFINITION IS NOT NULL",
+    ];
+
+    for q in &queries {
+        if let Ok(stream) = client.simple_query(*q).await {
+            if let Ok(rows) = stream.into_first_result().await {
+                for r in rows {
+                    let sch = r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").trim();
+                    let name = r.try_get::<&str, _>(1).ok().flatten().unwrap_or("").trim();
+                    let def = r.try_get::<&str, _>(2).ok().flatten().unwrap_or("");
+                    if !name.is_empty() && !def.trim().is_empty() {
+                        let key = if sch.is_empty() {
+                            name.to_ascii_lowercase()
+                        } else {
+                            format!("{}.{}", sch, name).to_ascii_lowercase()
+                        };
+                        map.entry(key).or_insert_with(|| def.to_string());
+                    }
+                }
+                if !map.is_empty() {
+                    return Ok(map);
+                }
+            }
+        }
+    }
+
+    Ok(map)
+}
+
 pub async fn script_object(
     profile: &ConnectionProfile,
     database: &str,

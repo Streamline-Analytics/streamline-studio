@@ -131,6 +131,8 @@ pub struct ModelColumn {
     #[serde(default)]
     pub is_available_in_mdx: bool,
     #[serde(default)]
+    pub summarize_by: String,
+    #[serde(default)]
     pub description: String,
 }
 
@@ -321,6 +323,8 @@ pub struct VertiPaqReport {
     pub columns: Vec<VertiPaqColumnMetric>,
     pub relationships: Vec<VertiPaqRelationshipMetric>,
     pub diagnostics: Vec<VertiPaqDiagnostic>,
+    #[serde(default)]
+    pub measures: Vec<ModelMeasure>,
 }
 
 // ---------------- Phase 2: Server Timings & Query Plans ----------------
@@ -495,4 +499,387 @@ pub struct AllQueriesEvent {
     pub database_name: String,
     pub session_id: String,
     pub query_text: String,
+}
+
+// ---------------- v0.8.0: .vpax Before vs After Diff ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxDiffSummary {
+    pub before_model: String,
+    pub after_model: String,
+    pub before_collected_at: String,
+    pub after_collected_at: String,
+    pub before_size_bytes: u64,
+    pub after_size_bytes: u64,
+    pub size_delta_bytes: i64,
+    pub size_delta_pct: f64,
+    pub before_table_count: usize,
+    pub after_table_count: usize,
+    pub table_count_delta: i64,
+    pub before_column_count: usize,
+    pub after_column_count: usize,
+    pub column_count_delta: i64,
+    pub before_measure_count: usize,
+    pub after_measure_count: usize,
+    pub measure_count_delta: i64,
+    pub before_relationship_count: usize,
+    pub after_relationship_count: usize,
+    pub relationship_count_delta: i64,
+    pub ri_violations_before: u64,
+    pub ri_violations_after: u64,
+    pub ri_violations_delta: i64,
+    pub diagnostics_resolved: usize,
+    pub diagnostics_added: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxTableDiff {
+    pub table_name: String,
+    /// "added" | "removed" | "changed" | "unchanged"
+    pub status: String,
+    pub before_rows: u64,
+    pub after_rows: u64,
+    pub rows_delta: i64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub bytes_delta: i64,
+    pub bytes_delta_pct: f64,
+    pub data_delta_bytes: i64,
+    pub dict_delta_bytes: i64,
+    pub hier_delta_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxColumnDiff {
+    pub table_name: String,
+    pub column_name: String,
+    /// "added" | "removed" | "changed" | "unchanged"
+    pub status: String,
+    pub before_cardinality: u64,
+    pub after_cardinality: u64,
+    pub cardinality_delta: i64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub bytes_delta: i64,
+    pub before_encoding: String,
+    pub after_encoding: String,
+    pub encoding_changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxMeasureDiff {
+    pub table_name: String,
+    pub measure_name: String,
+    /// "added" | "removed" | "modified"
+    pub status: String,
+    pub before_expression: String,
+    pub after_expression: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxDiagnosticDiff {
+    pub resolved: Vec<VertiPaqDiagnostic>,
+    pub added: Vec<VertiPaqDiagnostic>,
+    pub persisting_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpaxDiffReport {
+    pub summary: VpaxDiffSummary,
+    pub tables: Vec<VpaxTableDiff>,
+    pub columns: Vec<VpaxColumnDiff>,
+    pub measures: Vec<VpaxMeasureDiff>,
+    pub diagnostics: VpaxDiagnosticDiff,
+}
+
+// ---------------- v0.8.0: Best Practice Analyzer (BPA) ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BpaFinding {
+    pub rule_id: String,
+    pub rule_name: String,
+    /// "Performance" | "DAX Expressions" | "Formatting & UX" | "Maintenance" | "Error Prevention"
+    pub category: String,
+    /// "error" | "warning" | "info"
+    pub severity: String,
+    /// "Table" | "Column" | "Measure" | "Relationship" | "Model"
+    pub object_type: String,
+    pub object_name: String,
+    pub message: String,
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BpaRuleSummary {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub category: String,
+    pub severity: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BpaReport {
+    pub model_name: String,
+    /// "live" | "vpax" | "tmdl"
+    pub source_kind: String,
+    pub analyzed_at_utc: String,
+    /// 0..=100 overall model health score
+    pub health_score: u8,
+    pub total_rules_evaluated: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub info_count: usize,
+    pub rules_summary: Vec<BpaRuleSummary>,
+    pub findings: Vec<BpaFinding>,
+}
+
+// ---------------- v0.8.0: Concurrent Load Tester ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTestConfig {
+    /// Virtual concurrent users (clamped 1..=32)
+    pub virtual_users: usize,
+    /// Iterations per user (clamped 1..=100)
+    pub iterations_per_user: usize,
+    /// Hard wall-clock ceiling in seconds (clamped 5..=180)
+    #[serde(default = "default_load_max_secs")]
+    pub max_duration_secs: u64,
+    /// Optional stagger between spawning each virtual user in ms (0..=5000)
+    #[serde(default)]
+    pub ramp_up_ms: u64,
+    /// Optional ClearCache before starting load test (default false — safe for Prod)
+    #[serde(default)]
+    pub clear_cache_before: bool,
+    /// Row cap per query execution (clamped 1..=5000)
+    #[serde(default = "default_load_max_rows")]
+    pub max_rows: usize,
+    /// Single query or multi-visual playlist
+    pub queries: Vec<QueryGroupItem>,
+}
+
+fn default_load_max_secs() -> u64 {
+    60
+}
+
+fn default_load_max_rows() -> usize {
+    500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTestLatencyBucket {
+    pub label: String,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTestQuerySummary {
+    pub query_name: String,
+    pub executions: usize,
+    pub successes: usize,
+    pub errors: usize,
+    pub min_ms: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTestReport {
+    pub model: String,
+    pub executed_at_utc: String,
+    pub virtual_users: usize,
+    pub total_executions: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub throttled_429: usize,
+    pub timeouts: usize,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+    pub queries_per_sec: f64,
+    pub min_ms: u64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: u64,
+    pub avg_ms: f64,
+    pub histogram: Vec<LoadTestLatencyBucket>,
+    pub per_query: Vec<LoadTestQuerySummary>,
+    #[serde(default)]
+    pub sample_errors: Vec<String>,
+}
+
+// ---------------- v0.8.0: Parameterized DAX (@param) ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaxParameterValue {
+    pub name: String,
+    pub value: String,
+    /// "string" | "integer" | "decimal" | "boolean" | "date" | "raw"
+    #[serde(default = "default_param_type")]
+    pub data_type: String,
+}
+
+fn default_param_type() -> String {
+    "string".to_string()
+}
+
+// ---------------- v0.8.0: DAX Measure Dependency & Blast-Radius Graph ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureLineageNode {
+    pub id: String,
+    pub label: String,
+    pub table_name: String,
+    /// "measure" | "column"
+    pub node_type: String,
+    /// "focus" | "upstream" | "downstream" | "both" | "model"
+    pub role: String,
+    pub depth: usize,
+    #[serde(default)]
+    pub expression: String,
+    #[serde(default)]
+    pub format_string: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub upstream_count: usize,
+    #[serde(default)]
+    pub downstream_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureLineageEdge {
+    pub from_id: String,
+    pub to_id: String,
+    /// "uses_measure" | "uses_column"
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureLineageGraph {
+    pub model_name: String,
+    pub focus_measure: Option<String>,
+    pub total_measures: usize,
+    pub upstream_count: usize,
+    pub downstream_count: usize,
+    pub has_cycles: bool,
+    pub nodes: Vec<MeasureLineageNode>,
+    pub edges: Vec<MeasureLineageEdge>,
+    pub mermaid: String,
+}
+
+// ---------------- v0.8.0: Semantic Model Refresh History ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshHistoryEntry {
+    pub request_id: String,
+    pub id: String,
+    /// "Scheduled" | "OnDemand" | "ViaApi" | "ViaEnhancedApi" | etc.
+    pub refresh_type: String,
+    /// "Completed" | "Failed" | "Unknown" | "Disabled"
+    pub status: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub error_message: String,
+    #[serde(default)]
+    pub service_exception_json: String,
+}
+
+// ---------------- v0.8.0: Unified Executive HTML Health Report ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditHtmlReportInput {
+    pub title: String,
+    pub model_name: String,
+    pub generated_at_utc: String,
+    #[serde(default)]
+    pub vertipaq: Option<VertiPaqReport>,
+    #[serde(default)]
+    pub bpa: Option<BpaReport>,
+    #[serde(default)]
+    pub vpax_diff: Option<VpaxDiffReport>,
+}
+
+// ---------------- v0.8.0: End-to-End Cross-Stack Lineage (SQL -> Model -> DAX -> Report) ----------------
+
+/// Optional SQL-layer node fed from Tier 1 / Tier 2 SQL ER & View Lineage into E2E Lineage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSqlNode {
+    pub id: String,
+    pub schema: String,
+    pub name: String,
+    /// "TABLE" | "VIEW"
+    pub kind: String,
+    pub engine: String,
+    pub database: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub ddl: String,
+}
+
+/// Optional SQL-layer edge (`lineage` or `fk`) fed from SQL ER & View Lineage into E2E Lineage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSqlEdge {
+    pub from_id: String,
+    pub to_id: String,
+    /// "lineage" | "fk"
+    pub kind: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct E2eLineageNode {
+    pub id: String,
+    /// "sql_table" | "sql_view" | "pbi_table" | "dax_measure" | "report_visual" | "report_page"
+    pub stage: String,
+    pub label: String,
+    pub subtitle: String,
+    /// e.g. "fabric" | "databricks" | "snowflake" | "sql_server" | "athena" | "postgres" | "power_bi" | "pbip_report"
+    pub engine: String,
+    /// "focus" | "upstream" | "downstream" | "both" | "model"
+    pub role: String,
+    pub depth: i32,
+    pub upstream_count: usize,
+    pub downstream_count: usize,
+    #[serde(default)]
+    pub detail_code: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub metadata: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct E2eLineageEdge {
+    pub from_id: String,
+    pub to_id: String,
+    /// "sql_lineage" | "sql_fk" | "partition_source" | "table_measure" | "measure_dep" | "visual_binding" | "page_contains"
+    pub edge_type: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct E2eLineageGraph {
+    pub title: String,
+    pub focus_node: Option<String>,
+    pub sql_engine: Option<String>,
+    pub sql_database: Option<String>,
+    pub model_name: String,
+    pub report_name: Option<String>,
+    pub total_nodes: usize,
+    pub upstream_count: usize,
+    pub downstream_count: usize,
+    pub nodes: Vec<E2eLineageNode>,
+    pub edges: Vec<E2eLineageEdge>,
+    pub stage_counts: std::collections::HashMap<String, usize>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub mermaid: String,
 }

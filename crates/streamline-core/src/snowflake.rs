@@ -137,18 +137,33 @@ async fn login_external_browser(
     crate::platform::open_https_url(&sso_url, None)?;
 
     // Wait up to 120s for the browser redirect to hit 127.0.0.1:<port>/?token=...
-    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(120), listener.accept())
-        .await
-        .map_err(|_| "Snowflake External Browser SSO timed out after 120s".to_string())?
-        .map_err(|e| format!("SSO callback accept error: {}", e))?;
+    // Loop to ignore spurious browser requests such as `/favicon.ico`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let (mut sock, req_line) = loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| "Snowflake External Browser SSO timed out after 120s".to_string())?;
+        let (mut s, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| "Snowflake External Browser SSO timed out after 120s".to_string())?
+            .map_err(|e| format!("SSO callback accept error: {}", e))?;
 
-    let mut buf = vec![0u8; 8192];
-    let n = sock.read(&mut buf).await.unwrap_or(0);
-    let req_line = String::from_utf8_lossy(&buf[..n])
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
+        let mut buf = vec![0u8; 8192];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        let first_line = String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+        if target.starts_with("/favicon.ico") {
+            let _ = s
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+        break (s, first_line);
+    };
 
     let html = "<html><body style=\"font-family:-apple-system,sans-serif;background:#090d16;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\"><div><h2>Streamline Studio</h2><p>Snowflake SSO authentication complete. You can close this tab.</p></div></body></html>";
     let http_resp = format!(
@@ -1331,6 +1346,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "sf-mock".into(),
             name: "Mock Snowflake".into(),
+            group: String::new(),
             engine: EngineKind::Snowflake,
             auth_mode: AuthMode::Pat,
             host: format!("http://{}", addr),

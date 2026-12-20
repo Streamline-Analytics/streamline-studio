@@ -84,11 +84,19 @@ async fn query_columns(
     client: &mut XmlaHttpClient,
     table_names: &HashMap<String, String>,
 ) -> Result<Vec<ModelColumn>, String> {
-    let rows = query_dmv_maps(
+    let rows = match query_dmv_maps(
         client,
-        "SELECT [ID], [TableID], [ExplicitName], [InferredName], [ExplicitDataType], [InferredDataType], [Type], [Expression], [FormatString], [DisplayFolder], [IsHidden], [IsKey], [IsAvailableInMDX], [Description] FROM $SYSTEM.TMSCHEMA_COLUMNS",
+        "SELECT [ID], [TableID], [ExplicitName], [InferredName], [ExplicitDataType], [InferredDataType], [Type], [Expression], [FormatString], [DisplayFolder], [IsHidden], [IsKey], [IsAvailableInMDX], [SummarizeBy], [Description] FROM $SYSTEM.TMSCHEMA_COLUMNS",
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => query_dmv_maps(
+            client,
+            "SELECT [ID], [TableID], [ExplicitName], [InferredName], [ExplicitDataType], [InferredDataType], [Type], [Expression], [FormatString], [DisplayFolder], [IsHidden], [IsKey], [IsAvailableInMDX], [Description] FROM $SYSTEM.TMSCHEMA_COLUMNS",
+        )
+        .await?,
+    };
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -120,6 +128,7 @@ async fn query_columns(
             is_hidden: get_bool(&r, "ISHIDDEN"),
             is_key: get_bool(&r, "ISKEY"),
             is_available_in_mdx: get_bool_default(&r, "ISAVAILABLEINMDX", true),
+            summarize_by: map_summarize_by(&get_str(&r, "SUMMARIZEBY")),
             description: get_str(&r, "DESCRIPTION"),
         });
     }
@@ -474,7 +483,7 @@ pub fn extract_measure_references(dax_expr: &str) -> Vec<String> {
             }
             continue;
         }
-        i += 1;
+        i += dax_expr[i..].chars().next().map_or(1, char::len_utf8);
     }
 
     out
@@ -934,6 +943,7 @@ pub async fn load_model_schema_rest(
             is_hidden: get_view_bool(&r, "ISHIDDEN", false),
             is_key: get_view_bool(&r, "ISKEY", false),
             is_available_in_mdx: get_view_bool(&r, "ISAVAILABLEINMDX", true),
+            summarize_by: map_summarize_by(&get_view_str(&r, "SUMMARIZEBY")),
             description: get_view_str(&r, "DESCRIPTION"),
         });
     }
@@ -1116,6 +1126,508 @@ fn map_partition_mode(code: &str) -> String {
     }
 }
 
+pub(crate) fn map_summarize_by(code: &str) -> String {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "default" => "Default".to_string(),
+        "1" | "none" => "None".to_string(),
+        "2" | "sum" => "Sum".to_string(),
+        "3" | "min" => "Min".to_string(),
+        "4" | "max" => "Max".to_string(),
+        "5" | "count" => "Count".to_string(),
+        "6" | "average" => "Average".to_string(),
+        "7" | "distinctcount" => "DistinctCount".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Extract all bracketed `[Name]` references from a DAX expression while preserving
+/// an optional preceding `'Table'` or bare `Table` qualifier (`'Sales'[Amount]` -> `(Some("Sales"), "Amount")`).
+/// Skips `--`, `//`, `/* ... */` comments and `"..."` string literals.
+pub fn extract_dax_references_detailed(dax_expr: &str) -> Vec<(Option<String>, String)> {
+    let bytes = dax_expr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(Option<String>, String)> =
+        std::collections::HashSet::new();
+
+    while i < len {
+        // Line comments: -- or //
+        if i + 1 < len
+            && ((bytes[i] == b'-' && bytes[i + 1] == b'-')
+                || (bytes[i] == b'/' && bytes[i + 1] == b'/'))
+        {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // String literal: "..."
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Single-quoted table prefix: `'Table'[Col]`
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut tbl = String::new();
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        tbl.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let Some(ch) = dax_expr[i..].chars().next() else {
+                    break;
+                };
+                tbl.push(ch);
+                i += ch.len_utf8();
+            }
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                let (ident, next_i) = read_bracketed_ident(dax_expr, j);
+                i = next_i;
+                let t_trim = tbl.trim().to_string();
+                let c_trim = ident.trim().to_string();
+                if !c_trim.is_empty() {
+                    let key = (
+                        Some(t_trim.to_ascii_lowercase()),
+                        c_trim.to_ascii_lowercase(),
+                    );
+                    if seen.insert(key) {
+                        out.push((Some(t_trim), c_trim));
+                    }
+                }
+            }
+            continue;
+        }
+        // Bare identifier (ASCII or Unicode) followed immediately by `[`: `Sales[Amount]` or `Café[Amount]`
+        if let Some(ch) = dax_expr[i..].chars().next() {
+            if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                while i < len {
+                    let Some(c2) = dax_expr[i..].chars().next() else {
+                        break;
+                    };
+                    if c2.is_alphanumeric() || c2 == '_' || c2 == '.' {
+                        i += c2.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let ident_before = dax_expr[start..i].trim();
+                const DAX_KEYWORDS: &[&str] = &[
+                    "RETURN", "NOT", "IN", "AND", "OR", "EVALUATE", "VAR", "DEFINE", "MEASURE",
+                    "COLUMN", "TABLE", "ORDER", "BY", "ASC", "DESC", "START", "AT",
+                ];
+                let is_kw = DAX_KEYWORDS
+                    .iter()
+                    .any(|kw| ident_before.eq_ignore_ascii_case(kw));
+                if !is_kw && i < len && bytes[i] == b'[' {
+                    let (ident, next_i) = read_bracketed_ident(dax_expr, i);
+                    i = next_i;
+                    let c_trim = ident.trim().to_string();
+                    if !c_trim.is_empty() {
+                        let t_trim = ident_before.to_string();
+                        let key = (
+                            Some(t_trim.to_ascii_lowercase()),
+                            c_trim.to_ascii_lowercase(),
+                        );
+                        if seen.insert(key) {
+                            out.push((Some(t_trim), c_trim));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        // Unqualified `[MeasureOrColumn]`
+        if bytes[i] == b'[' {
+            let (ident, next_i) = read_bracketed_ident(dax_expr, i);
+            i = next_i;
+            let c_trim = ident.trim().to_string();
+            if !c_trim.is_empty() {
+                let key = (None, c_trim.to_ascii_lowercase());
+                if seen.insert(key) {
+                    out.push((None, c_trim));
+                }
+            }
+            continue;
+        }
+        i += dax_expr[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    out
+}
+
+fn read_bracketed_ident(s: &str, open_idx: usize) -> (String, usize) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = open_idx + 1;
+    let mut ident = String::new();
+    while i < len {
+        if bytes[i] == b']' {
+            if i + 1 < len && bytes[i + 1] == b']' {
+                ident.push(']');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            break;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        ident.push(ch);
+        i += ch.len_utf8();
+    }
+    (ident, i)
+}
+
+/// Build an interactive DAX Measure Dependency & Blast-Radius Graph across a Semantic Model.
+///
+/// When `focus_measure` is provided, computes both **upstream** transitive dependencies (measures
+/// and columns used) and **downstream** transitive dependents (the blast radius — every measure
+/// impacted if the focus measure changes). When `None`, returns the full model measure graph.
+pub fn build_measure_lineage(
+    schema: &ModelSchema,
+    focus_measure: Option<&str>,
+) -> crate::models::MeasureLineageGraph {
+    use crate::models::{MeasureLineageEdge, MeasureLineageGraph, MeasureLineageNode};
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    // Index measures by lowercase name -> index in schema.measures
+    let mut meas_by_lower: HashMap<String, usize> = HashMap::new();
+    let mut meas_by_tbl_name: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, m) in schema.measures.iter().enumerate() {
+        meas_by_lower
+            .entry(m.name.to_ascii_lowercase())
+            .or_insert(idx);
+        meas_by_tbl_name.insert(
+            (m.table_name.to_ascii_lowercase(), m.name.to_ascii_lowercase()),
+            idx,
+        );
+    }
+
+    // Index columns by (table_lower, col_lower) -> (table_name, col_name)
+    let mut col_by_tbl_name: HashMap<(String, String), (String, String)> = HashMap::new();
+    for c in &schema.columns {
+        col_by_tbl_name.insert(
+            (c.table_name.to_ascii_lowercase(), c.name.to_ascii_lowercase()),
+            (c.table_name.clone(), c.name.clone()),
+        );
+    }
+
+    // Build adjacency: measure_idx -> upstream measure indices & upstream column keys
+    let n_meas = schema.measures.len();
+    let mut upstream_meas: Vec<Vec<usize>> = vec![Vec::new(); n_meas];
+    let mut downstream_meas: Vec<Vec<usize>> = vec![Vec::new(); n_meas];
+    let mut upstream_cols: Vec<Vec<(String, String)>> = vec![Vec::new(); n_meas];
+    let mut has_self_cycle = false;
+
+    for (idx, m) in schema.measures.iter().enumerate() {
+        let refs = extract_dax_references_detailed(&m.expression);
+        let mut seen_m = HashSet::new();
+        let mut seen_c = HashSet::new();
+
+        for (tbl_opt, ident) in refs {
+            let ident_low = ident.to_ascii_lowercase();
+            if let Some(tbl) = tbl_opt {
+                let tbl_low = tbl.to_ascii_lowercase();
+                if let Some(&target_idx) = meas_by_tbl_name.get(&(tbl_low.clone(), ident_low.clone()))
+                {
+                    if target_idx == idx {
+                        has_self_cycle = true;
+                    } else if seen_m.insert(target_idx) {
+                        upstream_meas[idx].push(target_idx);
+                        downstream_meas[target_idx].push(idx);
+                    }
+                    continue;
+                }
+                if let Some((ct, cn)) = col_by_tbl_name.get(&(tbl_low.clone(), ident_low.clone())) {
+                    if seen_c.insert((tbl_low, ident_low)) {
+                        upstream_cols[idx].push((ct.clone(), cn.clone()));
+                    }
+                } else if seen_c.insert((tbl_low, ident_low)) {
+                    upstream_cols[idx].push((tbl, ident));
+                }
+            } else if let Some(&target_idx) = meas_by_lower.get(&ident_low) {
+                if target_idx == idx {
+                    has_self_cycle = true;
+                } else if seen_m.insert(target_idx) {
+                    upstream_meas[idx].push(target_idx);
+                    downstream_meas[target_idx].push(idx);
+                }
+            } else {
+                // Possibly an unqualified column in the same table
+                let same_tbl_key = (m.table_name.to_ascii_lowercase(), ident_low.clone());
+                if let Some((ct, cn)) = col_by_tbl_name.get(&same_tbl_key) {
+                    if seen_c.insert(same_tbl_key) {
+                        upstream_cols[idx].push((ct.clone(), cn.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Cycle detection across measure graph (3-color DFS)
+    let mut color = vec![0u8; n_meas]; // 0=unvisited, 1=visiting, 2=done
+    let mut has_cycles = has_self_cycle;
+    fn dfs_cycle(u: usize, adj: &[Vec<usize>], color: &mut [u8], has_cycles: &mut bool) {
+        color[u] = 1;
+        for &v in &adj[u] {
+            if color[v] == 1 {
+                *has_cycles = true;
+            } else if color[v] == 0 {
+                dfs_cycle(v, adj, color, has_cycles);
+            }
+        }
+        color[u] = 2;
+    }
+    for i in 0..n_meas {
+        if color[i] == 0 {
+            dfs_cycle(i, &upstream_meas, &mut color, &mut has_cycles);
+        }
+    }
+
+    let requested_focus = focus_measure.map(str::trim).filter(|s| !s.is_empty());
+    let focus_idx = requested_focus.and_then(|target| {
+        find_measure_in_schema(schema, target).and_then(|found| {
+            schema.measures.iter().position(|m| {
+                m.table_name.eq_ignore_ascii_case(&found.table_name)
+                    && m.name.eq_ignore_ascii_case(&found.name)
+            })
+        })
+    });
+
+    // If caller explicitly requested a focus measure that does not exist, return empty focused graph
+    // rather than silently dumping 250 unrelated model measures.
+    if let Some(req) = requested_focus {
+        if focus_idx.is_none() {
+            return MeasureLineageGraph {
+                model_name: schema.database_name.clone(),
+                focus_measure: Some(req.to_string()),
+                total_measures: n_meas,
+                upstream_count: 0,
+                downstream_count: 0,
+                has_cycles,
+                nodes: vec![],
+                edges: vec![],
+                mermaid: "flowchart LR\n".to_string(),
+            };
+        }
+    }
+
+    let mut nodes: Vec<MeasureLineageNode> = Vec::new();
+    let mut edges: Vec<MeasureLineageEdge> = Vec::new();
+    let mut edge_seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut col_nodes: HashMap<(String, String), String> = HashMap::new();
+
+    let mut up_count = 0usize;
+    let mut down_count = 0usize;
+
+    let selected_measures: Vec<(usize, String, usize)> = if let Some(fidx) = focus_idx {
+        // BFS upstream
+        let mut up_depth: HashMap<usize, usize> = HashMap::new();
+        let mut q = VecDeque::new();
+        q.push_back((fidx, 0usize));
+        while let Some((u, d)) = q.pop_front() {
+            for &v in &upstream_meas[u] {
+                if v != fidx && !up_depth.contains_key(&v) {
+                    up_depth.insert(v, d + 1);
+                    q.push_back((v, d + 1));
+                }
+            }
+        }
+        // BFS downstream (blast radius)
+        let mut down_depth: HashMap<usize, usize> = HashMap::new();
+        q.push_back((fidx, 0usize));
+        while let Some((u, d)) = q.pop_front() {
+            for &v in &downstream_meas[u] {
+                if v != fidx && !down_depth.contains_key(&v) {
+                    down_depth.insert(v, d + 1);
+                    q.push_back((v, d + 1));
+                }
+            }
+        }
+
+        up_count = up_depth.len();
+        down_count = down_depth.len();
+
+        let mut list = vec![(fidx, "focus".to_string(), 0usize)];
+        let mut all_ids: HashSet<usize> = HashSet::new();
+        all_ids.insert(fidx);
+        for (&idx, &d) in &up_depth {
+            if all_ids.insert(idx) {
+                let role = if down_depth.contains_key(&idx) {
+                    "both".to_string()
+                } else {
+                    "upstream".to_string()
+                };
+                list.push((idx, role, d));
+            }
+        }
+        for (&idx, &d) in &down_depth {
+            if all_ids.insert(idx) {
+                list.push((idx, "downstream".to_string(), d));
+            }
+        }
+        list
+    } else {
+        // Full model graph (cap to 250 measures for UI responsiveness)
+        (0..n_meas.min(250))
+            .map(|i| (i, "model".to_string(), 0usize))
+            .collect()
+    };
+
+    let selected_set: HashSet<usize> = selected_measures.iter().map(|(i, _, _)| *i).collect();
+
+    for (idx, role, depth) in &selected_measures {
+        let m = &schema.measures[*idx];
+        let mid = format!("m_{}", idx);
+        nodes.push(MeasureLineageNode {
+            id: mid.clone(),
+            label: m.name.clone(),
+            table_name: m.table_name.clone(),
+            node_type: "measure".to_string(),
+            role: role.clone(),
+            depth: *depth,
+            expression: m.expression.clone(),
+            format_string: m.format_string.clone(),
+            description: m.description.clone(),
+            upstream_count: upstream_meas[*idx].len() + upstream_cols[*idx].len(),
+            downstream_count: downstream_meas[*idx].len(),
+        });
+
+        for &u in &upstream_meas[*idx] {
+            if selected_set.contains(&u) {
+                // Flow direction: dependency -> dependent (upstream -> downstream)
+                let from_id = format!("m_{}", u);
+                let to_id = mid.clone();
+                if edge_seen.insert((from_id.clone(), to_id.clone(), "uses_measure".into())) {
+                    edges.push(MeasureLineageEdge {
+                        from_id,
+                        to_id,
+                        kind: "uses_measure".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Include direct upstream columns for focus/upstream nodes (or in small whole-model graphs)
+        let include_cols = focus_idx.is_some() && (role == "focus" || role == "upstream" || role == "both")
+            || (focus_idx.is_none() && n_meas <= 40);
+        if include_cols {
+            for (ct, cn) in &upstream_cols[*idx] {
+                let ckey = (ct.to_ascii_lowercase(), cn.to_ascii_lowercase());
+                let cid = if let Some(existing) = col_nodes.get(&ckey) {
+                    if let Some(existing_node) = nodes.iter_mut().find(|n| n.id == *existing) {
+                        existing_node.downstream_count += 1;
+                    }
+                    existing.clone()
+                } else {
+                    let new_id = format!("c_{}", col_nodes.len());
+                    col_nodes.insert(ckey, new_id.clone());
+                    nodes.push(MeasureLineageNode {
+                        id: new_id.clone(),
+                        label: format!("'{}'[{}]", ct, cn),
+                        table_name: ct.clone(),
+                        node_type: "column".to_string(),
+                        role: "upstream".to_string(),
+                        depth: depth + 1,
+                        expression: String::new(),
+                        format_string: String::new(),
+                        description: String::new(),
+                        upstream_count: 0,
+                        downstream_count: 1,
+                    });
+                    new_id
+                };
+                if edge_seen.insert((cid.clone(), mid.clone(), "uses_column".into())) {
+                    edges.push(MeasureLineageEdge {
+                        from_id: cid,
+                        to_id: mid.clone(),
+                        kind: "uses_column".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Generate Mermaid flowchart LR (valid Mermaid v10/v11 stadium syntax + strict label escaping)
+    let mut mermaid = String::from("flowchart LR\n");
+    for n in &nodes {
+        let safe_lbl = n
+            .label
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('#', "&#35;")
+            .replace('`', "'")
+            .replace(';', "&#59;")
+            .replace(['\r', '\n'], " ");
+        if n.node_type == "column" {
+            mermaid.push_str(&format!("  {}[\"{}\"]\n", n.id, safe_lbl));
+        } else {
+            mermaid.push_str(&format!("  {}([\"[{}]\"])\n", n.id, safe_lbl));
+        }
+    }
+    for e in &edges {
+        if e.kind == "uses_column" {
+            mermaid.push_str(&format!("  {} -.-> {}\n", e.from_id, e.to_id));
+        } else {
+            mermaid.push_str(&format!("  {} --> {}\n", e.from_id, e.to_id));
+        }
+    }
+    if let Some(fidx) = focus_idx {
+        mermaid.push_str(&format!(
+            "  style m_{} fill:#2563eb,stroke:#93c5fd,color:#ffffff\n",
+            fidx
+        ));
+    }
+
+    MeasureLineageGraph {
+        model_name: schema.database_name.clone(),
+        focus_measure: focus_idx.map(|i| schema.measures[i].name.clone()),
+        total_measures: n_meas,
+        upstream_count: up_count,
+        downstream_count: down_count,
+        has_cycles,
+        nodes,
+        edges,
+        mermaid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,6 +1702,7 @@ mod tests {
                 is_hidden: false,
                 is_key: false,
                 is_available_in_mdx: true,
+                summarize_by: String::new(),
                 description: String::new(),
             }],
             measures: vec![
@@ -1275,5 +1788,21 @@ mod tests {
         assert!(dotted_dax.contains("MEASURE 'Sales [FY26]'[Avg. Order Value] ="));
         let bracket_tbl_dax = script_model_object(&dotted_schema, "'Sales [FY26]'[Avg. Order Value]", "MEASURE");
         assert!(bracket_tbl_dax.contains("MEASURE 'Sales [FY26]'[Avg. Order Value] ="));
+
+        let graph = build_measure_lineage(&schema, Some("Gross Margin"));
+        assert_eq!(graph.focus_measure.as_deref(), Some("Gross Margin"));
+        assert!(graph.has_cycles);
+        assert!(graph.upstream_count >= 2);
+        assert!(graph.downstream_count >= 1);
+        assert!(graph.mermaid.contains("flowchart LR"));
+        assert!(graph.nodes.iter().any(|n| n.label == "Gross Margin" && n.role == "focus"));
+
+        // Regression test: multi-byte non-alphabetic UTF-8 chars (BOM, NBSP, em-dash, €) must never panic
+        let utf8_refs = extract_dax_references_detailed(
+            "\u{FEFF}VAR x =\u{00A0}[Net Sales] — [Total Cost] + €0\nRETURN Café[Revenue]",
+        );
+        assert!(utf8_refs.iter().any(|(t, c)| t.is_none() && c == "Net Sales"));
+        assert!(utf8_refs.iter().any(|(t, c)| t.is_none() && c == "Total Cost"));
+        assert!(utf8_refs.iter().any(|(t, c)| t.as_deref() == Some("Café") && c == "Revenue"));
     }
 }

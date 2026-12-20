@@ -300,6 +300,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "sq-test".to_string(),
             name: "SQLite Test".to_string(),
+            group: String::new(),
             engine: EngineKind::Sqlite,
             auth_mode: AuthMode::LocalFile,
             host: String::new(),

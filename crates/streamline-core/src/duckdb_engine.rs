@@ -491,6 +491,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "duck-test".to_string(),
             name: "DuckDB Test".to_string(),
+            group: String::new(),
             engine: EngineKind::Duckdb,
             auth_mode: AuthMode::LocalFile,
             host: String::new(),

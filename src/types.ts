@@ -34,6 +34,7 @@ export type AuthMode =
 export interface ConnectionProfile {
   id: string;
   name: string;
+  group?: string;
   engine: EngineKind;
   auth_mode: AuthMode;
   host: string;
@@ -252,6 +253,237 @@ export interface VertiPaqReport {
   columns: VertiPaqColumnMetric[];
   relationships: VertiPaqRelationshipMetric[];
   diagnostics: VertiPaqDiagnostic[];
+  measures?: ModelMeasure[];
+}
+
+export interface VpaxDiffSummary {
+  before_model: string;
+  after_model: string;
+  before_collected_at: string;
+  after_collected_at: string;
+  before_size_bytes: number;
+  after_size_bytes: number;
+  size_delta_bytes: number;
+  size_delta_pct: number;
+  before_table_count: number;
+  after_table_count: number;
+  table_count_delta: number;
+  before_column_count: number;
+  after_column_count: number;
+  column_count_delta: number;
+  before_measure_count: number;
+  after_measure_count: number;
+  measure_count_delta: number;
+  before_relationship_count: number;
+  after_relationship_count: number;
+  relationship_count_delta: number;
+  ri_violations_before: number;
+  ri_violations_after: number;
+  ri_violations_delta: number;
+  diagnostics_resolved: number;
+  diagnostics_added: number;
+}
+
+export interface VpaxTableDiff {
+  table_name: string;
+  status: string;
+  before_rows: number;
+  after_rows: number;
+  rows_delta: number;
+  before_bytes: number;
+  after_bytes: number;
+  bytes_delta: number;
+  bytes_delta_pct: number;
+  data_delta_bytes: number;
+  dict_delta_bytes: number;
+  hier_delta_bytes: number;
+}
+
+export interface VpaxColumnDiff {
+  table_name: string;
+  column_name: string;
+  status: string;
+  before_cardinality: number;
+  after_cardinality: number;
+  cardinality_delta: number;
+  before_bytes: number;
+  after_bytes: number;
+  bytes_delta: number;
+  before_encoding: string;
+  after_encoding: string;
+  encoding_changed: boolean;
+}
+
+export interface VpaxMeasureDiff {
+  table_name: string;
+  measure_name: string;
+  status: string;
+  before_expression: string;
+  after_expression: string;
+}
+
+export interface VpaxDiagnosticDiff {
+  resolved: VertiPaqDiagnostic[];
+  added: VertiPaqDiagnostic[];
+  persisting_count: number;
+}
+
+export interface VpaxDiffReport {
+  summary: VpaxDiffSummary;
+  tables: VpaxTableDiff[];
+  columns: VpaxColumnDiff[];
+  measures: VpaxMeasureDiff[];
+  diagnostics: VpaxDiagnosticDiff;
+}
+
+export interface BpaFinding {
+  rule_id: string;
+  rule_name: string;
+  category: string;
+  severity: string;
+  object_type: string;
+  object_name: string;
+  message: string;
+  recommendation: string;
+}
+
+export interface BpaRuleSummary {
+  rule_id: string;
+  rule_name: string;
+  category: string;
+  severity: string;
+  count: number;
+}
+
+export interface BpaReport {
+  model_name: string;
+  source_kind: string;
+  analyzed_at_utc: string;
+  health_score: number;
+  total_rules_evaluated: number;
+  error_count: number;
+  warning_count: number;
+  info_count: number;
+  rules_summary: BpaRuleSummary[];
+  findings: BpaFinding[];
+}
+
+export interface LoadTestConfig {
+  virtual_users: number;
+  iterations_per_user: number;
+  max_duration_secs: number;
+  ramp_up_ms: number;
+  clear_cache_before: boolean;
+  max_rows: number;
+  queries: { name: string; query: string }[];
+}
+
+export interface LoadTestLatencyBucket {
+  label: string;
+  min_ms: number;
+  max_ms: number;
+  count: number;
+}
+
+export interface LoadTestQuerySummary {
+  query_name: string;
+  executions: number;
+  successes: number;
+  errors: number;
+  min_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  max_ms: number;
+}
+
+export interface LoadTestReport {
+  model: string;
+  executed_at_utc: string;
+  virtual_users: number;
+  total_executions: number;
+  succeeded: number;
+  failed: number;
+  throttled_429: number;
+  timeouts: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  queries_per_sec: number;
+  min_ms: number;
+  p50_ms: number;
+  p90_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  max_ms: number;
+  avg_ms: number;
+  histogram: LoadTestLatencyBucket[];
+  per_query: LoadTestQuerySummary[];
+  sample_errors: string[];
+}
+
+export interface DaxParameterValue {
+  name: string;
+  value: string;
+  data_type: string;
+}
+
+export interface MeasureLineageNode {
+  id: string;
+  label: string;
+  table_name: string;
+  node_type: string;
+  role: string;
+  depth: number;
+  expression: string;
+  format_string: string;
+  description?: string;
+  upstream_count: number;
+  downstream_count: number;
+}
+
+export interface MeasureLineageEdge {
+  from_id: string;
+  to_id: string;
+  kind: string;
+}
+
+export interface MeasureLineageGraph {
+  model_name: string;
+  focus_measure: string | null;
+  total_measures: number;
+  upstream_count: number;
+  downstream_count: number;
+  has_cycles: boolean;
+  nodes: MeasureLineageNode[];
+  edges: MeasureLineageEdge[];
+  mermaid: string;
+}
+
+export interface RefreshHistoryEntry {
+  request_id: string;
+  id: string;
+  refresh_type: string;
+  status: string;
+  start_time: string;
+  end_time: string;
+  duration_secs: number | null;
+  error_message: string;
+  service_exception_json: string;
+}
+
+export interface AuditHtmlReportInput {
+  title: string;
+  model_name: string;
+  generated_at_utc: string;
+  vertipaq?: VertiPaqReport | null;
+  bpa?: BpaReport | null;
+  vpax_diff?: VpaxDiffReport | null;
+}
+
+export interface TmdlBundle {
+  schema: ModelSchema;
+  vertipaq: VertiPaqReport;
+  bpa: BpaReport;
+  lineage: MeasureLineageGraph;
 }
 
 export interface TimingSummaryStats {
@@ -574,6 +806,53 @@ export interface ErGraph {
   edges: ErEdge[];
   mermaid_er: string;
   mermaid_lineage: string;
+}
+
+export interface E2eLineageNode {
+  id: string;
+  stage: "sql_table" | "sql_view" | "pbi_table" | "dax_measure" | "report_visual" | "report_page" | string;
+  label: string;
+  subtitle: string;
+  engine: string;
+  role: "focus" | "upstream" | "downstream" | "both" | "model" | string;
+  depth: number;
+  upstream_count: number;
+  downstream_count: number;
+  detail_code: string;
+  description?: string;
+  metadata: string[];
+}
+
+export interface E2eLineageEdge {
+  from_id: string;
+  to_id: string;
+  edge_type:
+    | "sql_lineage"
+    | "sql_fk"
+    | "partition_source"
+    | "table_measure"
+    | "measure_dep"
+    | "visual_binding"
+    | "page_contains"
+    | string;
+  label: string;
+}
+
+export interface E2eLineageGraph {
+  title: string;
+  focus_node: string | null;
+  sql_engine: string | null;
+  sql_database: string | null;
+  model_name: string;
+  report_name: string | null;
+  total_nodes: number;
+  upstream_count: number;
+  downstream_count: number;
+  nodes: E2eLineageNode[];
+  edges: E2eLineageEdge[];
+  stage_counts: Record<string, number>;
+  warnings: string[];
+  mermaid: string;
 }
 
 export interface SavedSnippet {

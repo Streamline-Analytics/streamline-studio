@@ -24,6 +24,7 @@ struct AppState {
     active_queries: Mutex<HashMap<String, (u64, AbortHandle)>>,
     next_run_id: AtomicU64,
     all_queries_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    load_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
     launch_args: Mutex<LaunchArgs>,
 }
 
@@ -769,6 +770,242 @@ async fn dax_export_data(
 }
 
 #[tauri::command]
+async fn dax_diff_vpax(
+    before_path: Option<String>,
+    after_path: Option<String>,
+    before_report: Option<streamline_dax::models::VertiPaqReport>,
+    after_report: Option<streamline_dax::models::VertiPaqReport>,
+) -> Result<streamline_dax::models::VpaxDiffReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let before = match (before_report, before_path) {
+            (Some(r), _) => r,
+            (None, Some(p)) if !p.trim().is_empty() => powerbi::import_vpax(&p)?,
+            _ => return Err("Provide a baseline .vpax file or report.".to_string()),
+        };
+        let after = match (after_report, after_path) {
+            (Some(r), _) => r,
+            (None, Some(p)) if !p.trim().is_empty() => powerbi::import_vpax(&p)?,
+            _ => return Err("Provide a comparison .vpax file or report.".to_string()),
+        };
+        Ok(powerbi::diff_vpax_reports(&before, &after))
+    })
+    .await
+    .map_err(|e| format!("VPAX diff task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn dax_bpa(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    vpax_path: Option<String>,
+    tmdl_path: Option<String>,
+    min_severity: Option<String>,
+) -> Result<streamline_dax::models::BpaReport, String> {
+    if let Some(ref ms) = min_severity {
+        streamline_dax::bpa::validate_severity(ms)?;
+    }
+    if let Some(tp) = tmdl_path.filter(|s| !s.trim().is_empty()) {
+        return tokio::task::spawn_blocking(move || powerbi::run_bpa_tmdl(&tp, min_severity.as_deref()))
+            .await
+            .map_err(|e| format!("BPA TMDL task failed: {}", e))?;
+    }
+    if let Some(vp) = vpax_path.filter(|s| !s.trim().is_empty()) {
+        return tokio::task::spawn_blocking(move || powerbi::run_bpa_vpax(&vp, min_severity.as_deref()))
+            .await
+            .map_err(|e| format!("BPA VPAX task failed: {}", e))?;
+    }
+    let p = profile.ok_or("Provide a Power BI connection, .vpax file, or PBIP/TMDL folder.")?;
+    if p.engine != EngineKind::PowerBi {
+        return Err("Best Practice Analyzer is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    powerbi::run_bpa_live(&p, database.as_deref(), min_severity.as_deref()).await
+}
+
+#[tauri::command]
+async fn dax_load_test(
+    state: State<'_, AppState>,
+    profile: ConnectionProfile,
+    database: Option<String>,
+    config: streamline_dax::models::LoadTestConfig,
+    confirm_write: Option<bool>,
+) -> Result<streamline_dax::models::LoadTestReport, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("Concurrent Load Tester is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    if config.clear_cache_before && !confirm_write.unwrap_or(false) {
+        return Err("ClearCache before load test evicts shared model cache and requires confirm_write: true.".to_string());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state.load_test_cancel.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+    let res = powerbi::run_load_test(&profile, database.as_deref(), &config, cancel.clone()).await;
+    if let Ok(mut guard) = state.load_test_cancel.lock() {
+        if guard.as_ref().map(|c| Arc::ptr_eq(c, &cancel)).unwrap_or(false) {
+            *guard = None;
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn dax_load_test_stop(state: State<'_, AppState>) -> bool {
+    if let Ok(mut guard) = state.load_test_cancel.lock() {
+        if let Some(cancel) = guard.take() {
+            cancel.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn dax_extract_params(query: String) -> Vec<String> {
+    powerbi::extract_dax_parameters(&query)
+}
+
+#[tauri::command]
+fn dax_bind_params(
+    query: String,
+    parameters: Vec<streamline_dax::models::DaxParameterValue>,
+) -> Result<String, String> {
+    powerbi::bind_dax_parameters(&query, &parameters)
+}
+
+#[tauri::command]
+async fn dax_measure_lineage(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    tmdl_path: Option<String>,
+    focus_measure: Option<String>,
+) -> Result<streamline_dax::models::MeasureLineageGraph, String> {
+    if let Some(tp) = tmdl_path.filter(|s| !s.trim().is_empty()) {
+        return tokio::task::spawn_blocking(move || {
+            powerbi::measure_lineage_tmdl(&tp, focus_measure.as_deref())
+        })
+        .await
+        .map_err(|e| format!("TMDL lineage task failed: {}", e))?;
+    }
+    let p = profile.ok_or("Provide a Power BI connection or PBIP/TMDL folder.")?;
+    if p.engine != EngineKind::PowerBi {
+        return Err("Measure Lineage is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    powerbi::measure_lineage_live(&p, database.as_deref(), focus_measure.as_deref()).await
+}
+
+#[derive(serde::Serialize)]
+struct TmdlBundle {
+    schema: streamline_dax::models::ModelSchema,
+    vertipaq: streamline_dax::models::VertiPaqReport,
+    bpa: streamline_dax::models::BpaReport,
+    lineage: streamline_dax::models::MeasureLineageGraph,
+}
+
+#[tauri::command]
+async fn dax_load_tmdl(path: String) -> Result<TmdlBundle, String> {
+    tokio::task::spawn_blocking(move || {
+        let (schema, vertipaq) = powerbi::load_tmdl(&path)?;
+        let bpa = streamline_dax::DaxEngine::run_bpa(Some(&schema), Some(&vertipaq), "tmdl", None);
+        let lineage = streamline_dax::DaxEngine::build_measure_lineage(&schema, None);
+        Ok(TmdlBundle {
+            schema,
+            vertipaq,
+            bpa,
+            lineage,
+        })
+    })
+    .await
+    .map_err(|e| format!("TMDL load task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn dax_refresh_history(
+    profile: ConnectionProfile,
+    database: Option<String>,
+    top: Option<usize>,
+) -> Result<Vec<streamline_dax::models::RefreshHistoryEntry>, String> {
+    if profile.engine != EngineKind::PowerBi {
+        return Err("Refresh History is only supported on Power BI / Semantic Model connections.".to_string());
+    }
+    powerbi::get_refresh_history(&profile, database.as_deref(), top.unwrap_or(20)).await
+}
+
+#[tauri::command]
+async fn dax_export_html_report(
+    report: streamline_dax::models::AuditHtmlReportInput,
+    output_path: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || powerbi::write_audit_html_report(&report, &output_path))
+        .await
+        .map_err(|e| format!("HTML report export failed: {}", e))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn dax_e2e_lineage(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    pbi_sources: Option<Vec<streamline_core::models::SqlLineageSource>>,
+    tmdl_path: Option<String>,
+    report_path: Option<String>,
+    sql_profile: Option<ConnectionProfile>,
+    sql_database: Option<String>,
+    sql_sources: Option<Vec<streamline_core::models::SqlLineageSource>>,
+    sql_max_objects: Option<usize>,
+    focus_node: Option<String>,
+) -> Result<streamline_dax::models::E2eLineageGraph, String> {
+    if let Some(ref p) = profile {
+        if p.engine != EngineKind::PowerBi {
+            return Err("Semantic model connection must use the Power BI engine.".to_string());
+        }
+    }
+    let mut resolved_pbi = pbi_sources.unwrap_or_default();
+    for ps in &resolved_pbi {
+        if ps.profile.engine != EngineKind::PowerBi {
+            return Err(format!(
+                "Power BI source '{}' must use the Power BI engine.",
+                ps.profile.name
+            ));
+        }
+    }
+    if resolved_pbi.is_empty() {
+        if let Some(p) = profile {
+            let db = database
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| p.database.clone());
+            resolved_pbi.push(streamline_core::models::SqlLineageSource {
+                profile: p,
+                database: db,
+            });
+        }
+    }
+    let mut sources = sql_sources.unwrap_or_default();
+    if sources.is_empty() {
+        if let Some(sp) = sql_profile {
+            let db = sql_database
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| sp.database.clone());
+            sources.push(streamline_core::models::SqlLineageSource {
+                profile: sp,
+                database: db,
+            });
+        }
+    }
+    powerbi::build_e2e_lineage_multi_pbi(
+        &resolved_pbi,
+        tmdl_path.as_deref(),
+        report_path.as_deref(),
+        &sources,
+        sql_max_objects.unwrap_or(60),
+        focus_node.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<streamline_core::updater::AppUpdateInfo, String> {
     streamline_core::updater::check_for_update(env!("CARGO_PKG_VERSION")).await
 }
@@ -783,6 +1020,14 @@ fn open_release_page(url: String) -> Result<(), String> {
     streamline_core::updater::open_release_page(&url)
 }
 
+#[tauri::command]
+fn open_website() -> Result<(), String> {
+    streamline_core::platform::open_https_url(
+        "https://www.streamlineanalytics.ai/streamline-studio",
+        Some("www.streamlineanalytics.ai"),
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -791,6 +1036,7 @@ pub fn run() {
             active_queries: Mutex::new(HashMap::new()),
             next_run_id: AtomicU64::new(1),
             all_queries_cancel: Mutex::new(None),
+            load_test_cancel: Mutex::new(None),
             launch_args: Mutex::new(parse_launch_args()),
         })
         .invoke_handler(tauri::generate_handler![
@@ -841,9 +1087,21 @@ pub fn run() {
             dax_all_queries_capture,
             dax_all_queries_stop,
             dax_export_data,
+            dax_diff_vpax,
+            dax_bpa,
+            dax_load_test,
+            dax_load_test_stop,
+            dax_extract_params,
+            dax_bind_params,
+            dax_measure_lineage,
+            dax_load_tmdl,
+            dax_refresh_history,
+            dax_export_html_report,
+            dax_e2e_lineage,
             check_app_update,
             download_and_open_update,
             open_release_page,
+            open_website,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Streamline Studio")

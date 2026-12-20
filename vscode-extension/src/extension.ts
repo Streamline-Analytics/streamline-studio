@@ -12,23 +12,35 @@ import {
   AllQueriesEvent,
   AppUpdateInfo,
   BenchmarkReport,
+  BpaReport,
   ConnectionProfile,
   DiffReport,
+  E2eLineageGraph,
   ErGraph,
+  LoadTestReport,
   LocalPbiInstance,
+  MeasureLineageGraph,
   ObjectItem,
   QueryResultPayload,
+  RefreshHistoryEntry,
   resolveStreamlineBinary,
   SavedSnippet,
   StreamlineRpcClient,
   TableProfileReport,
   VertiPaqReport,
+  VpaxDiffReport,
 } from "./rpcClient";
 import {
   openAllQueriesPanel,
+  openBpaPanel,
   openDaxBenchmarkPanel,
+  openE2eLineagePanel,
+  openLoadTestPanel,
+  openMeasureLineagePanel,
   openOfflineVpaxPanel,
+  openRefreshHistoryPanel,
   openVertiPaqPanel,
+  openVpaxDiffPanel,
   showActivityPanel,
   showDiffPanel,
   showLineagePanel,
@@ -419,10 +431,42 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!ctx) return;
 
     const sel = editor.selection;
-    const sql = !sel.isEmpty ? editor.document.getText(sel) : editor.document.getText();
+    let sql = !sel.isEmpty ? editor.document.getText(sel) : editor.document.getText();
     if (!sql.trim()) return;
 
     const isDax = ctx.conn.engine === "power_bi" || editor.document.languageId === "dax";
+    // Interactive @ParamName prompt for parameterized Paginated Report / SSRS DAX queries
+    if (isDax && sql.includes("@")) {
+      try {
+        const paramNames = await rpc.call<string[]>("dax_extract_params", { query: sql });
+        if (paramNames.length > 0) {
+          const boundParams: { name: string; value: string; data_type: string }[] = [];
+          for (const pname of paramNames) {
+            const val = await vscode.window.showInputBox({
+              prompt: `Value for DAX parameter @${pname} (prefix int:, dec:, bool:, date:, or raw: for typed literals)`,
+              placeHolder: `e.g. APAC or int:50 or date:2026-07-01`,
+              ignoreFocusOut: true,
+            });
+            if (val === undefined) return;
+            const m = val.match(/^(string|str|integer|int|decimal|dec|float|boolean|bool|date|raw):(.*)$/i);
+            boundParams.push({
+              name: pname,
+              data_type: m ? m[1].toLowerCase() : "string",
+              value: m ? m[2] : val,
+            });
+          }
+          sql = await rpc.call<string>("dax_bind_params", {
+            query: sql,
+            parameters: boundParams,
+          });
+        }
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `DAX parameter binding failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+    }
     const maxRows = vscode.workspace.getConfiguration("streamline").get<number>("maxRows", 5000);
     await vscode.window.withProgress(
       {
@@ -561,10 +605,147 @@ export function activate(context: vscode.ExtensionContext): void {
       setActiveContext(picked.conn, picked.db);
     }),
 
+    vscode.commands.registerCommand("streamline.daxBulkConnectWorkspaces", async () => {
+      const authPick = await vscode.window.showQuickPick(
+        [
+          { label: "Microsoft Entra ID — Browser SSO (MFA)", auth: "entra_sso" },
+          { label: "Azure CLI (`az login`)", auth: "azure_cli" },
+        ],
+        { placeHolder: "Choose Microsoft authentication to discover your Power BI / Fabric workspaces" }
+      );
+      if (!authPick) return;
+
+      let username = "";
+      let tenantId = "";
+      if (authPick.auth === "entra_sso") {
+        const emailIn = await vscode.window.showInputBox({
+          prompt: "Work Email / Login Hint (optional — press Enter to pick account in browser)",
+          placeHolder: "you@company.com",
+        });
+        if (emailIn === undefined) return;
+        username = emailIn.trim();
+        const tenantIn = await vscode.window.showInputBox({
+          prompt: "Entra Tenant ID (optional — press Enter for auto-detect)",
+          placeHolder: "organizations",
+        });
+        if (tenantIn === undefined) return;
+        tenantId = tenantIn.trim();
+      }
+
+      const probeProfile: Record<string, unknown> = {
+        id: "",
+        name: "Power BI Discovery",
+        engine: "power_bi",
+        auth_mode: authPick.auth,
+        host: "",
+        port: 443,
+        database: "",
+        username,
+        tenant_id: tenantId,
+      };
+
+      type WsInfo = { id: string; name: string; is_on_dedicated_capacity: boolean };
+      let discovered: WsInfo[] = [];
+      try {
+        discovered = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Signing in & discovering Power BI / Fabric workspaces...",
+          },
+          () => rpc.call<WsInfo[]>("dax_list_workspaces", { profile: probeProfile })
+        );
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `Workspace discovery failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+
+      if (discovered.length === 0) {
+        vscode.window.showWarningMessage("Signed in, but no Power BI / Fabric workspaces were returned.");
+        return;
+      }
+
+      const existing = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+      const existingByHost = new Map(
+        existing
+          .filter((c) => c.engine === "power_bi")
+          .map((c) => [c.host.trim().toLowerCase(), c])
+      );
+
+      const picks = await vscode.window.showQuickPick(
+        discovered.map((w) => ({
+          label: w.name,
+          description: `${w.is_on_dedicated_capacity ? "Fabric / Premium (XMLA)" : "Power BI Pro (REST)"}${
+            existingByHost.has(w.name.trim().toLowerCase()) ? " · already saved" : ""
+          }`,
+          picked: w.is_on_dedicated_capacity,
+          ws: w,
+        })),
+        {
+          canPickMany: true,
+          placeHolder: `Found ${discovered.length} Power BI workspaces — tick all you want to connect (XMLA workspaces pre-selected)`,
+        }
+      );
+      if (!picks || picks.length === 0) return;
+
+      const folderName = await vscode.window.showInputBox({
+        prompt: `Optional Folder / Client Group for these ${picks.length} workspace(s) (e.g. Contoso — press Enter for none)`,
+        placeHolder: "Contoso",
+      });
+      if (folderName === undefined) return;
+      const grp = folderName.trim();
+
+      let savedCount = 0;
+      try {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Connecting ${picks.length} Power BI workspace(s)...`,
+          },
+          async () => {
+            for (const p of picks) {
+              const prev = existingByHost.get(p.ws.name.trim().toLowerCase());
+              const prof: Record<string, unknown> = {
+                ...(prev || {}),
+                id: prev ? prev.id : "",
+                name: prev ? prev.name : p.ws.name,
+                group: grp || prev?.group || "",
+                engine: "power_bi",
+                auth_mode: authPick.auth,
+                host: p.ws.name,
+                port: 443,
+                database: prev?.database || "",
+                username,
+                tenant_id: tenantId,
+                password: "",
+                access_token: "",
+                encrypt: true,
+                trust_server_certificate: false,
+              };
+              await rpc.call("save_connection", { profile: prof });
+              savedCount++;
+            }
+          }
+        );
+        explorer.refresh(true);
+        vscode.window.showInformationMessage(
+          grp
+            ? `Connected ${savedCount} Power BI workspace(s) into folder "${grp}".`
+            : `Connected ${savedCount} Power BI workspace(s).`
+        );
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `Bulk workspace import failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }),
+
     vscode.commands.registerCommand("streamline.addConnection", async () => {
       const enginePick = await vscode.window.showQuickPick(
         [
-          { label: "Power BI / Fabric Semantic Model (DAX · XMLA · Entra SSO)", engine: "power_bi", auth: "entra_sso", port: 443 },
+          { label: "Power BI: Discover & Bulk-Connect All Workspaces (Entra SSO)", engine: "power_bi_bulk", auth: "entra_sso", port: 443 },
+          { label: "Power BI / Fabric Semantic Model (Single Workspace · Entra SSO)", engine: "power_bi", auth: "entra_sso", port: 443 },
           { label: "Local Power BI Desktop (msmdsrv.exe TCP · Windows)", engine: "power_bi", auth: "local_desktop", port: 0 },
           { label: "Microsoft Fabric (Entra Browser SSO)", engine: "fabric", auth: "entra_sso", port: 1433 },
           { label: "SQL Server / Azure SQL", engine: "sql_server", auth: "sql_auth", port: 1433 },
@@ -582,6 +763,10 @@ export function activate(context: vscode.ExtensionContext): void {
         { placeHolder: "Choose SQL engine (saved to shared Streamline Studio connections)" }
       );
       if (!enginePick) return;
+      if (enginePick.engine === "power_bi_bulk") {
+        await vscode.commands.executeCommand("streamline.daxBulkConnectWorkspaces");
+        return;
+      }
 
       const name = await vscode.window.showInputBox({
         prompt: "Connection display name",
@@ -1563,6 +1748,694 @@ export function activate(context: vscode.ExtensionContext): void {
           }
         }
       );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxDiffVpax", async () => {
+      const beforeUris = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        title: "Select Baseline .vpax Archive (Before)",
+        filters: { "VertiPaq Archive": ["vpax"] },
+      });
+      if (!beforeUris || beforeUris.length === 0) return;
+      const afterUris = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        title: "Select Comparison .vpax Archive (After)",
+        filters: { "VertiPaq Archive": ["vpax"] },
+      });
+      if (!afterUris || afterUris.length === 0) return;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Comparing ${path.basename(beforeUris[0].fsPath)} vs ${path.basename(afterUris[0].fsPath)}...`,
+        },
+        async () => {
+          try {
+            const diff = await rpc.call<VpaxDiffReport>("dax_diff_vpax", {
+              beforePath: beforeUris[0].fsPath,
+              afterPath: afterUris[0].fsPath,
+            });
+            openVpaxDiffPanel(diff, rpc);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `VPAX Diff failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxBpa", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      const modePick = await vscode.window.showQuickPick(
+        [
+          ...(conn && conn.engine === "power_bi"
+            ? [{ label: `Live Model (${db || conn.database || conn.name})`, mode: "live" as const }]
+            : []),
+          { label: "Offline PBIP / .SemanticModel TMDL Folder...", mode: "tmdl" as const },
+          { label: "Offline .vpax Archive...", mode: "vpax" as const },
+        ],
+        { placeHolder: "Select Best Practice Analyzer (36 Rules) source" }
+      );
+      if (!modePick) return;
+      let targetParams: Record<string, unknown>;
+      let label = "";
+      if (modePick.mode === "tmdl") {
+        const uris = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          title: "Select .SemanticModel or PBIP folder",
+        });
+        if (!uris || uris.length === 0) return;
+        targetParams = { tmdlPath: uris[0].fsPath };
+        label = path.basename(uris[0].fsPath);
+      } else if (modePick.mode === "vpax") {
+        const uris = await vscode.window.showOpenDialog({
+          canSelectMany: false,
+          filters: { "VertiPaq Archive": ["vpax"] },
+        });
+        if (!uris || uris.length === 0) return;
+        targetParams = { vpaxPath: uris[0].fsPath };
+        label = path.basename(uris[0].fsPath);
+      } else {
+        targetParams = {
+          profile: conn,
+          database: db || conn!.database,
+        };
+        label = db || conn!.database || conn!.name;
+      }
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Running Best Practice Analyzer (36 rules) on ${label}...`,
+        },
+        async () => {
+          try {
+            const rep = await rpc.call<BpaReport>("dax_bpa", targetParams);
+            openBpaPanel(rep, rpc);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Best Practice Analyzer failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxBpaTmdl", async (uri?: vscode.Uri) => {
+      let targetPath = uri?.fsPath;
+      if (!targetPath) {
+        const uris = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectFolders: true,
+          canSelectMany: false,
+          title: "Select .SemanticModel folder, .pbip, or .tmdl file",
+        });
+        if (!uris || uris.length === 0) return;
+        targetPath = uris[0].fsPath;
+      }
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Running TMDL Best Practice Analyzer on ${path.basename(targetPath)}...`,
+        },
+        async () => {
+          try {
+            const rep = await rpc.call<BpaReport>("dax_bpa", { tmdlPath: targetPath });
+            openBpaPanel(rep, rpc);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `TMDL Best Practice Analyzer failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxLoadTest", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      if (!conn || conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      const editor = vscode.window.activeTextEditor;
+      const isDaxEditor = Boolean(editor && editor.document.languageId === "dax");
+      const rawEditorQuery = isDaxEditor && editor
+        ? (editor.selection.isEmpty
+            ? editor.document.getText()
+            : editor.document.getText(editor.selection)
+          ).trim()
+        : "";
+      const query = rawEditorQuery || 'EVALUATE\nROW("Ping", 1)';
+      const queryName =
+        isDaxEditor && editor && rawEditorQuery
+          ? path.basename(editor.document.fileName || "Query.dax")
+          : "Ping.dax";
+      const usersStr = await vscode.window.showInputBox({
+        prompt: "Virtual concurrent users (1..32)",
+        value: "4",
+      });
+      if (!usersStr) return;
+      const itersStr = await vscode.window.showInputBox({
+        prompt: "Iterations per user (1..50)",
+        value: "5",
+      });
+      if (!itersStr) return;
+      const virtual_users = Math.max(1, Math.min(32, parseInt(usersStr, 10) || 4));
+      const iterations_per_user = Math.max(1, Math.min(50, parseInt(itersStr, 10) || 5));
+
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          cancellable: true,
+          title: `Running Concurrent Load Test (${virtual_users} users × ${iterations_per_user} iters)...`,
+        },
+        async (_progress, token) => {
+          const cancelSub = token.onCancellationRequested(() => {
+            void rpc.call<boolean>("dax_load_test_stop", {}).catch(() => {});
+          });
+          try {
+            const rep = await rpc.call<LoadTestReport>("dax_load_test", {
+              profile: conn,
+              database: db || conn!.database,
+              config: {
+                virtual_users,
+                iterations_per_user,
+                max_duration_secs: 60,
+                ramp_up_ms: 100,
+                clear_cache_before: false,
+                max_rows: 500,
+                queries: [{ name: queryName, query }],
+              },
+            });
+            openLoadTestPanel(rep);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Load Test failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          } finally {
+            cancelSub.dispose();
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxMeasureLineage", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      let initialFocus = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else if (node && (node.kind === "object" || node.kind === "column")) {
+        conn = node.conn;
+        db = node.db;
+        initialFocus =
+          node.kind === "column"
+            ? node.col.name.replace(/^\[/, "").replace(/\]$/, "")
+            : node.obj.name;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      if (!conn || conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      const focus = initialFocus
+        ? initialFocus
+        : await vscode.window.showInputBox({
+            prompt: "Focus measure name (leave blank for full model measure graph)",
+            placeHolder: "e.g. Gross Margin %",
+          });
+      if (focus === undefined) return;
+      const targetMeasure = focus.trim() || null;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: targetMeasure
+            ? `Building Measure Lineage for [${targetMeasure}]...`
+            : `Building Measure Lineage for ${db || conn.database || conn.name}...`,
+        },
+        async () => {
+          try {
+            const graph = await rpc.call<MeasureLineageGraph>("dax_measure_lineage", {
+              profile: conn,
+              database: db || conn!.database,
+              measure: targetMeasure,
+            });
+            openMeasureLineagePanel(graph);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Measure Lineage failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxRefreshHistory", async (node?: ExplorerNode) => {
+      let conn: ConnectionProfile | null = null;
+      let db = "";
+      if (node && (node.kind === "connection" || node.kind === "database")) {
+        conn = node.conn;
+        db = node.kind === "database" ? node.db : node.conn.database;
+      } else {
+        const ctx = getContextForEditor();
+        conn = ctx.conn;
+        db = ctx.db;
+      }
+      if (!conn || conn.engine !== "power_bi") {
+        vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
+        return;
+      }
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Loading Refresh History for ${db || conn.database || conn.name}...`,
+        },
+        async () => {
+          try {
+            const items = await rpc.call<RefreshHistoryEntry[]>("dax_refresh_history", {
+              profile: conn,
+              database: db || conn!.database,
+              top: 20,
+            });
+            openRefreshHistoryPanel(db || conn!.database || conn!.name, items);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Refresh History failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxE2eLineage", async (arg?: ExplorerNode | vscode.Uri) => {
+      let tmdlPath: string | null = null;
+      let reportPath: string | null = null;
+      let pbiConn: ConnectionProfile | null = null;
+      let pbiDb = "";
+      let pbiSources: { profile: ConnectionProfile; database: string }[] = [];
+      let sqlSources: { profile: ConnectionProfile; database: string }[] = [];
+      let initialFocus = "";
+
+      if (arg && "fsPath" in arg && typeof arg.fsPath === "string") {
+        if (/\.report$/i.test(arg.fsPath)) {
+          reportPath = arg.fsPath;
+          tmdlPath = path.dirname(arg.fsPath);
+        } else {
+          tmdlPath = arg.fsPath;
+        }
+      } else if (arg && "kind" in arg && arg.kind === "connGroup") {
+        // Right-clicking a folder (e.g. "Contoso") pre-selects ALL Power BI workspaces inside it!
+        const grpPbi = arg.conns.filter((c) => c.engine === "power_bi");
+        if (grpPbi.length > 0) {
+          pbiSources = grpPbi.map((c) => ({ profile: c, database: "__ALL__" }));
+        }
+        const grpSql = arg.conns.filter((c) => c.engine !== "power_bi");
+        if (grpSql.length === 1 && grpSql[0].database) {
+          sqlSources.push({ profile: grpSql[0], database: grpSql[0].database });
+        }
+      } else if (arg && "conn" in arg) {
+        if (arg.conn.engine === "power_bi") {
+          pbiConn = arg.conn;
+          pbiDb = "db" in arg ? arg.db : arg.conn.database;
+          if (arg.kind === "object") {
+            initialFocus = arg.obj.name;
+          } else if (arg.kind === "column") {
+            initialFocus = arg.col.name.replace(/^\[/, "").replace(/\]$/, "");
+          }
+        } else {
+          sqlSources.push({
+            profile: arg.conn,
+            database: "db" in arg ? arg.db : arg.conn.database,
+          });
+          if (arg.kind === "object") {
+            initialFocus = arg.obj.schema ? `${arg.obj.schema}.${arg.obj.name}` : arg.obj.name;
+          }
+        }
+      }
+
+      const allSavedConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+      const allPbiConns = allSavedConns.filter((c) => c.engine === "power_bi");
+
+      if (!tmdlPath && !pbiConn && pbiSources.length === 0) {
+        const folderMap = new Map<string, ConnectionProfile[]>();
+        for (const c of allPbiConns) {
+          const g = (c.group || "").trim();
+          if (!g) continue;
+          const list = folderMap.get(g) ?? [];
+          list.push(c);
+          folderMap.set(g, list);
+        }
+        const multiFolders = Array.from(folderMap.entries())
+          .filter(([, list]) => list.length >= 2)
+          .sort((a, b) => a[0].localeCompare(b[0]));
+
+        type PbiModePick = {
+          label: string;
+          description: string;
+          mode: "all_ws" | "group_ws" | "pick_multi_ws" | "live" | "tmdl" | "sql_only";
+          conn?: ConnectionProfile | null;
+          groupConns?: ConnectionProfile[];
+        };
+
+        const pbiQuickItems: PbiModePick[] = [];
+        if (allPbiConns.length > 1) {
+          pbiQuickItems.push({
+            label: `★ All Power BI Workspaces (${allPbiConns.length})`,
+            description: "Trace across every semantic model in all saved Power BI workspaces",
+            mode: "all_ws",
+            groupConns: allPbiConns,
+          });
+        }
+        for (const [grp, list] of multiFolders) {
+          pbiQuickItems.push({
+            label: `★ All in Folder: ${grp} (${list.length} Workspaces)`,
+            description: "Trace across every semantic model in this folder's Power BI workspaces",
+            mode: "group_ws",
+            groupConns: list,
+          });
+        }
+        if (allPbiConns.length > 1) {
+          pbiQuickItems.push({
+            label: "☑ Pick Multiple Power BI Workspaces...",
+            description: "Tick a custom subset of Power BI workspaces to trace together",
+            mode: "pick_multi_ws",
+          });
+        }
+        for (const c of allPbiConns) {
+          pbiQuickItems.push({
+            label: `Live Power BI: ${c.name}${c.database ? ` (${c.database})` : ""}`,
+            description: "Choose a single model or ★ All Models in this workspace",
+            mode: "live",
+            conn: c,
+          });
+        }
+        pbiQuickItems.push({
+          label: "Offline PBIP / .SemanticModel Folder (auto-discovers .Report)",
+          description: "Trace local TMDL + PBIR report files",
+          mode: "tmdl",
+        });
+        if (sqlSources.length > 0) {
+          pbiQuickItems.push({
+            label: "(None — SQL Workspaces Only)",
+            description: "Skip Power BI and trace SQL views/tables only",
+            mode: "sql_only",
+          });
+        }
+
+        const modePick = await vscode.window.showQuickPick(pbiQuickItems, {
+          placeHolder: "Select Power BI Workspace(s), Folder, or PBIP folder for End-to-End Lineage",
+        });
+        if (!modePick) return;
+
+        if (modePick.mode === "tmdl") {
+          const uris = await vscode.window.showOpenDialog({
+            canSelectFiles: true,
+            canSelectFolders: true,
+            canSelectMany: false,
+            title: "Select PBIP folder, .pbip file, or .SemanticModel folder",
+          });
+          if (!uris || uris.length === 0) return;
+          tmdlPath = uris[0].fsPath;
+        } else if ((modePick.mode === "all_ws" || modePick.mode === "group_ws") && modePick.groupConns) {
+          pbiSources = modePick.groupConns.slice(0, 24).map((c) => ({ profile: c, database: "__ALL__" }));
+        } else if (modePick.mode === "pick_multi_ws") {
+          const wsPicks = await vscode.window.showQuickPick(
+            allPbiConns.map((c) => ({
+              label: c.name,
+              description: c.group ? `Folder: ${c.group}` : c.host || "",
+              conn: c,
+            })),
+            {
+              canPickMany: true,
+              placeHolder: "Tick 2 or more Power BI Workspaces to trace together (all models in each)",
+            }
+          );
+          if (!wsPicks || wsPicks.length === 0) return;
+          pbiSources = wsPicks.slice(0, 24).map((p) => ({ profile: p.conn, database: "__ALL__" }));
+        } else if (modePick.mode === "live" && modePick.conn) {
+          pbiConn = modePick.conn;
+          const dbs = await rpc
+            .call<string[]>("list_databases", { profile: modePick.conn })
+            .catch(() => (modePick.conn!.database ? [modePick.conn!.database] : []));
+          if (dbs.length > 1) {
+            const dbPick = await vscode.window.showQuickPick(
+              [
+                {
+                  label: `★ All Models (${dbs.length})`,
+                  description: "Trace across every semantic model in this workspace",
+                  db: "__ALL__",
+                },
+                ...dbs.map((d) => ({ label: d, description: "", db: d })),
+              ],
+              { placeHolder: `Pick Semantic Model in ${modePick.conn.name} (or ★ All Models)` }
+            );
+            if (!dbPick) return;
+            pbiDb = dbPick.db;
+          } else {
+            pbiDb = dbs[0] || modePick.conn.database || "";
+          }
+        }
+      } else if (pbiConn && !pbiDb) {
+        const dbs = await rpc
+          .call<string[]>("list_databases", { profile: pbiConn })
+          .catch(() => []);
+        if (dbs.length > 1) {
+          const dbPick = await vscode.window.showQuickPick(
+            [
+              {
+                label: `★ All Models (${dbs.length})`,
+                description: "Trace across every semantic model in this workspace",
+                db: "__ALL__",
+              },
+              ...dbs.map((d) => ({ label: d, description: "", db: d })),
+            ],
+            { placeHolder: `Pick Semantic Model in ${pbiConn.name} (or ★ All Models)` }
+          );
+          if (!dbPick) return;
+          pbiDb = dbPick.db;
+        } else if (dbs.length === 1) {
+          pbiDb = dbs[0];
+        }
+      }
+
+      const allConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+      const sqlConns = allConns.filter((c) => c.engine !== "power_bi");
+      if (sqlConns.length > 0) {
+        const existingLabel = sqlSources
+          .map((s) => s.database || s.profile.name)
+          .filter(Boolean)
+          .join(", ");
+        const sqlPicks = await vscode.window.showQuickPick(
+          sqlConns.map((c) => ({
+            label: `[${c.engine.toUpperCase()}] ${c.name}`,
+            description: c.database || c.host || "",
+            conn: c,
+          })),
+          {
+            canPickMany: true,
+            placeHolder:
+              sqlSources.length > 0
+                ? `Optional: tick extra SQL Workspaces / Lakehouses to chain with ${existingLabel} (e.g. Bronze / Gold), or press Enter to continue`
+                : "Optional: tick 1 or more upstream SQL Workspaces / Lakehouses (e.g. Bronze + Silver + Gold) or press Enter to skip",
+          }
+        );
+        if (sqlPicks === undefined) return;
+        const seenSql = new Set(
+          sqlSources.map((s) => `${s.profile.id}::${(s.database || "").toLowerCase()}`)
+        );
+        for (const p of sqlPicks.slice(0, 16)) {
+          const dbs = await rpc
+            .call<string[]>("list_databases", { profile: p.conn })
+            .catch(() => (p.conn.database ? [p.conn.database] : []));
+          const chosenDbs: string[] = [];
+          if (dbs.length > 1) {
+            const dbPicks = await vscode.window.showQuickPick(
+              dbs.map((d) => ({
+                label: d,
+                description: seenSql.has(`${p.conn.id}::${d.toLowerCase()}`)
+                  ? "(already included)"
+                  : "",
+                picked:
+                  sqlSources.length === 0 && d === p.conn.database,
+              })),
+              {
+                canPickMany: true,
+                placeHolder: `Pick Lakehouse(s) / Database(s) inside ${p.conn.name} (in upstream → downstream order)`,
+              }
+            );
+            if (dbPicks === undefined) return;
+            for (const dp of dbPicks) {
+              chosenDbs.push(dp.label);
+            }
+          } else {
+            chosenDbs.push(dbs[0] || p.conn.database || "");
+          }
+          for (const dbName of chosenDbs) {
+            const k = `${p.conn.id}::${dbName.toLowerCase()}`;
+            if (seenSql.has(k) || sqlSources.length >= 16) continue;
+            seenSql.add(k);
+            const entry = { profile: p.conn, database: dbName };
+            // Place obvious upstream layers (Bronze/Raw/Landing) ahead of Silver/Gold automatically
+            if (/\b(bronze|raw|landing|staging|stg)\b/i.test(dbName) && sqlSources.length > 0) {
+              sqlSources.unshift(entry);
+            } else {
+              sqlSources.push(entry);
+            }
+          }
+        }
+      }
+
+      const focus = initialFocus
+        ? initialFocus
+        : await vscode.window.showInputBox({
+            prompt: "Optional focus node (SQL table/view, model table, measure, or visual/page) — leave blank for full stack",
+            placeHolder: "e.g. dbo.vw_sales_summary or Gross Margin %",
+          });
+      if (focus === undefined) return;
+
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: focus.trim()
+            ? `Tracing End-to-End Lineage for ${focus.trim()}...`
+            : "Tracing End-to-End Cross-Stack Lineage (SQL → Model → DAX → Report)...",
+        },
+        async () => {
+          try {
+            const graph = await rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
+              profile: tmdlPath || pbiSources.length > 0 ? null : pbiConn,
+              database: tmdlPath || pbiSources.length > 0 ? null : pbiDb || pbiConn?.database || null,
+              pbiSources: tmdlPath || pbiSources.length === 0 ? null : pbiSources,
+              tmdlPath,
+              reportPath,
+              sqlSources,
+              sqlMaxObjects: 80,
+              focusNode: focus.trim() || null,
+            });
+            openE2eLineagePanel(graph, {
+              onOpenOrRun: async (node, autoRun) => {
+                if (node.stage === "dax_measure") {
+                  const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
+                  // Extract model + table name from subtitle (e.g. "WS / Profitability · #Measures" or "Profitability · #Measures")
+                  const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+                  let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph.model_name;
+                  let tableName = "";
+                  if (parts.length >= 2) {
+                    targetModel = parts[0];
+                    tableName = parts[1];
+                  } else if (parts.length === 1) {
+                    tableName = parts[0];
+                  }
+                  if (node.id.startsWith("measure:")) {
+                    const segs = node.id.split(":");
+                    if (segs.length >= 3 && segs[1]) {
+                      targetModel = segs[1];
+                    }
+                  }
+                  // Resolve "<WorkspaceName> / <ModelName>" in multi-workspace mode
+                  let targetPbiConn: ConnectionProfile | null = pbiConn;
+                  if (targetModel.includes(" / ")) {
+                    const slashIdx = targetModel.indexOf(" / ");
+                    const wsName = targetModel.slice(0, slashIdx).trim();
+                    const realModel = targetModel.slice(slashIdx + 3).trim();
+                    const foundWs =
+                      pbiSources.find((s) => s.profile.name.toLowerCase() === wsName.toLowerCase())?.profile ||
+                      allPbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase()) ||
+                      null;
+                    if (foundWs) targetPbiConn = foundWs;
+                    if (realModel) targetModel = realModel;
+                  }
+                  if (!targetPbiConn) {
+                    targetPbiConn = pbiSources[0]?.profile || allPbiConns[0] || null;
+                  }
+                  const expr = (node.detail_code || "").trim();
+                  const safeMeasure = rawName.replace(/\]/g, "]]");
+                  const safeLabel = rawName.replace(/"/g, '""');
+                  const safeTable = (tableName || "Measures").replace(/'/g, "''");
+                  const daxQuery = expr
+                    ? `DEFINE\n    MEASURE '${safeTable}'[${safeMeasure}] =\n        ${expr.replace(/\n/g, "\n        ")}\n\nEVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`
+                    : `EVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`;
+                  await openBoundSqlEditor(
+                    daxQuery,
+                    targetPbiConn,
+                    targetModel || targetPbiConn?.database || "",
+                    rawName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                  );
+                  if (autoRun) {
+                    await runActiveEditorSql("none");
+                  }
+                  return;
+                }
+
+                if (node.stage === "sql_view" || node.stage === "sql_table") {
+                  // Match the attached SQL source by database name from subtitle (e.g. "FABRIC · SilverLakehouse.dbo")
+                  const subAfterDot = (node.subtitle || "").includes(" · ")
+                    ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
+                    : "";
+                  const subParts = subAfterDot.split(".");
+                  const dbHint = subParts[0]?.trim() || "";
+                  const schemaHint = subParts[1]?.trim() || "";
+                  const matchedSrc =
+                    sqlSources.find(
+                      (s) => dbHint && (s.database || s.profile.database || "").toLowerCase() === dbHint.toLowerCase()
+                    ) || sqlSources[0];
+                  const targetConn = matchedSrc?.profile ?? null;
+                  const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
+                  const cleanName = node.label.trim();
+                  const sqlText = autoRun
+                    ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
+                      ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
+                      : `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`
+                    : node.detail_code || `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`;
+                  await openBoundSqlEditor(
+                    sqlText,
+                    targetConn,
+                    targetDb,
+                    cleanName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                  );
+                  if (autoRun) {
+                    await runActiveEditorSql("none");
+                  }
+                  return;
+                }
+
+                const doc = await vscode.workspace.openTextDocument({
+                  language: "sql",
+                  content: node.detail_code || "",
+                });
+                await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+              },
+            });
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `End-to-End Lineage failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      );
     })
   );
 
@@ -1765,6 +2638,171 @@ export function activate(context: vscode.ExtensionContext): void {
           }
           const formatted = await rpc.call<string>("dax_format", { query });
           return wrapText(formatted);
+        },
+      }),
+      lmAny.registerTool("streamline_dax_bpa", {
+        invoke: async ({ input }) => {
+          const params: Record<string, unknown> = {
+            minSeverity: input.min_severity ? String(input.min_severity) : null,
+          };
+          if (input.tmdl_path) {
+            params.tmdlPath = String(input.tmdl_path);
+          } else if (input.vpax_path) {
+            params.vpaxPath = String(input.vpax_path);
+          } else {
+            const conn = await findConn(String(input.connection || ""));
+            if (conn.engine !== "power_bi") {
+              throw new Error(
+                `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+              );
+            }
+            params.profile = conn;
+            params.database = input.database ? String(input.database) : conn.database || "";
+          }
+          const rep = await rpc.call<BpaReport>("dax_bpa", params);
+          const compact = {
+            ...rep,
+            findings: rep.findings.slice(0, 150),
+            total_findings_count: rep.findings.length,
+            truncated: rep.findings.length > 150,
+          };
+          return wrapText(JSON.stringify(compact, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_measure_lineage", {
+        invoke: async ({ input }) => {
+          const params: Record<string, unknown> = {
+            measure: input.measure ? String(input.measure) : null,
+          };
+          if (input.tmdl_path) {
+            params.tmdlPath = String(input.tmdl_path);
+          } else if (Array.isArray(input.pbi_sources) && input.pbi_sources.length > 0) {
+            const pbiSources: { profile: ConnectionProfile; database: string }[] = [];
+            for (const item of input.pbi_sources.slice(0, 24)) {
+              if (item && typeof item === "object" && "connection" in item) {
+                const pc = await findConn(String((item as Record<string, unknown>).connection || ""));
+                if (pc.engine === "power_bi") {
+                  const db = (item as Record<string, unknown>).database
+                    ? String((item as Record<string, unknown>).database)
+                    : "__ALL__";
+                  pbiSources.push({ profile: pc, database: db });
+                }
+              }
+            }
+            if (pbiSources.length > 0) {
+              params.pbiSources = pbiSources;
+            }
+          } else if (input.connection) {
+            const conn = await findConn(String(input.connection || ""));
+            if (conn.engine !== "power_bi") {
+              throw new Error(
+                `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+              );
+            }
+            params.profile = conn;
+            params.database = input.database ? String(input.database) : conn.database || "";
+          }
+          const graph = await rpc.call<MeasureLineageGraph>("dax_measure_lineage", params);
+          const compact = {
+            ...graph,
+            nodes: graph.nodes.slice(0, 150).map((n) => ({
+              ...n,
+              expression:
+                n.expression && n.expression.length > 500
+                  ? `${n.expression.slice(0, 500)}…`
+                  : n.expression,
+            })),
+            edges: graph.edges.slice(0, 300),
+            total_nodes_count: graph.nodes.length,
+            total_edges_count: graph.edges.length,
+            truncated: graph.nodes.length > 150 || graph.edges.length > 300,
+          };
+          return wrapText(JSON.stringify(compact, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_dax_e2e_lineage", {
+        invoke: async ({ input }) => {
+          const params: Record<string, unknown> = {
+            focusNode: input.focus ? String(input.focus) : null,
+            reportPath: input.report_path ? String(input.report_path) : null,
+            sqlMaxObjects: 80,
+          };
+          if (input.tmdl_path) {
+            params.tmdlPath = String(input.tmdl_path);
+          } else if (Array.isArray(input.pbi_sources) && input.pbi_sources.length > 0) {
+            const pbiSources: { profile: ConnectionProfile; database: string }[] = [];
+            for (const item of input.pbi_sources.slice(0, 24)) {
+              if (item && typeof item === "object" && "connection" in item) {
+                const pc = await findConn(String((item as Record<string, unknown>).connection || ""));
+                if (pc.engine === "power_bi") {
+                  const db = (item as Record<string, unknown>).database
+                    ? String((item as Record<string, unknown>).database)
+                    : "__ALL__";
+                  pbiSources.push({ profile: pc, database: db });
+                }
+              }
+            }
+            if (pbiSources.length > 0) {
+              params.pbiSources = pbiSources;
+            }
+          } else if (input.connection) {
+            const conn = await findConn(String(input.connection || ""));
+            if (conn.engine !== "power_bi") {
+              throw new Error(
+                `Connection '${conn.name}' uses engine '${conn.engine}', not 'power_bi'.`
+              );
+            }
+            params.profile = conn;
+            params.database = input.database ? String(input.database) : conn.database || "";
+          }
+          const sqlSources: { profile: ConnectionProfile; database: string }[] = [];
+          if (input.sql_connection) {
+            const sqlConn = await findConn(String(input.sql_connection));
+            if (sqlConn.engine === "power_bi") {
+              throw new Error("sql_connection must be a SQL Warehouse / Lakehouse / Database engine.");
+            }
+            sqlSources.push({
+              profile: sqlConn,
+              database: input.sql_database ? String(input.sql_database) : sqlConn.database || "",
+            });
+          }
+          if (Array.isArray(input.sql_sources)) {
+            for (const item of input.sql_sources.slice(0, 8)) {
+              if (item && typeof item === "object" && "connection" in item) {
+                const sc = await findConn(String((item as Record<string, unknown>).connection || ""));
+                if (sc.engine !== "power_bi") {
+                  const db = (item as Record<string, unknown>).database
+                    ? String((item as Record<string, unknown>).database)
+                    : sc.database || "";
+                  sqlSources.push({ profile: sc, database: db });
+                }
+              }
+            }
+          }
+          if (sqlSources.length > 0) {
+            params.sqlSources = sqlSources;
+          }
+          const graph = await rpc.call<E2eLineageGraph>("dax_e2e_lineage", params);
+          const compact = {
+            ...graph,
+            mermaid:
+              graph.mermaid && graph.mermaid.length > 16000
+                ? `${graph.mermaid.slice(0, 16000)}\n%% (truncated)`
+                : graph.mermaid,
+            nodes: graph.nodes.slice(0, 150).map((n) => ({
+              ...n,
+              detail_code:
+                n.detail_code && n.detail_code.length > 500
+                  ? `${n.detail_code.slice(0, 500)}…`
+                  : n.detail_code,
+              metadata: Array.isArray(n.metadata) ? n.metadata.slice(0, 20) : [],
+            })),
+            edges: graph.edges.slice(0, 300),
+            total_nodes_count: graph.nodes.length,
+            total_edges_count: graph.edges.length,
+            truncated: graph.nodes.length > 150 || graph.edges.length > 300,
+          };
+          return wrapText(JSON.stringify(compact, null, 2));
         },
       })
     );

@@ -465,6 +465,132 @@ pub async fn refresh_dataset_rest(
     }
 }
 
+/// Fetch Semantic Model refresh history (`GET /groups/{wid}/datasets/{did}/refreshes?$top=N`).
+pub async fn get_refresh_history(
+    token: &str,
+    workspace_id: &str,
+    dataset_id: &str,
+    top: usize,
+) -> Result<Vec<crate::models::RefreshHistoryEntry>, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let did = validate_guid(dataset_id, "Dataset")?;
+    let capped_top = top.clamp(1, 50);
+    let url = format!(
+        "{}/groups/{}/datasets/{}/refreshes?$top={}",
+        PBI_API_BASE, wid, did, capped_top
+    );
+    validate_microsoft_https_url(&url)?;
+    let client = build_http_client()?;
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Power BI refresh history request failed: {}", e))?;
+
+    let status = resp.status();
+    let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid Power BI refresh history JSON (HTTP {}): {}", status, e))?;
+
+    if !status.is_success() {
+        return Err(extract_pbi_error(&val, status.as_u16()));
+    }
+
+    Ok(parse_refresh_history_json(&val))
+}
+
+/// Parse Power BI REST `/refreshes` JSON payload into strongly typed `RefreshHistoryEntry` items.
+pub fn parse_refresh_history_json(val: &Value) -> Vec<crate::models::RefreshHistoryEntry> {
+    let mut out = Vec::new();
+    let Some(arr) = val.get("value").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in arr {
+        let start_time = item
+            .get("startTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let end_time = item
+            .get("endTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let duration_secs = match (
+            chrono::DateTime::parse_from_rfc3339(&start_time),
+            chrono::DateTime::parse_from_rfc3339(&end_time),
+        ) {
+            (Ok(s), Ok(e)) => Some((e - s).num_seconds().max(0) as u64),
+            _ => None,
+        };
+        let service_exception_json = item
+            .get("serviceExceptionJson")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let error_message = extract_refresh_exception_message(&service_exception_json);
+        let id = item
+            .get("id")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+
+        out.push(crate::models::RefreshHistoryEntry {
+            request_id: item
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            id,
+            refresh_type: item
+                .get("refreshType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            status: item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            start_time,
+            end_time,
+            duration_secs,
+            error_message,
+            service_exception_json,
+        });
+    }
+    out
+}
+
+fn extract_refresh_exception_message(raw_json: &str) -> String {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(desc) = val.get("errorDescription").and_then(|v| v.as_str()) {
+            if !desc.trim().is_empty() {
+                return desc.trim().to_string();
+            }
+        }
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+        {
+            if !msg.trim().is_empty() {
+                return msg.trim().to_string();
+            }
+        }
+    }
+    trimmed.chars().take(240).collect()
+}
+
 fn json_cell_to_opt_string(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
@@ -509,5 +635,40 @@ pub fn extract_pbi_error(val: &Value, status_code: u16) -> String {
         format!("Power BI API error (HTTP {}): {}", status_code, val)
     } else {
         format!("Power BI API error (HTTP {}): {}", status_code, parts.join(" — "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_refresh_history_with_duration_and_exception_detail() {
+        let payload = json!({
+            "value": [
+                {
+                    "requestId": "req-1",
+                    "id": 101,
+                    "refreshType": "Scheduled",
+                    "status": "Completed",
+                    "startTime": "2026-12-20T01:00:00Z",
+                    "endTime": "2026-12-20T01:04:30Z"
+                },
+                {
+                    "requestId": "req-2",
+                    "id": "102",
+                    "refreshType": "OnDemand",
+                    "status": "Failed",
+                    "startTime": "2026-12-20T02:00:00Z",
+                    "endTime": "2026-12-20T02:01:00Z",
+                    "serviceExceptionJson": "{\"errorDescription\":\"Credentials have expired\"}"
+                }
+            ]
+        });
+        let entries = parse_refresh_history_json(&payload);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].duration_secs, Some(270));
+        assert_eq!(entries[1].status, "Failed");
+        assert_eq!(entries[1].error_message, "Credentials have expired");
     }
 }

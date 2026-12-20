@@ -421,6 +421,236 @@ pub fn validate_vpax_input_path(path: &Path) -> Result<u64, String> {
     Ok(meta.len())
 }
 
+/// Validate HTML audit report output path:
+/// - Requires `.html` or `.htm` extension (case-insensitive)
+/// - Rejects `..` parent traversal segments
+/// - Rejects symlinked ancestor directories, target symlinks, or existing directories
+pub fn validate_html_output_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("HTML report output path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Refused HTML report path containing '..' parent directory traversal.".to_string());
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(format!(
+            "Refused export path '{}': HTML reports must use the '.html' or '.htm' extension.",
+            path.display()
+        ));
+    }
+    // Check existing ancestors for symlinks (skip root `/`, plus macOS OS-level system symlinks `/tmp`, `/var`, `/etc`)
+    let mut cur = path.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if matches!(anc.to_str(), Some("/tmp") | Some("/var") | Some("/etc")) {
+                cur = anc.parent();
+                continue;
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refused writing HTML report through symlinked parent directory '{}'.",
+                    anc.display()
+                ));
+            }
+        }
+        cur = anc.parent();
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refused writing HTML report through a symbolic link.".to_string());
+        }
+        if meta.is_dir() {
+            return Err("Refused writing HTML report over a directory.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Validate a PBIP / TMDL input folder or `.tmdl` file path before scanning:
+/// - Rejects empty paths & `..` parent traversal segments
+/// - Uses `symlink_metadata` so the entry path itself cannot be a symlink
+pub fn validate_tmdl_input_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("TMDL / PBIP path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Refused TMDL path containing '..' parent directory traversal.".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect TMDL path '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refused symlink TMDL path '{}'.", path.display()));
+    }
+    if meta.is_file() {
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("tmdl") || e.eq_ignore_ascii_case("pbip"))
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err(format!(
+                "Expected a .SemanticModel folder, definition directory, or .tmdl/.pbip file (got '{}').",
+                path.display()
+            ));
+        }
+    } else if !meta.is_dir() {
+        return Err(format!("Refused non-directory/non-file TMDL path '{}'.", path.display()));
+    }
+    Ok(())
+}
+
+/// Validates a raw DAX parameter expression fragment (e.g., `{"APAC","EMEA"}` or `DATE(2026,1,1)`)
+/// so it cannot inject comments, unclosed quotes/delimiters, multi-statement batches, XMLA tags,
+/// or forbidden write/DDL keywords.
+pub fn validate_raw_dax_param_expr(expr: &str) -> Result<(), String> {
+    if expr.chars().any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))) {
+        return Err("Raw DAX parameter expression contains illegal control characters.".to_string());
+    }
+    let chars: Vec<char> = expr.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+
+    while i < len {
+        let c = chars[i];
+        // Reject comments outside literals (prevents `--` / `/*` predicate-bypass smuggling)
+        if i + 1 < len
+            && ((c == '-' && chars[i + 1] == '-')
+                || (c == '/' && chars[i + 1] == '/')
+                || (c == '/' && chars[i + 1] == '*')
+                || (c == '*' && chars[i + 1] == '/'))
+        {
+            return Err("Comments are not permitted inside raw DAX parameter expressions.".to_string());
+        }
+        if c == '"' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if chars[i] == '"' {
+                    if i + 1 < len && chars[i + 1] == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unclosed double-quoted string inside raw DAX parameter expression.".to_string());
+            }
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if chars[i] == '\'' {
+                    if i + 1 < len && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unclosed single-quoted table name inside raw DAX parameter expression.".to_string());
+            }
+            continue;
+        }
+        if c == '[' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if chars[i] == ']' {
+                    if i + 1 < len && chars[i + 1] == ']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unclosed '[' identifier inside raw DAX parameter expression.".to_string());
+            }
+            continue;
+        }
+        match c {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err("Unbalanced ')' inside raw DAX parameter expression.".to_string());
+                }
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err("Unbalanced '}' inside raw DAX parameter expression.".to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if paren_depth != 0 {
+        return Err("Unclosed '(' inside raw DAX parameter expression.".to_string());
+    }
+    if brace_depth != 0 {
+        return Err("Unclosed '{' inside raw DAX parameter expression.".to_string());
+    }
+
+    let cleaned = strip_dax_comments_and_literals(expr);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("Raw DAX parameter expression cannot be empty.".to_string());
+    }
+    if trimmed.contains(';') {
+        return Err("Raw DAX parameter expression cannot contain ';'.".to_string());
+    }
+    if trimmed.starts_with('<') {
+        return Err("Raw DAX parameter expression cannot start with XMLA '<'.".to_string());
+    }
+    const FORBIDDEN_VERBS: &[&str] = &[
+        "DROP", "CREATE", "ALTER", "DELETE", "UPDATE", "INSERT", "MERGE", "REFRESH",
+        "CLEAR", "BACKUP", "RESTORE", "CALL", "EXEC", "EXECUTE", "GRANT", "REVOKE",
+        "DRILLTHROUGH", "ATTACH", "DETACH",
+    ];
+    for tok in trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .filter(|s| !s.is_empty())
+    {
+        let upper = tok.to_ascii_uppercase();
+        if FORBIDDEN_VERBS.contains(&upper.as_str()) {
+            return Err(format!(
+                "Blocked forbidden keyword '{}' inside raw DAX parameter expression.",
+                upper
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

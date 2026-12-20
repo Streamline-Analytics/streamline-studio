@@ -2,6 +2,25 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 0.8.0
+
+### End-to-End Cross-Stack Lineage, Multi-Workspace Power BI & Pure-Rust DAX Differentiators
+- **End-to-End Cross-Stack Data Lineage (`SQL → Views → Partitions / M / DirectLake → Semantic Models → DAX Measures → PBIP Report Visuals & Pages`):**
+  - Trace across **up to 16 upstream Tier 1 & Tier 2 SQL Workspaces / Lakehouses / Databases** (Fabric, Databricks, Snowflake, SQL Server, Athena, Postgres, BigQuery, DuckDB, MySQL, ClickHouse, Trino, SQLite) and **up to 24 Power BI Workspaces (up to 60 Semantic Models)** simultaneously!
+  - Full Power BI connector zoo: DirectLake, SQL, Fabric, Databricks, Snowflake, BigQuery, Athena, Chained/Composite Semantic Models, Gen1/Gen2 Dataflows, 2-hop Excel Workbooks (`Workbook → Sheet/Table → Model Table`), SharePoint, CSV/Parquet/JSON, OData, REST APIs, Dataverse, Salesforce, Oracle, SAP, and static Enter Data tables (with automatic secret/SAS query-string redaction).
+  - **Interactive Inspector Drawer & Multi-Hop Swimlanes (Desktop + Cursor / VS Code):** Click any node to spotlight its transitive upstream & downstream blast radius, inspect formatted Power Query M with auto-indented embedded `SELECT ... FROM ...` SQL, read measure/table/column descriptions with Expand/Minimize controls, filter columns with data-type badges, and click **`▶ Run DAX`** / **`▶ Preview Top 100`** to run directly into Streamline Results!
+  - **Mouse Pan & Pinch/⌘+Scroll Zoom:** Figma/VS Code-style drag-to-pan, cursor-anchored pinch or `⌘/Ctrl + Scroll` zoom, and `− / % / + / Fit / 1:1` HUD across E2E Lineage, DAX Measure Lineage, and SQL ER & View Lineage.
+- **Bulk-Connect Power BI Workspaces & Connection Folders:** Discover all accessible Power BI / Fabric workspaces via Entra ID Browser SSO, tick any or all (XMLA / Pro), assign to a Connection Folder / Client Group, and trace **`★ All Power BI Workspaces`** or **`★ All in Folder: <Folder>`** in one click.
+- **8 New Pure-Rust DAX Differentiators (Desktop + CLI + MCP + VS Code / Cursor):**
+  - **Best Practice Analyzer (36 Rules)** with Health Score (0–100) across live XMLA/REST models, offline `.vpax` archives, and local Git PBIP/TMDL folders.
+  - **Offline PBIP / TMDL Folder Mode** (zero Power BI Service connection required, auto-discovers sibling `.Report` PBIR visuals & pages).
+  - **Interactive DAX Measure Dependency & Blast-Radius Graph** with cycle detection and Mermaid export.
+  - **Before vs. After `.vpax` VertiPaq Diff** (memory savings, encoding changes, added/removed/modified measures, resolved diagnostics).
+  - **Concurrent DAX Capacity Load Tester** (virtual users, QPS, p50/p95/p99 latency histogram, HTTP 429 throttling counter).
+  - **Parameterized Paginated Report / SSRS DAX Execution (`@ParamName`)** with typed binding (`int:`, `dec:`, `bool:`, `date:`, `raw:`).
+  - **Semantic Model Refresh History Viewer** & **Standalone Offline HTML Audit Report Export** (strictly XSS-escaped, zero external CDN/scripts).
+- **Signed Linux Releases:** Added Sigstore / SLSA cryptographic build provenance attestations (`gh attestation verify`) and `SHA256SUMS` for Linux `x64` and `ARM64` releases alongside Azure-signed Windows and macOS Universal builds.
+
 ## 0.7.1
 
 ### VS Code / Cursor / Antigravity UX Polish
