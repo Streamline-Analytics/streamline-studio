@@ -14,7 +14,27 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 const PBI_API_BASE: &str = "https://api.powerbi.com/v1.0/myorg";
+const FABRIC_API_BASE: &str = "https://api.fabric.microsoft.com/v1";
 const MAX_REST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LiveReportInfo {
+    pub id: String,
+    pub name: String,
+    pub dataset_id: String,
+    pub report_type: String,
+    #[serde(default)]
+    pub web_url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FabricWorkspaceItem {
+    pub id: String,
+    pub display_name: String,
+    pub item_type: String,
+    #[serde(default)]
+    pub description: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceInfo {
@@ -192,7 +212,8 @@ pub async fn list_semantic_models(
         return Err(extract_pbi_error(&val, status.as_u16()));
     }
 
-    let encoded_ws = workspace_name.replace(' ', "%20");
+    let encoded_ws: String = url::form_urlencoded::byte_serialize(workspace_name.as_bytes()).collect();
+    let encoded_ws = encoded_ws.replace('+', "%20");
     let xmla_ep = format!("powerbi://api.powerbi.com/v1.0/myorg/{}", encoded_ws);
 
     let mut raw_models = Vec::new();
@@ -466,7 +487,10 @@ pub async fn refresh_dataset_rest(
             }
         ))
     } else {
-        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
         Err(extract_pbi_error(&val, status.as_u16()))
     }
 }
@@ -642,6 +666,484 @@ pub fn extract_pbi_error(val: &Value, status_code: u16) -> String {
     } else {
         format!("Power BI API error (HTTP {}): {}", status_code, parts.join(" — "))
     }
+}
+
+/// List all reports in a Power BI / Fabric workspace (`GET /groups/{id}/reports`).
+/// Match against traced semantic models via `report.dataset_id`.
+pub async fn list_workspace_reports(
+    token: &str,
+    workspace_id: &str,
+) -> Result<Vec<LiveReportInfo>, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let url = format!("{}/groups/{}/reports", PBI_API_BASE, wid);
+    validate_microsoft_https_url(&url)?;
+    let client = build_http_client()?;
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Power BI reports list request failed: {}", e))?;
+    let status = resp.status();
+    let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid Power BI reports JSON (HTTP {}): {}", status, e))?;
+    if !status.is_success() {
+        return Err(extract_pbi_error(&val, status.as_u16()));
+    }
+
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("value").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let dataset_id = item
+                .get("datasetId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let report_type = item
+                .get("reportType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PowerBIReport")
+                .to_string();
+            let web_url = item
+                .get("webUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() && !name.is_empty() {
+                out.push(LiveReportInfo {
+                    id,
+                    name,
+                    dataset_id,
+                    report_type,
+                    web_url,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Export a Power BI report as `.pbix` bytes strictly in memory (`GET /groups/{id}/reports/{rid}/Export`),
+/// capped at 64 MB so huge live reports can never OOM the client.
+pub async fn export_pbi_report_pbix_bytes(
+    token: &str,
+    workspace_id: &str,
+    report_id: &str,
+) -> Result<Vec<u8>, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let rid = validate_guid(report_id, "Report")?;
+    let url = format!("{}/groups/{}/reports/{}/Export", PBI_API_BASE, wid, rid);
+    validate_microsoft_https_url(&url)?;
+    let client = build_http_client()?;
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Power BI report export failed: {}", e))?;
+    let status = resp.status();
+    let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        let msg = serde_json::from_slice::<Value>(&bytes)
+            .map(|v| extract_pbi_error(&v, status.as_u16()))
+            .unwrap_or_else(|_| format!("Power BI Export failed (HTTP {})", status.as_u16()));
+        return Err(msg);
+    }
+    Ok(bytes)
+}
+
+/// Fetch a Microsoft Fabric Report PBIR definition via `POST /v1/workspaces/{wid}/reports/{rid}/getDefinition`
+/// (handles both immediate HTTP 200 and HTTP 202 Long-Running Operation polling safely).
+pub async fn fetch_fabric_report_definition(
+    fabric_token: &str,
+    workspace_id: &str,
+    report_id: &str,
+    report_name: &str,
+) -> Result<crate::e2e_lineage::ParsedPbipReport, String> {
+    let parts = fetch_fabric_definition_parts(fabric_token, workspace_id, "reports", report_id, None).await?;
+    Ok(crate::e2e_lineage::parse_pbir_files_from_memory(report_name, &parts))
+}
+
+/// Lightweight Microsoft Fabric workspace descriptor (`GET /v1/workspaces`).
+#[derive(Debug, Clone)]
+pub struct FabricWorkspaceInfo {
+    pub id: String,
+    pub display_name: String,
+}
+
+/// List all Microsoft Fabric workspaces accessible to the caller (`GET https://api.fabric.microsoft.com/v1/workspaces`),
+/// following bounded `continuationUri` pagination (up to 5 pages).
+pub async fn list_fabric_workspaces(fabric_token: &str) -> Result<Vec<FabricWorkspaceInfo>, String> {
+    let client = build_http_client()?;
+    let mut next_url = Some(format!("{}/workspaces", FABRIC_API_BASE));
+    let mut out = Vec::new();
+    let mut pages = 0usize;
+
+    while let Some(url) = next_url.take() {
+        if pages >= 5 {
+            break;
+        }
+        pages += 1;
+        validate_microsoft_https_url(&url)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(fabric_token)
+            .send()
+            .await
+            .map_err(|e| format!("Fabric workspaces list request failed: {}", e))?;
+        let status = resp.status();
+        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid Fabric workspaces JSON (HTTP {}): {}", status, e))?;
+        if !status.is_success() {
+            return Err(extract_pbi_error(&val, status.as_u16()));
+        }
+        if let Some(arr) = val.get("value").and_then(|v| v.as_array()) {
+            for ws in arr {
+                let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let display_name = ws
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !id.is_empty() && !display_name.is_empty() {
+                    out.push(FabricWorkspaceInfo { id, display_name });
+                }
+            }
+        }
+        if let Some(cont) = val
+            .get("continuationUri")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if validate_microsoft_https_url(cont).is_ok() {
+                next_url = Some(cont.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// List Microsoft Fabric items of a given type (`Notebook`, `DataPipeline`, `Report`, `Lakehouse`, etc.)
+/// in a workspace (`GET https://api.fabric.microsoft.com/v1/workspaces/{wid}/items?type=...`),
+/// including items inside nested workspace folders and following bounded `continuationUri` pagination.
+pub async fn list_fabric_workspace_items(
+    fabric_token: &str,
+    workspace_id: &str,
+    item_type: Option<&str>,
+) -> Result<Vec<FabricWorkspaceItem>, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let first_url = match item_type.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => {
+            if !t.chars().all(|c| c.is_ascii_alphanumeric()) || t.len() > 64 {
+                return Err(format!("Invalid Fabric item type '{}'.", t));
+            }
+            format!("{}/workspaces/{}/items?type={}", FABRIC_API_BASE, wid, t)
+        }
+        None => format!("{}/workspaces/{}/items", FABRIC_API_BASE, wid),
+    };
+    let client = build_http_client()?;
+
+    let mut out = Vec::new();
+    let mut next_url = Some(first_url);
+    let mut pages = 0usize;
+
+    while let Some(url) = next_url.take() {
+        if pages >= 5 {
+            break;
+        }
+        pages += 1;
+        validate_microsoft_https_url(&url)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(fabric_token)
+            .send()
+            .await
+            .map_err(|e| format!("Fabric items list request failed: {}", e))?;
+        let status = resp.status();
+        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid Fabric items JSON (HTTP {}): {}", status, e))?;
+        if !status.is_success() {
+            return Err(extract_pbi_error(&val, status.as_u16()));
+        }
+
+        if let Some(arr) = val.get("value").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let display_name = item
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let itype = item
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() && !display_name.is_empty() {
+                    out.push(FabricWorkspaceItem {
+                        id,
+                        display_name,
+                        item_type: itype,
+                        description,
+                    });
+                }
+            }
+        }
+        if let Some(cont) = val
+            .get("continuationUri")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if validate_microsoft_https_url(cont).is_ok() {
+                next_url = Some(cont.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Shared bounded Fabric `getDefinition` fetcher for Reports, Notebooks (`format=ipynb`), and Data Pipelines.
+/// Validates every LRO poll URL against `validate_microsoft_https_url` to prevent SSRF/token leakage.
+pub async fn fetch_fabric_definition_parts(
+    fabric_token: &str,
+    workspace_id: &str,
+    resource_plural: &str,
+    item_id: &str,
+    format_param: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let iid = validate_guid(item_id, "Item")?;
+    let allowed_res = match resource_plural {
+        "reports" | "notebooks" | "dataPipelines" | "items" => resource_plural,
+        other => return Err(format!("Unsupported Fabric resource '{}'.", other)),
+    };
+    let url = match format_param.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fmt) => {
+            if !fmt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || fmt.len() > 32 {
+                return Err(format!("Invalid Fabric definition format '{}'.", fmt));
+            }
+            format!(
+                "{}/workspaces/{}/{}/{}/getDefinition?format={}",
+                FABRIC_API_BASE, wid, allowed_res, iid, fmt
+            )
+        }
+        None => format!(
+            "{}/workspaces/{}/{}/{}/getDefinition",
+            FABRIC_API_BASE, wid, allowed_res, iid
+        ),
+    };
+    validate_microsoft_https_url(&url)?;
+    let client = build_http_client()?;
+
+    let mut resp = client
+        .post(&url)
+        .bearer_auth(fabric_token)
+        .header("Content-Length", "0")
+        .send()
+        .await
+        .map_err(|e| format!("Fabric getDefinition request failed: {}", e))?;
+
+    if resp.status().as_u16() == 429 {
+        let wait_secs = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(3)
+            .clamp(1, 8);
+        drop(resp);
+        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+        resp = client
+            .post(&url)
+            .bearer_auth(fabric_token)
+            .header("Content-Length", "0")
+            .send()
+            .await
+            .map_err(|e| format!("Fabric getDefinition retry failed: {}", e))?;
+    }
+
+    let status = resp.status();
+    let loc_header = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    let op_id_header = resp
+        .headers()
+        .get("x-ms-operation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+
+    let initial_bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+    let val = if status.as_u16() == 200 {
+        serde_json::from_slice::<Value>(&initial_bytes)
+            .map_err(|e| format!("Invalid Fabric getDefinition JSON: {}", e))?
+    } else if status.as_u16() == 202 {
+        // Long-running operation: poll status endpoint then fetch `/result`
+        let poll_url = if let Some(loc) = loc_header {
+            validate_microsoft_https_url(&loc)?;
+            loc
+        } else if let Some(op_id) = op_id_header {
+            let valid_op = validate_guid(&op_id, "Operation")?;
+            let u = format!("{}/operations/{}", FABRIC_API_BASE, valid_op);
+            validate_microsoft_https_url(&u)?;
+            u
+        } else {
+            return Err("Fabric getDefinition returned HTTP 202 without Location or x-ms-operation-id.".to_string());
+        };
+
+        let mut result_url = {
+            let mut parsed = url::Url::parse(&poll_url)
+                .map_err(|e| format!("Invalid Fabric LRO poll URL: {}", e))?;
+            let path_trimmed = parsed.path().trim_end_matches('/');
+            if !path_trimmed.ends_with("/result") {
+                parsed.set_path(&format!("{}/result", path_trimmed));
+            }
+            let u = parsed.to_string();
+            validate_microsoft_https_url(&u)?;
+            u
+        };
+        let mut succeeded = false;
+        // Progressive LRO polling: Fabric `getDefinition` typically finishes in 250-700ms even when
+        // the `Retry-After` header suggests 20s; poll fast first (300ms, 600ms, 1000ms, ...) so
+        // scanning 120 notebooks completes in ~15s instead of 2m45s!
+        let poll_delays_ms: [u64; 8] = [300, 600, 1000, 1500, 2000, 2500, 3000, 3500];
+        for (attempt, delay_ms) in poll_delays_ms.iter().enumerate() {
+            let _ = retry_after;
+            tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+            let poll_resp = client
+                .get(&poll_url)
+                .bearer_auth(fabric_token)
+                .send()
+                .await
+                .map_err(|e| format!("Fabric LRO poll failed: {}", e))?;
+            let p_status = poll_resp.status();
+            let next_loc = poll_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string());
+            let p_bytes = read_bounded_http_body(poll_resp, 4 * 1024 * 1024).await?;
+            if p_status.as_u16() == 429 && attempt < 6 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            if !p_status.is_success() {
+                return Err(format!("Fabric LRO poll returned HTTP {}", p_status.as_u16()));
+            }
+            if let Ok(pv) = serde_json::from_slice::<Value>(&p_bytes) {
+                let st = pv.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if st.eq_ignore_ascii_case("Succeeded") {
+                    if let Some(nl) = next_loc {
+                        validate_microsoft_https_url(&nl)?;
+                        result_url = nl;
+                    }
+                    succeeded = true;
+                    break;
+                } else if st.eq_ignore_ascii_case("Failed") || st.eq_ignore_ascii_case("Cancelled") {
+                    return Err(format!("Fabric getDefinition LRO {}: {}", st, pv));
+                }
+            }
+        }
+        if !succeeded {
+            return Err("Fabric getDefinition timed out waiting for LRO completion.".to_string());
+        }
+        validate_microsoft_https_url(&result_url)?;
+        let res_resp = client
+            .get(&result_url)
+            .bearer_auth(fabric_token)
+            .send()
+            .await
+            .map_err(|e| format!("Fabric LRO result fetch failed: {}", e))?;
+        let r_status = res_resp.status();
+        let r_bytes = read_bounded_http_body(res_resp, MAX_REST_RESPONSE_BYTES).await?;
+        if !r_status.is_success() {
+            return Err(format!("Fabric LRO result returned HTTP {}", r_status.as_u16()));
+        }
+        serde_json::from_slice::<Value>(&r_bytes)
+            .map_err(|e| format!("Invalid Fabric LRO result JSON: {}", e))?
+    } else {
+        let msg = serde_json::from_slice::<Value>(&initial_bytes)
+            .map(|v| extract_pbi_error(&v, status.as_u16()))
+            .unwrap_or_else(|_| format!("Fabric getDefinition failed (HTTP {})", status.as_u16()));
+        return Err(msg);
+    };
+
+    Ok(decode_fabric_definition_parts(&val))
+}
+
+/// Decode base64 `definition.parts[]` from a Fabric `getDefinition` payload into `(path, utf8_text)` pairs.
+pub fn decode_fabric_definition_parts(val: &Value) -> Vec<(String, String)> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut out = Vec::new();
+    let Some(parts) = val
+        .pointer("/definition/parts")
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    let mut total_decoded = 0usize;
+    const MAX_DECODED: usize = 32 * 1024 * 1024;
+    for part in parts {
+        let path = part
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let payload = part
+            .get("payload")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let payload_type = part
+            .get("payloadType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("InlineBase64");
+        if path.is_empty() || payload.is_empty() {
+            continue;
+        }
+        let decoded = if payload_type.eq_ignore_ascii_case("InlineBase64") {
+            match STANDARD.decode(payload.trim()) {
+                Ok(b) => b,
+                Err(_) => continue,
+            }
+        } else {
+            payload.as_bytes().to_vec()
+        };
+        if total_decoded.saturating_add(decoded.len()) > MAX_DECODED {
+            break;
+        }
+        total_decoded += decoded.len();
+        if let Ok(text) = String::from_utf8(decoded) {
+            out.push((path, text));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -57,30 +57,33 @@ import {
   TableProfileReport,
 } from "./types";
 import { ObjectExplorer } from "./components/ObjectExplorer";
-import { ConnectionModal } from "./components/ConnectionModal";
-import { ImportModal } from "./components/ImportModal";
 import { PlanView, summarizePlanForAi } from "./components/PlanView";
-import { SettingsModal } from "./components/SettingsModal";
-import { HistoryModal } from "./components/HistoryModal";
-import { ActivityModal } from "./components/ActivityModal";
 import { AiPanel, AiSeedRequest } from "./components/AiPanel";
-import { ProfilerModal } from "./components/ProfilerModal";
-import { DiffModal } from "./components/DiffModal";
-import { FederationModal } from "./components/FederationModal";
-import { DiagramModal } from "./components/DiagramModal";
-import { SnippetsModal } from "./components/SnippetsModal";
-import { VertiPaqModal } from "./components/VertiPaqModal";
 import { DaxTimingsView } from "./components/DaxTimingsView";
-import { DaxQueryBuilderModal } from "./components/DaxQueryBuilderModal";
-import { DaxExportModal } from "./components/DaxExportModal";
-import { DaxAllQueriesModal } from "./components/DaxAllQueriesModal";
-import { DaxBpaModal } from "./components/DaxBpaModal";
-import { DaxLoadTestModal } from "./components/DaxLoadTestModal";
-import { DaxParamsModal } from "./components/DaxParamsModal";
-import { DaxLineageModal } from "./components/DaxLineageModal";
-import { E2eLineageModal } from "./components/E2eLineageModal";
-import { DaxRefreshHistoryModal } from "./components/DaxRefreshHistoryModal";
-import { UpdateModal } from "./components/UpdateModal";
+
+// v0.9.0+ React.lazy() Modal Code-Splitting — splits 18 heavy modals into on-demand Vite chunks!
+const ConnectionModal = lazy(() => import("./components/ConnectionModal").then((m) => ({ default: m.ConnectionModal })));
+const ImportModal = lazy(() => import("./components/ImportModal").then((m) => ({ default: m.ImportModal })));
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+const HistoryModal = lazy(() => import("./components/HistoryModal").then((m) => ({ default: m.HistoryModal })));
+const ActivityModal = lazy(() => import("./components/ActivityModal").then((m) => ({ default: m.ActivityModal })));
+const ProfilerModal = lazy(() => import("./components/ProfilerModal").then((m) => ({ default: m.ProfilerModal })));
+const DiffModal = lazy(() => import("./components/DiffModal").then((m) => ({ default: m.DiffModal })));
+const FederationModal = lazy(() => import("./components/FederationModal").then((m) => ({ default: m.FederationModal })));
+const DiagramModal = lazy(() => import("./components/DiagramModal").then((m) => ({ default: m.DiagramModal })));
+const SnippetsModal = lazy(() => import("./components/SnippetsModal").then((m) => ({ default: m.SnippetsModal })));
+const VertiPaqModal = lazy(() => import("./components/VertiPaqModal").then((m) => ({ default: m.VertiPaqModal })));
+const DaxQueryBuilderModal = lazy(() => import("./components/DaxQueryBuilderModal").then((m) => ({ default: m.DaxQueryBuilderModal })));
+const DaxExportModal = lazy(() => import("./components/DaxExportModal").then((m) => ({ default: m.DaxExportModal })));
+const DaxAllQueriesModal = lazy(() => import("./components/DaxAllQueriesModal").then((m) => ({ default: m.DaxAllQueriesModal })));
+const DaxBpaModal = lazy(() => import("./components/DaxBpaModal").then((m) => ({ default: m.DaxBpaModal })));
+const DaxLoadTestModal = lazy(() => import("./components/DaxLoadTestModal").then((m) => ({ default: m.DaxLoadTestModal })));
+const DaxParamsModal = lazy(() => import("./components/DaxParamsModal").then((m) => ({ default: m.DaxParamsModal })));
+const DaxLineageModal = lazy(() => import("./components/DaxLineageModal").then((m) => ({ default: m.DaxLineageModal })));
+const E2eLineageModal = lazy(() => import("./components/E2eLineageModal").then((m) => ({ default: m.E2eLineageModal })));
+const DaxRefreshHistoryModal = lazy(() => import("./components/DaxRefreshHistoryModal").then((m) => ({ default: m.DaxRefreshHistoryModal })));
+const UpdateModal = lazy(() => import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal })));
+const MeasureAuthoringModal = lazy(() => import("./components/MeasureAuthoringModal").then((m) => ({ default: m.MeasureAuthoringModal })));
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import streamlineMark from "./assets/streamline-mark.svg";
 
@@ -157,6 +160,15 @@ export const App: React.FC = () => {
   } | null>(null);
   const [e2eMinimized, setE2eMinimized] = useState(false);
   const [e2eSessionId, setE2eSessionId] = useState(0);
+  const [measureEditTarget, setMeasureEditTarget] = useState<{
+    profile: ConnectionProfile | null;
+    database: string;
+    tmdlPath?: string | null;
+    tableName?: string;
+    measureName?: string;
+    expression?: string;
+    description?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (e2eTarget) {
@@ -787,7 +799,10 @@ export const App: React.FC = () => {
       const toastLabel =
         obj.kind === "MEASURE_DEPS"
           ? `[${obj.name}] (+ dependencies)`
-          : obj.kind === "CALC_COLUMN" || obj.kind === "CALC_GROUP"
+          : obj.kind === "CALC_COLUMN" ||
+            obj.kind === "CALC_GROUP" ||
+            obj.kind === "NOTEBOOK" ||
+            obj.kind === "PIPELINE"
           ? obj.name
           : conn.engine === "power_bi" && obj.kind === "FUNCTION"
           ? `[${obj.name}]`
@@ -806,7 +821,14 @@ export const App: React.FC = () => {
           "CREATE OR ALTER $1"
         );
       }
-      const ext = conn.engine === "power_bi" ? "dax" : "sql";
+      const ext =
+        obj.kind === "NOTEBOOK"
+          ? "py"
+          : obj.kind === "PIPELINE"
+          ? "json"
+          : conn.engine === "power_bi"
+          ? "dax"
+          : "sql";
       const safeTitleBase = obj.name.replace(/[\[\]\\/:*?"<>|]+/g, "_").replace(/^_+|_+$/g, "") || "Object";
       const tabTitle =
         obj.kind === "MEASURE_DEPS" ? `${safeTitleBase}_deps.${ext}` : `${safeTitleBase}.${ext}`;
@@ -1884,6 +1906,18 @@ export const App: React.FC = () => {
           </button>
           <button
             className="btn"
+            onClick={() =>
+              setMeasureEditTarget({
+                profile: activeConn?.engine === "power_bi" ? activeConn : null,
+                database: activeTab?.database || selectedDb || activeConn?.database || "",
+              })
+            }
+            title="Cross-Platform DAX Measure Authoring Lite (TMDL & Live XMLA TMSL with Diff + 36-Rule BPA Pre-Check)"
+          >
+            <Pencil size={12} /> Edit Measure
+          </button>
+          <button
+            className="btn"
             disabled={!activeTab}
             onClick={async () => {
               if (!activeTab) return;
@@ -2280,7 +2314,11 @@ export const App: React.FC = () => {
                 <Editor
                   height="100%"
                   language={
-                    activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax")
+                    activeTab.title.toLowerCase().endsWith(".py")
+                      ? "python"
+                      : activeTab.title.toLowerCase().endsWith(".json")
+                      ? "json"
+                      : activeConn?.engine === "power_bi" || activeTab.title.toLowerCase().endsWith(".dax")
                       ? "msdax"
                       : "sql"
                   }
@@ -2760,6 +2798,7 @@ export const App: React.FC = () => {
         </div>
       </footer>
 
+      <Suspense fallback={null}>
       {showConnModal && (
         <ConnectionModal
           initial={editingConn}
@@ -3127,6 +3166,17 @@ export const App: React.FC = () => {
                 setTimeout(() => runQuery("none", code, nt, targetConn), 60);
               }
             }}
+            onEditMeasure={(m) => {
+              setMeasureEditTarget({
+                profile: m.profile,
+                database: m.database,
+                tmdlPath: m.tmdlPath,
+                tableName: m.tableName,
+                measureName: m.measureName,
+                expression: m.expression,
+                description: m.description,
+              });
+            }}
             onToast={showToast}
             onClose={() => {
               setE2eTarget(null);
@@ -3134,6 +3184,21 @@ export const App: React.FC = () => {
             }}
           />
         </div>
+      )}
+
+      {measureEditTarget && (
+        <MeasureAuthoringModal
+          profile={measureEditTarget.profile}
+          database={measureEditTarget.database}
+          initialTmdlPath={measureEditTarget.tmdlPath ?? null}
+          initialTable={measureEditTarget.tableName ?? ""}
+          initialMeasure={measureEditTarget.measureName ?? ""}
+          initialExpression={measureEditTarget.expression ?? ""}
+          initialDescription={measureEditTarget.description ?? ""}
+          onSaved={() => setSchemaVersion((v) => v + 1)}
+          onToast={showToast}
+          onClose={() => setMeasureEditTarget(null)}
+        />
       )}
 
       {showDaxRefreshHistory && activeConn && activeConn.engine === "power_bi" && (
@@ -3175,6 +3240,7 @@ export const App: React.FC = () => {
           onClose={() => setDaxParamsPrompt(null)}
         />
       )}
+      </Suspense>
 
       {tabCtxMenu && (
         <div

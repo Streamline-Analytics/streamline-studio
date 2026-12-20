@@ -2,6 +2,25 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 1.0.0
+
+> **Note (Active WIP):** Full **Upstream Notebooks / Pipelines / Procs → Source Systems** static parsing and **Live Service Report** lineage in `v1.0.0` are an active **Work in Progress (WIP)**. Static code parsing covers common real-world Fabric, Databricks, Snowflake, dbt, Glue, and Tier 2 patterns today; runtime catalog lineage (Databricks Unity Catalog `system.access.table_lineage`, Snowflake `ACCESS_HISTORY`, dbt `manifest.json`, BigQuery Dataplex, and Fabric OpenLineage / Delta logs) is planned for `v1.1.0` to close dynamic-code edge cases. Feedback and issue reports are very welcome!
+
+### Full-Stack Lineage (Source Systems → Exact Chart Wireframe), Cross-Platform Measure Authoring & CI Gate
+- **Live Power BI / Fabric Report Discovery & Interactive Mini Report Page Wireframe:**
+  - Flipped report lineage stage order to **`DAX Measures → Report Pages (Visible / Hidden / Tooltip / Drillthrough badges) → Report Visuals`** (exact chart title, visual type, hidden flag, and binding roles: `Values/Axis`, `Tooltip`, `Visual/Page/Report Filter`, `Conditional Formatting`).
+  - Added direct `.pbix` ZIP (`Report/Layout`) parsing alongside local PBIP/PBIR/`report.json`, plus opt-in **Live Service Report Discovery** (`GET /groups/{id}/reports` matched strictly per Semantic Model via Fabric `getDefinition` + in-memory `.pbix` Export fallback with in-memory caching and `Refresh Cache`).
+  - Interactive **Mini Report Page Wireframe** highlights exact charts bound to the focused measure/visual and lets you click out-of-focus charts to inspect their bindings or re-focus on them in one click.
+- **Upstream Source Systems → Notebooks / Pipelines / Procs across all 13 Engines (WIP):**
+  - Per-hop **ALAP-compacted Medallion Swimlanes** (`Source Systems → Bronze Notebooks/Pipelines → Bronze Tables → Silver Notebooks → Silver Tables → SQL Views → Semantic Models → DAX Measures → Report Pages → Report Visuals`) with strict database/schema boundary matching and automatic `schema.table` disambiguation.
+  - Supports **Fabric PySpark Notebooks & Data Pipelines** (including workspace-level Notebooks & Pipelines folders in Object Explorer, custom SQL write helpers, and metadata-driven `TABLE_CONFIG`/`OBJECT_CONFIG` dicts), **Databricks Notebooks & Jobs**, **Snowflake Tasks / Dynamic Tables / Streams / Procs / External Stages**, **AWS Glue ETL Jobs**, **SQL Server / Azure SQL Procs / PolyBase / Linked Servers**, **BigQuery Routines / Scheduled Queries / BigLake**, all **Tier 2** engines (Postgres/Redshift, MySQL, ClickHouse, Trino, DuckDB, SQLite), plus **Universal Local Repo Folder attach** (`.ipynb`, `.py`, `.sql`, dbt).
+- **Unused Measures & Orphan Columns Audit + Offline Interactive HTML Lineage Pack:**
+  - Audits unused DAX measures and orphan columns across traced models + reports, and exports a **self-contained, zero-CDN, XSS-safe Interactive HTML Lineage & Audit Pack**.
+- **Cross-Platform TMDL & Live XMLA Measure Authoring Lite (macOS, Windows, Linux):**
+  - Edit DAX measure expressions, descriptions, format strings, and display folders with side-by-side diff preview, automatic 36-rule BPA pre-check, atomic TMDL writes, and TMSL `createOrReplace` deploy.
+- **PR Impact & Quality Gate (`streamline ci`), Drift Snapshots & Expanded AI Tools (14 Native LM Tools):**
+  - Added `streamline ci` (E2E blast radius + 36-rule BPA + `.vpax` diff + Markdown PR summary), Model Memory & Schema Drift Snapshots, `streamline_er_lineage` & `streamline_ci_gate` LM/MCP tools, real sidecar trace cancellation (`dax_e2e_lineage_stop`), and `THIRD_PARTY_NOTICES.md`.
+
 ## 0.8.0
 
 ### End-to-End Cross-Stack Lineage, Multi-Workspace Power BI & Pure-Rust DAX Differentiators

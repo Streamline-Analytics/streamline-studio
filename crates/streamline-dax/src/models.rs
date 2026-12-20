@@ -806,7 +806,7 @@ pub struct AuditHtmlReportInput {
     pub vpax_diff: Option<VpaxDiffReport>,
 }
 
-// ---------------- v0.8.0: End-to-End Cross-Stack Lineage (SQL -> Model -> DAX -> Report) ----------------
+// ---------------- v0.8.0–v1.0.0: End-to-End Cross-Stack Lineage ----------------
 
 /// Optional SQL-layer node fed from Tier 1 / Tier 2 SQL ER & View Lineage into E2E Lineage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -834,10 +834,134 @@ pub struct ExternalSqlEdge {
     pub label: String,
 }
 
+/// Upstream Source System or Notebook / Pipeline / Stored Procedure / Task node (v1.0.0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalUpstreamNode {
+    pub id: String,
+    /// "source_system" | "upstream_code"
+    pub stage: String,
+    pub label: String,
+    pub subtitle: String,
+    /// e.g. "fabric" | "databricks" | "snowflake" | "athena" | "sql_server" | "bigquery" |
+    /// "postgres" | "mysql" | "clickhouse" | "trino" | "duckdb" | "sqlite" | "dbt" | "pyspark" | "rest_api" | "s3" | "adls" | "kafka"
+    pub engine: String,
+    #[serde(default)]
+    pub detail_code: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub metadata: Vec<String>,
+}
+
+/// Directed edge from Source System → Notebook/Pipeline/Proc → SQL Table/View (v1.0.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalUpstreamEdge {
+    pub from_id: String,
+    pub to_id: String,
+    /// Target matching hints when `to_id` or `from_id` refers to an external SQL table (`db`, `schema`, `table`).
+    #[serde(default)]
+    pub target_db: String,
+    #[serde(default)]
+    pub target_schema: String,
+    #[serde(default)]
+    pub target_table: String,
+    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_calls_code"
+    pub edge_type: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Canvas bounding box & metadata for a visual on a Power BI Report Page (v0.9.0 Mini Wireframe).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportVisualRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub page_width: f64,
+    pub page_height: f64,
+    pub page_id: String,
+    pub visual_type: String,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Single visual slot inside a Report Page Wireframe (v0.9.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportVisualWireframeItem {
+    pub node_id: String,
+    pub visual_id: String,
+    pub title: String,
+    pub visual_type: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub is_hidden: bool,
+    /// `(measure_name, binding_role)`
+    #[serde(default)]
+    pub measure_bindings: Vec<(String, String)>,
+    /// `(table.column, binding_role)`
+    #[serde(default)]
+    pub column_bindings: Vec<(String, String)>,
+}
+
+/// Complete page geometry + visual layout for rendering the interactive Mini Report Page Wireframe (v0.9.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportPageLayout {
+    pub node_id: String,
+    pub report_name: String,
+    pub page_id: String,
+    pub page_name: String,
+    /// "Visible" | "Hidden" | "Tooltip" | "Drillthrough"
+    pub visibility: String,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub page_filter_measures: Vec<String>,
+    #[serde(default)]
+    pub page_filter_columns: Vec<String>,
+    #[serde(default)]
+    pub visuals: Vec<ReportVisualWireframeItem>,
+}
+
+/// Unused measure or orphan column discovered across traced Semantic Models + Reports (v0.9.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnusedObjectItem {
+    pub model_name: String,
+    pub table_name: String,
+    pub name: String,
+    /// "measure" | "column"
+    pub object_type: String,
+    #[serde(default)]
+    pub data_type: String,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Measure Killer-style Unused Measures & Orphan Columns Audit summary (v0.9.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnusedModelAudit {
+    pub reports_scanned: usize,
+    pub total_measures: usize,
+    pub used_measures: usize,
+    pub unused_measures: Vec<UnusedObjectItem>,
+    pub total_columns: usize,
+    pub used_columns: usize,
+    pub unused_columns: Vec<UnusedObjectItem>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eLineageNode {
     pub id: String,
-    /// "sql_table" | "sql_view" | "pbi_table" | "dax_measure" | "report_visual" | "report_page"
+    /// "source_system" | "upstream_code" | "sql_table" | "sql_view" | "upstream_model" |
+    /// "pbi_table" | "dax_measure" | "report_page" | "report_visual"
     pub stage: String,
     pub label: String,
     pub subtitle: String,
@@ -854,13 +978,27 @@ pub struct E2eLineageNode {
     pub description: String,
     #[serde(default)]
     pub metadata: Vec<String>,
+    /// For `report_page` nodes: "Visible" | "Hidden" | "Tooltip" | "Drillthrough"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_visibility: Option<String>,
+    /// For `report_visual` / `report_page` nodes: whether visual/page is hidden
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_hidden: Option<bool>,
+    /// For `report_visual` / `report_page` nodes: binding roles e.g. ["Values/Axis", "Tooltip", "Visual Filter", "Conditional Formatting"]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binding_roles: Vec<String>,
+    /// For `report_visual` nodes: exact canvas position for Mini Report Page Wireframe
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_rect: Option<ReportVisualRect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct E2eLineageEdge {
     pub from_id: String,
     pub to_id: String,
-    /// "sql_lineage" | "sql_fk" | "partition_source" | "table_measure" | "measure_dep" | "visual_binding" | "page_contains"
+    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_calls_code" |
+    /// "sql_lineage" | "sql_fk" | "partition_source" | "table_measure" | "measure_dep" |
+    /// "page_uses" | "page_contains" | "visual_binding"
     pub edge_type: String,
     pub label: String,
 }
@@ -882,4 +1020,115 @@ pub struct E2eLineageGraph {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub mermaid: String,
+    /// Interactive Mini Report Page Wireframe layouts for all scanned reports (v0.9.0)
+    #[serde(default)]
+    pub report_pages: Vec<ReportPageLayout>,
+    /// Unused Measures & Orphan Columns Audit across all traced models + reports (v0.9.0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_audit: Option<UnusedModelAudit>,
+}
+
+// ---------------- v1.0.0: Cross-Platform TMDL & Live XMLA Authoring Lite ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureEditSpec {
+    pub table_name: String,
+    pub measure_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    pub expression: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub format_string: String,
+    #[serde(default)]
+    pub display_folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_hidden: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureEditPreview {
+    /// "tmdl" | "xmla"
+    pub target_kind: String,
+    pub target_location: String,
+    pub is_new_measure: bool,
+    pub before_text: String,
+    pub after_text: String,
+    pub unified_diff: String,
+    #[serde(default)]
+    pub tmsl_payload: String,
+    pub bpa_before_score: u8,
+    pub bpa_after_score: u8,
+    pub bpa_new_findings: Vec<BpaFinding>,
+    pub bpa_resolved_findings: Vec<BpaFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasureEditApplyResult {
+    pub target_kind: String,
+    pub target_location: String,
+    pub measure_name: String,
+    pub table_name: String,
+    pub message: String,
+    pub bpa_after_score: u8,
+    pub bpa_new_errors: usize,
+}
+
+// ---------------- v1.0.0: CI Quality Gate & Model Drift Snapshots ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiGateConfig {
+    #[serde(default)]
+    pub max_bpa_errors: usize,
+    #[serde(default = "default_ci_max_warnings")]
+    pub max_bpa_warnings: usize,
+    #[serde(default = "default_ci_min_health")]
+    pub min_health_score: u8,
+    #[serde(default = "default_ci_max_growth_pct")]
+    pub max_size_growth_pct: f64,
+    #[serde(default)]
+    pub fail_on_unused_measures: bool,
+}
+
+fn default_ci_max_warnings() -> usize {
+    25
+}
+fn default_ci_min_health() -> u8 {
+    70
+}
+fn default_ci_max_growth_pct() -> f64 {
+    25.0
+}
+
+impl Default for CiGateConfig {
+    fn default() -> Self {
+        Self {
+            max_bpa_errors: 0,
+            max_bpa_warnings: 25,
+            min_health_score: 70,
+            max_size_growth_pct: 25.0,
+            fail_on_unused_measures: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiGateViolation {
+    pub gate: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiGateReport {
+    pub passed: bool,
+    pub model_name: String,
+    pub evaluated_at_utc: String,
+    pub violations: Vec<CiGateViolation>,
+    pub bpa: BpaReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<E2eLineageGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpax_diff: Option<VpaxDiffReport>,
+    pub markdown_summary: String,
 }

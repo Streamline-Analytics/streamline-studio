@@ -141,6 +141,50 @@ enum Commands {
         #[command(subcommand)]
         action: dax_cmd::DaxCommands,
     },
+    /// Headless PR Impact & Quality Gate (36-rule BPA + E2E blast radius + Unused Measures + optional .vpax diff + PR Markdown summary)
+    Ci {
+        /// Local PBIP project folder, .pbip file, or .SemanticModel TMDL folder
+        #[arg(long)]
+        tmdl: PathBuf,
+        /// Optional explicit .Report folder or .pbix archive
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Optional local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Optional baseline .vpax archive for before/after memory diff
+        #[arg(long)]
+        before_vpax: Option<PathBuf>,
+        /// Optional target .vpax archive for before/after memory diff
+        #[arg(long)]
+        after_vpax: Option<PathBuf>,
+        /// Optional focus node (table, view, measure, or visual) for blast-radius impact section
+        #[arg(long)]
+        focus: Option<String>,
+        /// Maximum allowed BPA error count (default 0)
+        #[arg(long, default_value_t = 0)]
+        max_bpa_errors: usize,
+        /// Maximum allowed BPA warning count (default 25)
+        #[arg(long, default_value_t = 25)]
+        max_bpa_warnings: usize,
+        /// Minimum required BPA health score 0..=100 (default 70)
+        #[arg(long, default_value_t = 70)]
+        min_health_score: u8,
+        /// Maximum allowed .vpax memory growth percentage (default 25.0)
+        #[arg(long, default_value_t = 25.0)]
+        max_size_growth_pct: f64,
+        /// Fail the CI gate if any unused DAX measures are detected
+        #[arg(long)]
+        fail_on_unused_measures: bool,
+        /// Optional output path to write the GitHub/Azure DevOps PR Markdown summary
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Optional output path to write the Offline Interactive HTML Lineage & Audit Pack
+        #[arg(long)]
+        html_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run as a Model Context Protocol (MCP) JSON-RPC stdio server for local AI agents
     Mcp {
         /// Allow non-read-only SQL statements in execute_query
@@ -849,6 +893,20 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             serde_json::to_value(dispatcher::list_objects(&p, db).await?).map_err(|e| e.to_string())
         }
+        "list_fabric_workspace_items" => {
+            let p = hydrate_rpc_profile(params)?;
+            let dbs: Vec<String> = params
+                .get("databases")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::to_value(dispatcher::list_fabric_workspace_items(&p, &dbs).await)
+                .map_err(|e| e.to_string())
+        }
         "list_columns" => {
             let p = hydrate_rpc_profile(params)?;
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
@@ -1289,6 +1347,60 @@ async fn main() {
             Err(e) => Err(e),
         },
         Commands::Dax { action } => dax_cmd::run_dax_cli(action, find_connection).await,
+        Commands::Ci {
+            tmdl,
+            report,
+            repo,
+            before_vpax,
+            after_vpax,
+            focus,
+            max_bpa_errors,
+            max_bpa_warnings,
+            min_health_score,
+            max_size_growth_pct,
+            fail_on_unused_measures,
+            markdown_out,
+            html_out,
+            json: as_json,
+        } => (|| -> Result<(), String> {
+            let cfg = streamline_dax::models::CiGateConfig {
+                max_bpa_errors,
+                max_bpa_warnings,
+                min_health_score,
+                max_size_growth_pct,
+                fail_on_unused_measures,
+            };
+            let rep = streamline_dax::ci_gate::evaluate_ci_gate(
+                &tmdl,
+                report.as_deref(),
+                repo.as_deref(),
+                before_vpax.as_deref(),
+                after_vpax.as_deref(),
+                focus.as_deref(),
+                &cfg,
+            )?;
+            if let Some(md_path) = markdown_out {
+                std::fs::write(&md_path, rep.markdown_summary.as_bytes())
+                    .map_err(|e| format!("Failed writing PR markdown '{}': {}", md_path.display(), e))?;
+            }
+            if let Some(html_path) = html_out {
+                if let Some(ref lineage) = rep.lineage {
+                    streamline_dax::DaxEngine::write_e2e_lineage_html_pack(lineage, &html_path)?;
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", rep.markdown_summary);
+            }
+            if !rep.passed {
+                std::process::exit(2);
+            }
+            Ok(())
+        })(),
         Commands::Mcp { allow_write, allow_view_deploy } => {
             run_mcp_server(allow_write, allow_view_deploy).await
         }

@@ -298,12 +298,27 @@ pub async fn check_for_update(current_version: &str) -> Result<AppUpdateInfo, St
     })
 }
 
+/// Validate that an initial caller-supplied installer URL belongs strictly to our official
+/// GitHub Releases download path (preventing cross-repo downloads from shared `objects.githubusercontent.com`).
+pub fn validate_official_release_download_url(raw: &str) -> Result<Url, String> {
+    let parsed = validate_github_release_url(raw)?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let expected_prefix = format!("/{}/releases/download/", REPO_SLUG.to_ascii_lowercase());
+    if host != "github.com" || !parsed.path().to_ascii_lowercase().starts_with(&expected_prefix) {
+        return Err(
+            "Refused installer URL: initial download URL must be an official Streamline-Analytics GitHub release asset."
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
 /// Download a verified GitHub Release installer into Downloads and open it natively.
 pub async fn download_and_open_installer(
     asset_url: &str,
     asset_name: &str,
 ) -> Result<String, String> {
-    validate_github_release_url(asset_url)?;
+    validate_official_release_download_url(asset_url)?;
     let safe_name = sanitize_asset_name(asset_name)?;
 
     let policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -343,7 +358,17 @@ pub async fn download_and_open_installer(
     }
 
     let target_dir: PathBuf = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&target_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to write installer into symlinked downloads directory.".to_string());
+        }
+    }
     let dest_path = target_dir.join(&safe_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest_path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlinked installer path.".to_string());
+        }
+    }
     let mut file = std::fs::File::create(&dest_path)
         .map_err(|e| format!("Could not create '{}': {}", dest_path.display(), e))?;
 

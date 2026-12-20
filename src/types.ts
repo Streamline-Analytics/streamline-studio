@@ -636,7 +636,16 @@ export interface QueryHistoryEntry {
 export interface ObjectItem {
   schema: string;
   name: string;
-  kind: "TABLE" | "VIEW" | "PROCEDURE" | "FUNCTION" | "CALC_GROUP" | "CALC_COLUMN" | "MEASURE_DEPS";
+  kind:
+    | "TABLE"
+    | "VIEW"
+    | "PROCEDURE"
+    | "FUNCTION"
+    | "CALC_GROUP"
+    | "CALC_COLUMN"
+    | "MEASURE_DEPS"
+    | "NOTEBOOK"
+    | "PIPELINE";
 }
 
 export interface ColumnItem {
@@ -808,9 +817,80 @@ export interface ErGraph {
   mermaid_lineage: string;
 }
 
+export interface ReportVisualRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  page_width: number;
+  page_height: number;
+  page_id: string;
+  visual_type: string;
+  is_hidden?: boolean;
+  title?: string;
+}
+
+export interface ReportVisualWireframeItem {
+  node_id: string;
+  visual_id: string;
+  title: string;
+  visual_type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_hidden?: boolean;
+  measure_bindings: [string, string][];
+  column_bindings: [string, string][];
+}
+
+export interface ReportPageLayout {
+  node_id: string;
+  report_name: string;
+  page_id: string;
+  page_name: string;
+  visibility: "Visible" | "Hidden" | "Tooltip" | "Drillthrough" | string;
+  width: number;
+  height: number;
+  page_filter_measures: string[];
+  page_filter_columns: string[];
+  visuals: ReportVisualWireframeItem[];
+}
+
+export interface UnusedObjectItem {
+  model_name: string;
+  table_name: string;
+  name: string;
+  object_type: "measure" | "column" | string;
+  data_type?: string;
+  is_hidden?: boolean;
+  reason: string;
+}
+
+export interface UnusedModelAudit {
+  reports_scanned: number;
+  total_measures: number;
+  used_measures: number;
+  unused_measures: UnusedObjectItem[];
+  total_columns: number;
+  used_columns: number;
+  unused_columns: UnusedObjectItem[];
+  note: string;
+}
+
 export interface E2eLineageNode {
   id: string;
-  stage: "sql_table" | "sql_view" | "pbi_table" | "dax_measure" | "report_visual" | "report_page" | string;
+  stage:
+    | "source_system"
+    | "upstream_code"
+    | "sql_table"
+    | "sql_view"
+    | "upstream_model"
+    | "pbi_table"
+    | "dax_measure"
+    | "report_page"
+    | "report_visual"
+    | string;
   label: string;
   subtitle: string;
   engine: string;
@@ -821,19 +901,28 @@ export interface E2eLineageNode {
   detail_code: string;
   description?: string;
   metadata: string[];
+  page_visibility?: string | null;
+  is_hidden?: boolean | null;
+  binding_roles?: string[];
+  visual_rect?: ReportVisualRect | null;
 }
 
 export interface E2eLineageEdge {
   from_id: string;
   to_id: string;
   edge_type:
+    | "source_to_code"
+    | "code_writes_table"
+    | "code_reads_table"
+    | "code_calls_code"
     | "sql_lineage"
     | "sql_fk"
     | "partition_source"
     | "table_measure"
     | "measure_dep"
-    | "visual_binding"
+    | "page_uses"
     | "page_contains"
+    | "visual_binding"
     | string;
   label: string;
 }
@@ -853,6 +942,93 @@ export interface E2eLineageGraph {
   stage_counts: Record<string, number>;
   warnings: string[];
   mermaid: string;
+  report_pages?: ReportPageLayout[];
+  unused_audit?: UnusedModelAudit | null;
+}
+
+export interface MeasureEditSpec {
+  table_name: string;
+  measure_name: string;
+  new_name?: string | null;
+  expression: string;
+  description: string;
+  format_string: string;
+  display_folder: string;
+  is_hidden?: boolean | null;
+}
+
+export interface MeasureEditPreview {
+  target_kind: "tmdl" | "xmla" | string;
+  target_location: string;
+  is_new_measure: boolean;
+  before_text: string;
+  after_text: string;
+  unified_diff: string;
+  tmsl_payload: string;
+  bpa_before_score: number;
+  bpa_after_score: number;
+  bpa_new_findings: BpaFinding[];
+  bpa_resolved_findings: BpaFinding[];
+}
+
+export interface MeasureEditApplyResult {
+  target_kind: string;
+  target_location: string;
+  measure_name: string;
+  table_name: string;
+  message: string;
+  bpa_after_score: number;
+  bpa_new_errors: number;
+}
+
+export interface ModelDriftSnapshot {
+  id: string;
+  model_name: string;
+  connection_name: string;
+  captured_at_utc: string;
+  total_size_bytes: number;
+  table_count: number;
+  column_count: number;
+  measure_count: number;
+  relationship_count: number;
+  ri_violations: number;
+  bpa_health_score: number | null;
+  bpa_error_count: number;
+  bpa_warning_count: number;
+}
+
+export interface TableDriftItem {
+  table_name: string;
+  status: "added" | "removed" | "changed" | string;
+  before_bytes: number;
+  after_bytes: number;
+  bytes_delta: number;
+  before_rows: number;
+  after_rows: number;
+  rows_delta: number;
+}
+
+export interface SchemaDriftItem {
+  object_type: "column" | "measure" | string;
+  table_name: string;
+  name: string;
+  status: "added" | "removed" | "modified" | string;
+  detail: string;
+}
+
+export interface ModelDriftDiff {
+  before_id: string;
+  after_id: string;
+  model_name: string;
+  before_captured_at: string;
+  after_captured_at: string;
+  before_size_bytes: number;
+  after_size_bytes: number;
+  size_delta_bytes: number;
+  size_delta_pct: number;
+  bpa_score_delta: number | null;
+  table_drifts: TableDriftItem[];
+  schema_drifts: SchemaDriftItem[];
 }
 
 export interface SavedSnippet {

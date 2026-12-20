@@ -13,13 +13,19 @@ import {
   AppUpdateInfo,
   BenchmarkReport,
   BpaReport,
+  CiGateReport,
   ConnectionProfile,
   DiffReport,
   E2eLineageGraph,
   ErGraph,
   LoadTestReport,
   LocalPbiInstance,
+  MeasureEditApplyResult,
+  MeasureEditPreview,
+  MeasureEditSpec,
   MeasureLineageGraph,
+  ModelDriftDiff,
+  ModelDriftSnapshot,
   ObjectItem,
   QueryResultPayload,
   RefreshHistoryEntry,
@@ -36,13 +42,16 @@ import {
   openDaxBenchmarkPanel,
   openE2eLineagePanel,
   openLoadTestPanel,
+  openMeasureAuthoringPanel,
   openMeasureLineagePanel,
   openOfflineVpaxPanel,
   openRefreshHistoryPanel,
   openVertiPaqPanel,
   openVpaxDiffPanel,
   showActivityPanel,
+  showCiGatePanel,
   showDiffPanel,
+  showDriftSnapshotsPanel,
   showLineagePanel,
   showProfilePanel,
 } from "./toolPanels";
@@ -994,11 +1003,19 @@ export function activate(context: vscode.ExtensionContext): void {
               name: targetName,
               kind: targetKind,
             });
-            const fileHint =
-              targetKind === "CALC_GROUP" || node.conn.engine === "power_bi"
-                ? `${targetName}_dax`
-                : `${targetSchema ? `${targetSchema}_` : ""}${targetName}_ddl`;
-            await openBoundSqlEditor(ddl, node.conn, node.db, fileHint);
+            if (targetKind === "NOTEBOOK" || targetKind === "PIPELINE") {
+              const doc = await vscode.workspace.openTextDocument({
+                content: ddl,
+                language: targetKind === "NOTEBOOK" ? "python" : "json",
+              });
+              await vscode.window.showTextDocument(doc, { preview: false });
+            } else {
+              const fileHint =
+                targetKind === "CALC_GROUP" || node.conn.engine === "power_bi"
+                  ? `${targetName}_dax`
+                  : `${targetSchema ? `${targetSchema}_` : ""}${targetName}_ddl`;
+              await openBoundSqlEditor(ddl, node.conn, node.db, fileHint);
+            }
           } catch (err) {
             vscode.window.showErrorMessage(
               `View Definition failed: ${err instanceof Error ? err.message : String(err)}`
@@ -1183,7 +1200,10 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!node) return;
       let text = "";
       if (node.kind === "object") {
-        text = quoteObject(node.conn, node.db, node.obj);
+        text =
+          node.obj.kind === "NOTEBOOK" || node.obj.kind === "PIPELINE"
+            ? node.obj.name
+            : quoteObject(node.conn, node.db, node.obj);
       } else if (node.kind === "column") {
         if (node.conn.engine === "power_bi") {
           text =
@@ -2118,7 +2138,12 @@ export function activate(context: vscode.ExtensionContext): void {
             database: "db" in arg ? arg.db : arg.conn.database,
           });
           if (arg.kind === "object") {
-            initialFocus = arg.obj.schema ? `${arg.obj.schema}.${arg.obj.name}` : arg.obj.name;
+            initialFocus =
+              arg.obj.kind === "NOTEBOOK" || arg.obj.kind === "PIPELINE"
+                ? arg.obj.name
+                : arg.obj.schema
+                ? `${arg.obj.schema}.${arg.obj.name}`
+                : arg.obj.name;
           }
         }
       }
@@ -2335,10 +2360,69 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
 
+      const layerPicks = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Live Power BI / Fabric Service Reports",
+            description: "Discover live reports bound to traced models (PBIR getDefinition + .pbix fallback)",
+            id: "live_reports",
+          },
+          {
+            label: "Upstream Notebooks, Pipelines, Tasks & Procs (All 13 Engines)",
+            description: "Collect Fabric/Databricks/Snowflake/Glue/SQL/Postgres/ClickHouse/DuckDB upstream code & sources",
+            id: "upstream_code",
+          },
+          {
+            label: "Attach Local Git Repo Folder (.ipynb, .py, .sql / dbt)",
+            description: "Scan local PySpark/DLT notebooks & dbt SQL files for upstream sources",
+            id: "repo",
+          },
+          {
+            label: "Attach Local .Report Folder or .pbix File",
+            description: "Parse local PBIP/PBIR report pages, visibility, coordinates & exact chart bindings",
+            id: "report",
+          },
+          {
+            label: "Force Refresh Cache",
+            description: "Bypass 10-minute in-memory report & upstream cache",
+            id: "refresh_cache",
+          },
+        ],
+        {
+          canPickMany: true,
+          placeHolder: "Optional v0.9/v1.0 layers (tick any or press Enter to continue)",
+        }
+      );
+      if (layerPicks === undefined) return;
+      const pickedLayerIds = new Set(layerPicks.map((p) => p.id));
+      const includeLiveReports = pickedLayerIds.has("live_reports");
+      const includeUpstreamCode = pickedLayerIds.has("upstream_code");
+      const forceRefreshCache = pickedLayerIds.has("refresh_cache");
+      let repoPath: string | null = null;
+      if (pickedLayerIds.has("repo")) {
+        const repoUris = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          title: "Select Local Repo Folder (.ipynb, .py, .sql / dbt)",
+        });
+        if (repoUris && repoUris.length > 0) repoPath = repoUris[0].fsPath;
+      }
+      if (pickedLayerIds.has("report") && !reportPath) {
+        const repUris = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectFolders: true,
+          canSelectMany: false,
+          filters: { "Power BI Reports": ["pbix", "pbip", "json"] },
+          title: "Select .Report folder or .pbix file",
+        });
+        if (repUris && repUris.length > 0) reportPath = repUris[0].fsPath;
+      }
+
       const focus = initialFocus
         ? initialFocus
         : await vscode.window.showInputBox({
-            prompt: "Optional focus node (SQL table/view, model table, measure, or visual/page) — leave blank for full stack",
+            prompt: "Optional focus node (source, notebook, SQL table/view, model table, measure, or visual/page) — leave blank for full stack",
             placeHolder: "e.g. dbo.vw_sales_summary or Gross Margin %",
           });
       if (focus === undefined) return;
@@ -2348,11 +2432,12 @@ export function activate(context: vscode.ExtensionContext): void {
           location: vscode.ProgressLocation.Notification,
           title: focus.trim()
             ? `Tracing End-to-End Lineage for ${focus.trim()}...`
-            : "Tracing End-to-End Cross-Stack Lineage (SQL → Model → DAX → Report)...",
+            : "Tracing End-to-End Cross-Stack Lineage...",
+          cancellable: true,
         },
-        async () => {
+        async (_progress, cancelToken) => {
           try {
-            const graph = await rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
+            const rpcPromise = rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
               profile: tmdlPath || pbiSources.length > 0 ? null : pbiConn,
               database: tmdlPath || pbiSources.length > 0 ? null : pbiDb || pbiConn?.database || null,
               pbiSources: tmdlPath || pbiSources.length === 0 ? null : pbiSources,
@@ -2361,51 +2446,130 @@ export function activate(context: vscode.ExtensionContext): void {
               sqlSources,
               sqlMaxObjects: 80,
               focusNode: focus.trim() || null,
+              includeLiveReports,
+              includeUpstreamCode,
+              forceRefreshCache,
+              repoPath,
             });
+            const graph = await new Promise<E2eLineageGraph | null>((resolve, reject) => {
+              const sub = cancelToken.onCancellationRequested(() => {
+                sub.dispose();
+                rpc.call("dax_e2e_lineage_stop", {}).catch(() => {});
+                resolve(null);
+              });
+              rpcPromise.then(
+                (g) => {
+                  sub.dispose();
+                  resolve(g);
+                },
+                (err) => {
+                  sub.dispose();
+                  reject(err);
+                }
+              );
+            });
+            if (!graph || cancelToken.isCancellationRequested) {
+              vscode.window.showInformationMessage("End-to-End Lineage trace cancelled.");
+              return;
+            }
+            const resolveE2eMeasureTarget = (node: E2eLineageGraph["nodes"][number]) => {
+              const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
+              const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+              let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph.model_name;
+              let tableName = "";
+              if (parts.length >= 2) {
+                targetModel = parts[0];
+                tableName = parts[1];
+              } else if (parts.length === 1) {
+                tableName = parts[0];
+              }
+              const suffix = `:${rawName}`;
+              if (
+                parts.length < 2 &&
+                node.id.startsWith("measure:") &&
+                node.id.endsWith(suffix) &&
+                node.id.length > "measure:".length + suffix.length
+              ) {
+                targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
+              }
+              let targetPbiConn: ConnectionProfile | null = pbiConn;
+              if (targetModel.includes(" / ")) {
+                const slashIdx = targetModel.indexOf(" / ");
+                const wsName = targetModel.slice(0, slashIdx).trim();
+                const realModel = targetModel.slice(slashIdx + 3).trim();
+                const foundWs =
+                  pbiSources.find((s) => s.profile.name.toLowerCase() === wsName.toLowerCase())?.profile ||
+                  allPbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase()) ||
+                  null;
+                if (foundWs) targetPbiConn = foundWs;
+                if (realModel) targetModel = realModel;
+              }
+              if (!targetPbiConn) {
+                targetPbiConn = pbiSources[0]?.profile || allPbiConns[0] || null;
+              }
+              return { rawName, tableName: tableName || "Measures", targetModel, targetPbiConn };
+            };
+
             openE2eLineagePanel(graph, {
               hasSqlSources: sqlSources.length > 0,
               attachedSqlDbs: sqlSources
                 .map((s) => (s.database || s.profile.database || s.profile.name || "").trim().toLowerCase())
                 .filter(Boolean),
               hasPbiConnection: !!(pbiConn || pbiSources.length > 0 || allPbiConns.length > 0),
+              onExportHtmlPack: async () => {
+                const saveUri = await vscode.window.showSaveDialog({
+                  defaultUri: vscode.Uri.file(
+                    path.join(
+                      os.homedir(),
+                      `${(graph.title || "streamline-lineage").replace(/[^a-zA-Z0-9._-]+/g, "_")}.html`
+                    )
+                  ),
+                  filters: { "Offline Interactive HTML": ["html"] },
+                  title: "Save Offline Interactive Lineage & Audit HTML Pack",
+                });
+                if (!saveUri) return;
+                const res = await rpc.call<{ bytes: number }>("dax_export_e2e_html_pack", {
+                  graph,
+                  outputPath: saveUri.fsPath,
+                });
+                vscode.window.showInformationMessage(
+                  `Exported Offline HTML Lineage Pack (${(res.bytes / 1024).toFixed(1)} KB) -> ${saveUri.fsPath}`
+                );
+              },
+              onEditMeasure: async (node) => {
+                const { rawName, tableName, targetModel, targetPbiConn } = resolveE2eMeasureTarget(node);
+                openMeasureAuthoringPanel({
+                  targetLabel: tmdlPath ? tmdlPath : `${targetPbiConn?.name || "Power BI"} / ${targetModel}`,
+                  mode: tmdlPath ? "tmdl" : "xmla",
+                  initialSpec: {
+                    table_name: tableName,
+                    measure_name: rawName,
+                    expression: node.detail_code || "",
+                    description: node.description || "",
+                    format_string: "",
+                    display_folder: "",
+                  },
+                  onFormatDax: async (expr) =>
+                    rpc.call<string>("dax_format", { query: expr }),
+                  onPreview: async (spec) =>
+                    rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
+                      profile: tmdlPath ? null : targetPbiConn,
+                      database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
+                      tmdlPath,
+                      spec,
+                    }),
+                  onApply: async (spec) =>
+                    rpc.call<MeasureEditApplyResult>("dax_apply_measure_edit", {
+                      profile: tmdlPath ? null : targetPbiConn,
+                      database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
+                      tmdlPath,
+                      spec,
+                    }),
+                });
+              },
               onOpenOrRun: async (node, autoRun) => {
                 if (node.stage === "dax_measure") {
-                  const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
-                  // Extract model + table name from subtitle (e.g. "WS / Profitability · #Measures" or "Profitability · #Measures")
-                  const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
-                  let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph.model_name;
-                  let tableName = "";
-                  if (parts.length >= 2) {
-                    targetModel = parts[0];
-                    tableName = parts[1];
-                  } else if (parts.length === 1) {
-                    tableName = parts[0];
-                  }
-                  const suffix = `:${rawName}`;
-                  if (
-                    parts.length < 2 &&
-                    node.id.startsWith("measure:") &&
-                    node.id.endsWith(suffix) &&
-                    node.id.length > "measure:".length + suffix.length
-                  ) {
-                    targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
-                  }
-                  // Resolve "<WorkspaceName> / <ModelName>" in multi-workspace mode
-                  let targetPbiConn: ConnectionProfile | null = pbiConn;
-                  if (targetModel.includes(" / ")) {
-                    const slashIdx = targetModel.indexOf(" / ");
-                    const wsName = targetModel.slice(0, slashIdx).trim();
-                    const realModel = targetModel.slice(slashIdx + 3).trim();
-                    const foundWs =
-                      pbiSources.find((s) => s.profile.name.toLowerCase() === wsName.toLowerCase())?.profile ||
-                      allPbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase()) ||
-                      null;
-                    if (foundWs) targetPbiConn = foundWs;
-                    if (realModel) targetModel = realModel;
-                  }
-                  if (!targetPbiConn) {
-                    targetPbiConn = pbiSources[0]?.profile || allPbiConns[0] || null;
-                  }
+                  const { rawName, tableName, targetModel, targetPbiConn } = resolveE2eMeasureTarget(node);
                   const expr = (node.detail_code || "").trim();
                   const safeMeasure = rawName.replace(/\]/g, "]]");
                   const safeLabel = rawName.replace(/"/g, '""');
@@ -2481,6 +2645,217 @@ export function activate(context: vscode.ExtensionContext): void {
             vscode.window.showErrorMessage(
               `End-to-End Lineage failed: ${err instanceof Error ? err.message : String(err)}`
             );
+          }
+        }
+      );
+    }),
+
+    vscode.commands.registerCommand("streamline.daxEditMeasure", async (arg?: ExplorerNode | vscode.Uri) => {
+      let tmdlPath: string | null = null;
+      let pbiConn: ConnectionProfile | null = null;
+      let pbiDb = "";
+      let initialTable = "";
+      let initialMeasure = "";
+
+      if (arg && "fsPath" in arg && typeof arg.fsPath === "string") {
+        tmdlPath = arg.fsPath;
+      } else if (arg && "conn" in arg && arg.conn.engine === "power_bi") {
+        pbiConn = arg.conn;
+        pbiDb = "db" in arg ? arg.db : arg.conn.database;
+        if (arg.kind === "object") initialTable = arg.obj.name;
+        if (arg.kind === "column") {
+          initialTable = arg.obj.name;
+          initialMeasure = arg.col.name.replace(/^\[/, "").replace(/\]$/, "");
+        }
+      }
+
+      if (!tmdlPath && !pbiConn) {
+        const allConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+        const pbiConns = allConns.filter((c) => c.engine === "power_bi");
+        const pick = await vscode.window.showQuickPick(
+          [
+            { label: "Local PBIP / .SemanticModel TMDL Folder", mode: "tmdl" as const, conn: null as ConnectionProfile | null },
+            ...pbiConns.map((c) => ({
+              label: `Live XMLA: ${c.name}${c.database ? ` (${c.database})` : ""}`,
+              mode: "xmla" as const,
+              conn: c,
+            })),
+          ],
+          { placeHolder: "Choose TMDL folder or Live Power BI XMLA model to edit a DAX measure" }
+        );
+        if (!pick) return;
+        if (pick.mode === "tmdl") {
+          const uris = await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            title: "Select PBIP or .SemanticModel folder",
+          });
+          if (!uris || uris.length === 0) return;
+          tmdlPath = uris[0].fsPath;
+        } else if (pick.conn) {
+          pbiConn = pick.conn;
+          const dbs = await rpc
+            .call<string[]>("list_databases", { profile: pick.conn })
+            .catch(() => (pick.conn!.database ? [pick.conn!.database] : []));
+          if (dbs.length > 1 || (!pick.conn.database && dbs.length > 0)) {
+            const dbPick = await vscode.window.showQuickPick(dbs, {
+              placeHolder: `Select Semantic Model in ${pick.conn.name}`,
+            });
+            if (!dbPick) return;
+            pbiDb = dbPick;
+          } else {
+            pbiDb = dbs[0] || pick.conn.database || "";
+          }
+        }
+      }
+
+      openMeasureAuthoringPanel({
+        targetLabel: tmdlPath || `${pbiConn?.name || "Power BI"} / ${pbiDb}`,
+        mode: tmdlPath ? "tmdl" : "xmla",
+        initialSpec: {
+          table_name: initialTable,
+          measure_name: initialMeasure,
+          expression: "",
+          description: "",
+          format_string: "",
+          display_folder: "",
+        },
+        onFormatDax: async (expr) => rpc.call<string>("dax_format", { query: expr }),
+        onPreview: async (spec) =>
+          rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
+            profile: tmdlPath ? null : pbiConn,
+            database: tmdlPath ? null : pbiDb || pbiConn?.database || null,
+            tmdlPath,
+            spec,
+          }),
+        onApply: async (spec) =>
+          rpc.call<MeasureEditApplyResult>("dax_apply_measure_edit", {
+            profile: tmdlPath ? null : pbiConn,
+            database: tmdlPath ? null : pbiDb || pbiConn?.database || null,
+            tmdlPath,
+            spec,
+          }),
+      });
+    }),
+
+    vscode.commands.registerCommand("streamline.daxSnapshots", async () => {
+      const action = await vscode.window.showQuickPick(
+        [
+          { label: "Capture New Snapshot (Live Power BI or Local TMDL)", id: "capture" },
+          { label: "View & Diff Saved Drift Snapshots", id: "view" },
+        ],
+        { placeHolder: "Model Memory & Schema Drift Snapshots" }
+      );
+      if (!action) return;
+      try {
+        if (action.id === "capture") {
+          const allConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+          const pbiConns = allConns.filter((c) => c.engine === "power_bi");
+          const srcPick = await vscode.window.showQuickPick(
+            [
+              { label: "Local PBIP / .SemanticModel Folder", mode: "tmdl" as const, conn: null as ConnectionProfile | null },
+              ...pbiConns.map((c) => ({
+                label: `Live Power BI: ${c.name}${c.database ? ` (${c.database})` : ""}`,
+                mode: "live" as const,
+                conn: c,
+              })),
+            ],
+            { placeHolder: "Select model to snapshot" }
+          );
+          if (!srcPick) return;
+          let tmdlPath: string | null = null;
+          let profile: ConnectionProfile | null = null;
+          let database: string | null = null;
+          if (srcPick.mode === "tmdl") {
+            const uris = await vscode.window.showOpenDialog({
+              canSelectFiles: false,
+              canSelectFolders: true,
+              canSelectMany: false,
+              title: "Select PBIP or .SemanticModel folder",
+            });
+            if (!uris || uris.length === 0) return;
+            tmdlPath = uris[0].fsPath;
+          } else if (srcPick.conn) {
+            profile = srcPick.conn;
+            const dbs = await rpc
+              .call<string[]>("list_databases", { profile: srcPick.conn })
+              .catch(() => (srcPick.conn!.database ? [srcPick.conn!.database] : []));
+            if (dbs.length > 1 || (!srcPick.conn.database && dbs.length > 0)) {
+              const dbPick = await vscode.window.showQuickPick(dbs, {
+                placeHolder: `Select Semantic Model in ${srcPick.conn.name} to snapshot`,
+              });
+              if (!dbPick) return;
+              database = dbPick;
+            } else {
+              database = dbs[0] || srcPick.conn.database || null;
+            }
+          }
+          const snap = await rpc.call<ModelDriftSnapshot>("dax_save_snapshot", {
+            profile,
+            database,
+            tmdlPath,
+          });
+          vscode.window.showInformationMessage(
+            `Saved drift snapshot '${snap.id}' for ${snap.model_name} (${snap.table_count} tables, ${snap.measure_count} measures).`
+          );
+          const rawSnaps = await rpc.call<ModelDriftSnapshot[]>("dax_list_snapshots", {
+            modelFilter: snap.model_name,
+          });
+          const sameModelSnaps = rawSnaps.filter(
+            (s) => s.model_name.toLowerCase() === snap.model_name.toLowerCase()
+          );
+          let diff: ModelDriftDiff | null = null;
+          if (sameModelSnaps.length >= 2) {
+            diff = await rpc.call<ModelDriftDiff>("dax_diff_snapshots", {
+              beforeId: sameModelSnaps[1].id,
+              afterId: sameModelSnaps[0].id,
+            });
+          }
+          showDriftSnapshotsPanel(snap.model_name, sameModelSnaps, diff);
+          return;
+        }
+        const snaps = await rpc.call<ModelDriftSnapshot[]>("dax_list_snapshots", {});
+        const targetModel = snaps[0]?.model_name || "";
+        const sameModelSnaps = targetModel
+          ? snaps.filter((s) => s.model_name.toLowerCase() === targetModel.toLowerCase())
+          : snaps;
+        let diff: ModelDriftDiff | null = null;
+        if (sameModelSnaps.length >= 2) {
+          diff = await rpc.call<ModelDriftDiff>("dax_diff_snapshots", {
+            beforeId: sameModelSnaps[1].id,
+            afterId: sameModelSnaps[0].id,
+          });
+        }
+        showDriftSnapshotsPanel(targetModel || "All Models", sameModelSnaps, diff);
+      } catch (err) {
+        vscode.window.showErrorMessage(`Drift Snapshots failed: ${String(err)}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("streamline.ciGate", async (arg?: vscode.Uri) => {
+      let tmdlPath = arg && "fsPath" in arg ? arg.fsPath : "";
+      if (!tmdlPath) {
+        const uris = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          title: "Select PBIP or .SemanticModel TMDL folder for CI Gate",
+        });
+        if (!uris || uris.length === 0) return;
+        tmdlPath = uris[0].fsPath;
+      }
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Running Streamline CI PR Impact & Quality Gate..." },
+        async () => {
+          try {
+            const report = await rpc.call<CiGateReport>("dax_ci_gate", {
+              tmdlPath,
+              config: { max_bpa_errors: 0, min_health_score: 70 },
+            });
+            showCiGatePanel(report);
+          } catch (err) {
+            vscode.window.showErrorMessage(`CI Gate failed: ${String(err)}`);
           }
         }
       );
@@ -2752,12 +3127,34 @@ export function activate(context: vscode.ExtensionContext): void {
           return wrapText(JSON.stringify(compact, null, 2));
         },
       }),
+      lmAny.registerTool("streamline_er_lineage", {
+        invoke: async ({ input }) => {
+          const conn = await findConn(String(input.connection || ""));
+          if (conn.engine === "power_bi") {
+            throw new Error(
+              `Connection '${conn.name}' uses engine 'power_bi'. Use streamline_dax_e2e_lineage for Power BI semantic models.`
+            );
+          }
+          const graph = await rpc.call<ErGraph>("er_lineage", {
+            profile: conn,
+            database: input.database ? String(input.database) : conn.database || "",
+            focusObject: input.focus_object ? String(input.focus_object) : null,
+            schemaFilter: input.schema_filter ? String(input.schema_filter) : null,
+            maxObjects: typeof input.max_objects === "number" ? input.max_objects : 40,
+          });
+          return wrapText(JSON.stringify(graph, null, 2));
+        },
+      }),
       lmAny.registerTool("streamline_dax_e2e_lineage", {
         invoke: async ({ input }) => {
           const params: Record<string, unknown> = {
             focusNode: input.focus ? String(input.focus) : null,
             reportPath: input.report_path ? String(input.report_path) : null,
             sqlMaxObjects: 80,
+            includeLiveReports: Boolean(input.include_live_reports),
+            includeUpstreamCode: Boolean(input.include_upstream_code),
+            forceRefreshCache: Boolean(input.force_refresh_cache),
+            repoPath: input.repo_path ? String(input.repo_path) : null,
           };
           if (input.tmdl_path) {
             params.tmdlPath = String(input.tmdl_path);
@@ -2799,7 +3196,7 @@ export function activate(context: vscode.ExtensionContext): void {
             });
           }
           if (Array.isArray(input.sql_sources)) {
-            for (const item of input.sql_sources.slice(0, 8)) {
+            for (const item of input.sql_sources.slice(0, 16)) {
               if (item && typeof item === "object" && "connection" in item) {
                 const sc = await findConn(String((item as Record<string, unknown>).connection || ""));
                 if (sc.engine !== "power_bi") {
@@ -2835,6 +3232,26 @@ export function activate(context: vscode.ExtensionContext): void {
             truncated: graph.nodes.length > 150 || graph.edges.length > 300,
           };
           return wrapText(JSON.stringify(compact, null, 2));
+        },
+      }),
+      lmAny.registerTool("streamline_ci_gate", {
+        invoke: async ({ input }) => {
+          const report = await rpc.call<CiGateReport>("dax_ci_gate", {
+            tmdlPath: String(input.tmdl_path || ""),
+            reportPath: input.report_path ? String(input.report_path) : null,
+            repoPath: input.repo_path ? String(input.repo_path) : null,
+            beforeVpax: input.before_vpax ? String(input.before_vpax) : null,
+            afterVpax: input.after_vpax ? String(input.after_vpax) : null,
+            focusNode: input.focus ? String(input.focus) : null,
+            config: {
+              max_bpa_errors: typeof input.max_bpa_errors === "number" ? input.max_bpa_errors : 0,
+              max_bpa_warnings: typeof input.max_bpa_warnings === "number" ? input.max_bpa_warnings : 25,
+              min_health_score: typeof input.min_health_score === "number" ? input.min_health_score : 70,
+              max_size_growth_pct: typeof input.max_size_growth_pct === "number" ? input.max_size_growth_pct : 25.0,
+              fail_on_unused_measures: Boolean(input.fail_on_unused_measures),
+            },
+          });
+          return wrapText(JSON.stringify(report, null, 2));
         },
       })
     );

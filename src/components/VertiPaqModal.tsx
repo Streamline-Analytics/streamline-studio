@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Copy, Download, FileSpreadsheet, FolderOpen, GitCompare, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
-import { ConnectionProfile, VertiPaqReport, VpaxDiffReport } from "../types";
+import { AlertTriangle, Camera, Copy, Download, FileSpreadsheet, FolderOpen, GitCompare, History, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
+import { ConnectionProfile, ModelDriftDiff, ModelDriftSnapshot, VertiPaqReport, VpaxDiffReport } from "../types";
 
 interface Props {
   profile?: ConnectionProfile | null;
@@ -28,9 +28,14 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importedFile, setImportedFile] = useState<string | null>(initialVpaxPath ?? null);
-  const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics" | "diff">("tables");
+  const [tab, setTab] = useState<"tables" | "columns" | "relationships" | "diagnostics" | "diff" | "snapshots">("tables");
   const [diffReport, setDiffReport] = useState<VpaxDiffReport | null>(null);
   const [baselineLabel, setBaselineLabel] = useState<string | null>(null);
+  const [snapshots, setSnapshots] = useState<ModelDriftSnapshot[]>([]);
+  const [snapBeforeId, setSnapBeforeId] = useState<string>("");
+  const [snapAfterId, setSnapAfterId] = useState<string>("");
+  const [driftDiff, setDriftDiff] = useState<ModelDriftDiff | null>(null);
+  const [snapBusy, setSnapBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -103,6 +108,63 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
       if (mountedRef.current && seq === reqSeqRef.current) {
         setLoading(false);
       }
+    }
+  };
+
+  const loadSnapshotsList = async () => {
+    try {
+      const targetModel = (report?.summary.model_name || database || "").trim();
+      const rawList = await invoke<ModelDriftSnapshot[]>("dax_list_snapshots", {
+        modelFilter: targetModel || null,
+      });
+      if (!mountedRef.current) return;
+      const list = targetModel
+        ? rawList.filter((s) => s.model_name.toLowerCase() === targetModel.toLowerCase())
+        : rawList;
+      setSnapshots(list);
+      if (list.length >= 2) {
+        setSnapAfterId((cur) => cur || list[0].id);
+        setSnapBeforeId((cur) => cur || list[1].id);
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+
+  const handleCaptureSnapshot = async () => {
+    if (!profile) return;
+    setSnapBusy(true);
+    try {
+      const snap = await invoke<ModelDriftSnapshot>("dax_save_snapshot", {
+        profile,
+        database: database || profile.database || null,
+        tmdlPath: null,
+      });
+      if (!mountedRef.current) return;
+      onToast(`Saved Model Drift Snapshot (${snap.id}).`);
+      await loadSnapshotsList();
+      setTab("snapshots");
+    } catch (e) {
+      onToast(`Snapshot failed: ${String(e)}`);
+    } finally {
+      if (mountedRef.current) setSnapBusy(false);
+    }
+  };
+
+  const handleDiffSnapshots = async () => {
+    if (!snapBeforeId || !snapAfterId) return;
+    setSnapBusy(true);
+    try {
+      const diff = await invoke<ModelDriftDiff>("dax_diff_snapshots", {
+        beforeId: snapBeforeId,
+        afterId: snapAfterId,
+      });
+      if (!mountedRef.current) return;
+      setDriftDiff(diff);
+    } catch (e) {
+      onToast(`Drift comparison failed: ${String(e)}`);
+    } finally {
+      if (mountedRef.current) setSnapBusy(false);
     }
   };
 
@@ -248,6 +310,28 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
               `Column\t${safeTsvCell(`'${c.table_name}'[${c.column_name}]`)}\t${safeTsvCell(c.status)}\t${c.before_bytes}\t${c.after_bytes}\t${c.bytes_delta}\t${safeTsvCell(c.encoding_changed ? `${c.before_encoding}->${c.after_encoding}` : c.after_encoding)}`
           ),
       ];
+    } else if (tab === "snapshots") {
+      if (driftDiff) {
+        lines = [
+          "Kind\tTable\tObject\tStatus\tDetail",
+          ...driftDiff.table_drifts.map(
+            (t) =>
+              `Table\t${safeTsvCell(t.table_name)}\t${safeTsvCell(t.table_name)}\t${safeTsvCell(t.status)}\t${t.bytes_delta} bytes / ${t.rows_delta} rows`
+          ),
+          ...driftDiff.schema_drifts.map(
+            (s) =>
+              `${safeTsvCell(s.object_type)}\t${safeTsvCell(s.table_name)}\t${safeTsvCell(s.name)}\t${safeTsvCell(s.status)}\t${safeTsvCell(s.detail)}`
+          ),
+        ];
+      } else {
+        lines = [
+          "SnapshotID\tModel\tCapturedUTC\tSizeBytes\tTables\tMeasures\tRIViolations\tBPAScore",
+          ...snapshots.map(
+            (s) =>
+              `${safeTsvCell(s.id)}\t${safeTsvCell(s.model_name)}\t${safeTsvCell(s.captured_at_utc)}\t${s.total_size_bytes}\t${s.table_count}\t${s.measure_count}\t${s.ri_violations}\t${s.bpa_health_score ?? ""}`
+          ),
+        ];
+      }
     } else {
       lines = [
         "Severity\tCategory\tObject\tMessage\tRecommendation",
@@ -453,9 +537,19 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
               <Copy size={13} /> Copy TSV
             </button>
             {profile && !importedFile && (
-              <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
-                <Download size={13} /> Export .vpax
-              </button>
+              <>
+                <button
+                  className="btn"
+                  onClick={() => void handleCaptureSnapshot()}
+                  disabled={loading || snapBusy}
+                  title="Capture a lightweight timestamped Model Memory & Schema Drift Snapshot"
+                >
+                  <Camera size={13} /> Save Snapshot
+                </button>
+                <button className="btn btn-primary" onClick={() => void handleExportVpax()} disabled={loading}>
+                  <Download size={13} /> Export .vpax
+                </button>
+              </>
             )}
             <button
               className="btn btn-ghost"
@@ -578,6 +672,16 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                   {t === "diagnostics" && `Diagnostics (${filteredDiagnostics.length})`}
                 </button>
               ))}
+              <button
+                className={`output-tab ${tab === "snapshots" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("snapshots");
+                  void loadSnapshotsList();
+                }}
+              >
+                <History size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
+                Drift Snapshots {snapshots.length > 0 ? `(${snapshots.length})` : ""}
+              </button>
               {diffReport && (
                 <button
                   className={`output-tab ${tab === "diff" ? "active" : ""}`}
@@ -997,6 +1101,164 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                         </tbody>
                       </table>
                     </div>
+                  )}
+                </div>
+              )}
+
+              {tab === "snapshots" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: 4 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <select
+                      className="select-input"
+                      style={{ minWidth: 220 }}
+                      value={snapBeforeId}
+                      onChange={(e) => setSnapBeforeId(e.target.value)}
+                    >
+                      <option value="">Baseline Snapshot...</option>
+                      {snapshots.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.captured_at_utc.slice(0, 19).replace("T", " ")} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
+                        </option>
+                      ))}
+                    </select>
+                    <span style={{ color: "var(--text-muted)", fontWeight: 700 }}>→</span>
+                    <select
+                      className="select-input"
+                      style={{ minWidth: 220 }}
+                      value={snapAfterId}
+                      onChange={(e) => setSnapAfterId(e.target.value)}
+                    >
+                      <option value="">Target Snapshot...</option>
+                      {snapshots.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.captured_at_utc.slice(0, 19).replace("T", " ")} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!snapBeforeId || !snapAfterId || snapBusy}
+                      onClick={() => void handleDiffSnapshots()}
+                    >
+                      <GitCompare size={12} /> Compare Drift
+                    </button>
+                  </div>
+
+                  {snapshots.length === 0 ? (
+                    <div style={{ padding: 24, textAlign: "center", color: "var(--text-secondary)", fontSize: 12.5 }}>
+                      No snapshots saved yet for this model. Click <strong>Save Snapshot</strong> above to capture a baseline for tracking memory growth and schema/DAX drift over time.
+                    </div>
+                  ) : driftDiff ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
+                        <span className="badge">
+                          Size Delta: {driftDiff.size_delta_bytes >= 0 ? "+" : "-"}
+                          {fmtMb(Math.abs(driftDiff.size_delta_bytes))} ({driftDiff.size_delta_pct >= 0 ? "+" : ""}
+                          {driftDiff.size_delta_pct.toFixed(1)}%)
+                        </span>
+                        {driftDiff.bpa_score_delta !== null && (
+                          <span className="badge">
+                            BPA Delta: {driftDiff.bpa_score_delta >= 0 ? "+" : ""}
+                            {driftDiff.bpa_score_delta}
+                          </span>
+                        )}
+                        <span className="badge">Table Changes: {driftDiff.table_drifts.length}</span>
+                        <span className="badge">Schema / DAX Changes: {driftDiff.schema_drifts.length}</span>
+                      </div>
+                      {driftDiff.table_drifts.length > 0 && (
+                        <table className="data-grid" style={{ width: "100%" }}>
+                          <thead>
+                            <tr>
+                              <th>Table</th>
+                              <th>Status</th>
+                              <th>Before Size</th>
+                              <th>After Size</th>
+                              <th>Size Delta</th>
+                              <th>Before Rows</th>
+                              <th>After Rows</th>
+                              <th>Rows Delta</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {driftDiff.table_drifts.map((t, i) => (
+                              <tr key={`${t.table_name}-${i}`}>
+                                <td style={{ fontFamily: "var(--font-mono)" }}>{t.table_name}</td>
+                                <td>{t.status}</td>
+                                <td>{fmtMb(t.before_bytes)}</td>
+                                <td>{fmtMb(t.after_bytes)}</td>
+                                <td
+                                  style={{
+                                    color:
+                                      t.bytes_delta > 0
+                                        ? "var(--accent-red)"
+                                        : t.bytes_delta < 0
+                                        ? "var(--accent-green)"
+                                        : "var(--text-secondary)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {t.bytes_delta >= 0 ? "+" : "-"}
+                                  {fmtMb(Math.abs(t.bytes_delta))}
+                                </td>
+                                <td>{t.before_rows.toLocaleString()}</td>
+                                <td>{t.after_rows.toLocaleString()}</td>
+                                <td>
+                                  {t.rows_delta >= 0 ? "+" : ""}
+                                  {t.rows_delta.toLocaleString()}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                      {driftDiff.schema_drifts.length > 0 && (
+                        <table className="data-grid" style={{ width: "100%" }}>
+                          <thead>
+                            <tr>
+                              <th>Type</th>
+                              <th>Table</th>
+                              <th>Name</th>
+                              <th>Status</th>
+                              <th>Detail</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {driftDiff.schema_drifts.map((d, i) => (
+                              <tr key={i}>
+                                <td>{d.object_type}</td>
+                                <td>{d.table_name}</td>
+                                <td style={{ fontFamily: "var(--font-mono)" }}>{d.name}</td>
+                                <td>{d.status}</td>
+                                <td>{d.detail}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  ) : (
+                    <table className="data-grid" style={{ width: "100%" }}>
+                      <thead>
+                        <tr>
+                          <th>Captured (UTC)</th>
+                          <th>Model</th>
+                          <th>Size</th>
+                          <th>Tables / Cols / Measures</th>
+                          <th>BPA Health</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {snapshots.map((s) => (
+                          <tr key={s.id}>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{s.captured_at_utc.slice(0, 19).replace("T", " ")}</td>
+                            <td>{s.model_name}</td>
+                            <td>{fmtMb(s.total_size_bytes)}</td>
+                            <td>{s.table_count} / {s.column_count} / {s.measure_count}</td>
+                            <td>{s.bpa_health_score !== null ? `${s.bpa_health_score}/100` : "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   )}
                 </div>
               )}

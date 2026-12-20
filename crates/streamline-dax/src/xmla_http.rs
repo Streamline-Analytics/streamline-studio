@@ -387,6 +387,16 @@ impl XmlaHttpClient {
         ))
     }
 
+    /// Execute a write-gated TMSL `createOrReplace` JSON command over XMLA-over-HTTPS (v1.0.0 Authoring Lite).
+    pub async fn execute_tmsl_json(&mut self, tmsl_json: &str) -> Result<(), String> {
+        let trimmed = tmsl_json.trim();
+        if !trimmed.starts_with('{') {
+            return Err("TMSL payload must be a JSON object.".to_string());
+        }
+        self.execute_statement(trimmed, 10).await?;
+        Ok(())
+    }
+
     /// List catalogs (Semantic Models) via `DBSCHEMA_CATALOGS`.
     pub async fn list_catalogs(&mut self) -> Result<Vec<String>, String> {
         let sets = self.discover("DBSCHEMA_CATALOGS", "", 1000).await?;

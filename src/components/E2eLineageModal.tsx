@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Workflow,
   Copy,
@@ -20,8 +20,13 @@ import {
   ChevronDown,
   Maximize,
   Minimize2,
+  Download,
+  GitBranch,
+  LayoutGrid,
+  Pencil,
+  Trash2,
 } from "lucide-react";
-import { ConnectionProfile, E2eLineageGraph, E2eLineageNode } from "../types";
+import { ConnectionProfile, E2eLineageGraph, E2eLineageNode, ReportPageLayout, ReportVisualWireframeItem } from "../types";
 import { useResizableModal } from "../hooks/useResizableModal";
 import { useCanvasPanZoom } from "../hooks/useCanvasPanZoom";
 
@@ -45,6 +50,15 @@ interface Props {
     isDax: boolean,
     opts?: { conn?: ConnectionProfile | null; database?: string; autoRun?: boolean }
   ) => void;
+  onEditMeasure?: (opts: {
+    profile: ConnectionProfile | null;
+    database: string;
+    tmdlPath: string | null;
+    tableName: string;
+    measureName: string;
+    expression: string;
+    description: string;
+  }) => void;
   onToast: (msg: string) => void;
   onClose: () => void;
 }
@@ -55,33 +69,41 @@ interface PositionedE2eNode {
   y: number;
   w: number;
   h: number;
+  collapsedCount?: number;
 }
 
 interface StageBand {
+  key: string;
   stage: string;
   label: string;
   x: number;
   width: number;
+  count: number;
+  collapsed: boolean;
 }
 
 const STAGE_ORDER = [
+  "source_system",
+  "upstream_code",
   "sql_table",
   "sql_view",
   "upstream_model",
   "pbi_table",
   "dax_measure",
-  "report_visual",
   "report_page",
+  "report_visual",
 ] as const;
 
 const STAGE_META: Record<string, { title: string; short: string; accent: string }> = {
-  sql_table: { title: "SOURCES & TABLES", short: "Source / Table", accent: "var(--accent-sql)" },
+  source_system: { title: "SOURCE SYSTEMS", short: "Source System", accent: "#0284c7" },
+  upstream_code: { title: "NOTEBOOKS / PIPELINES / PROCS", short: "Notebook / Proc", accent: "#ea580c" },
+  sql_table: { title: "TABLES & LAKEHOUSES", short: "Table / Source", accent: "var(--accent-sql)" },
   sql_view: { title: "SQL VIEWS", short: "SQL View", accent: "var(--accent-fabric)" },
-  upstream_model: { title: "MODELS / DATAFLOWS / SHEETS", short: "Upstream Layer", accent: "#f59e0b" },
+  upstream_model: { title: "MODELS / DATAFLOWS / SHEETS", short: "Upstream Layer", accent: "#d97706" },
   pbi_table: { title: "MODEL TABLES", short: "Model Table", accent: "var(--accent-power_bi)" },
   dax_measure: { title: "DAX MEASURES", short: "DAX Measure", accent: "var(--accent-green)" },
-  report_visual: { title: "REPORT VISUALS", short: "Visual", accent: "#a855f7" },
-  report_page: { title: "REPORT PAGES", short: "Report Page", accent: "#ec4899" },
+  report_page: { title: "REPORT PAGES", short: "Report Page", accent: "#db2777" },
+  report_visual: { title: "REPORT VISUALS", short: "Report Visual", accent: "#7c3aed" },
 };
 
 function truncate(s: string, max = 24): string {
@@ -208,6 +230,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   initialTmdlPath = null,
   initialFocusNode = null,
   onOpenCode,
+  onEditMeasure,
   onToast,
   onClose,
 }) => {
@@ -247,6 +270,13 @@ export const E2eLineageModal: React.FC<Props> = ({
 
   const [tmdlPath, setTmdlPath] = useState<string | null>(initialTmdlPath);
   const [reportPath, setReportPath] = useState<string | null>(null);
+  const [repoPath, setRepoPath] = useState<string | null>(null);
+  const [includeLiveReports, setIncludeLiveReports] = useState<boolean>(false);
+  const [includeUpstreamCode, setIncludeUpstreamCode] = useState<boolean>(false);
+  const [collapsedStages, setCollapsedStages] = useState<Set<string>>(() => new Set());
+  const [showUnusedAudit, setShowUnusedAudit] = useState<boolean>(false);
+  const [unusedFilter, setUnusedFilter] = useState<string>("");
+  const [viewport, setViewport] = useState({ left: 0, top: 0, width: 1400, height: 800 });
   const [focusNode, setFocusNode] = useState<string>(initialFocusNode || "");
   const [focusSearch, setFocusSearch] = useState<string>("");
   const [focusOpen, setFocusOpen] = useState<boolean>(false);
@@ -255,9 +285,15 @@ export const E2eLineageModal: React.FC<Props> = ({
 
   const [graph, setGraph] = useState<E2eLineageGraph | null>(null);
   const [loading, setLoading] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [hasPendingChanges, setHasPendingChanges] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [outOfFocusVisual, setOutOfFocusVisual] = useState<{
+    pageName: string;
+    reportName: string;
+    visual: ReportVisualWireframeItem;
+  } | null>(null);
   const { modalRef, maximized, toggleMaximize, onHeaderMouseDown, startResize, modalStyle, headerChromeStyle } =
     useResizableModal({
       defaultWidth: 1440,
@@ -306,8 +342,34 @@ export const E2eLineageModal: React.FC<Props> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      invoke("cancel_e2e_trace").catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [loading]);
+
+  const cancelTrace = async () => {
+    reqSeqRef.current++;
+    try {
+      await invoke("cancel_e2e_trace");
+    } catch {
+      // ignore if already finished
+    }
+    setLoading(false);
+    setError(null);
+    onToast("Trace cancelled");
+  };
 
   useEffect(() => {
     if (!focusOpen) return;
@@ -447,24 +509,31 @@ export const E2eLineageModal: React.FC<Props> = ({
   const runTrace = async (opts?: {
     overrideTmdl?: string | null;
     overrideReport?: string | null;
+    overrideRepo?: string | null;
     overrideFocus?: string;
     overrideSqlSources?: SqlSourceItem[];
     overridePbiConn?: ConnectionProfile | null;
     overridePbiDb?: string;
+    overrideLiveReports?: boolean;
+    overrideUpstreamCode?: boolean;
+    forceRefreshCache?: boolean;
   }) => {
     const effTmdl = opts && "overrideTmdl" in opts ? opts.overrideTmdl : tmdlPath;
     const effReport = opts && "overrideReport" in opts ? opts.overrideReport : reportPath;
+    const effRepo = opts && "overrideRepo" in opts ? opts.overrideRepo : repoPath;
     const effFocus = opts && "overrideFocus" in opts ? opts.overrideFocus ?? "" : focusNode;
     const effSources = opts && "overrideSqlSources" in opts ? opts.overrideSqlSources ?? [] : sqlSources;
     const effPbiConn = opts && "overridePbiConn" in opts ? opts.overridePbiConn : selectedPbiConn;
     const effPbiDb = opts && "overridePbiDb" in opts ? opts.overridePbiDb ?? "" : pbiDb;
+    const effLiveReports = opts && "overrideLiveReports" in opts ? !!opts.overrideLiveReports : includeLiveReports;
+    const effUpstreamCode = opts && "overrideUpstreamCode" in opts ? !!opts.overrideUpstreamCode : includeUpstreamCode;
     const effMultiPbi =
       !effTmdl && !(opts && "overridePbiConn" in opts) && isMultiPbiWs
         ? selectedPbiGroupConns
         : [];
 
-    if (!effTmdl && !effPbiConn && effMultiPbi.length === 0 && effSources.length === 0) {
-      setError("Attach at least one SQL workspace, pick a Power BI Semantic Model / Workspace group, or open a local PBIP / .SemanticModel folder to trace.");
+    if (!effTmdl && !effPbiConn && effMultiPbi.length === 0 && effSources.length === 0 && !effRepo) {
+      setError("Attach at least one SQL workspace, pick a Power BI Semantic Model / Workspace group, attach a local code repo, or open a local PBIP / .SemanticModel folder to trace.");
       return;
     }
 
@@ -484,9 +553,14 @@ export const E2eLineageModal: React.FC<Props> = ({
         sqlSources: effSources.map((s) => ({ profile: s.profile, database: s.database })),
         sqlMaxObjects: 80,
         focusNode: effFocus.trim() ? effFocus.trim() : null,
+        includeLiveReports: effLiveReports,
+        includeUpstreamCode: effUpstreamCode,
+        forceRefreshCache: !!opts?.forceRefreshCache,
+        repoPath: effRepo || null,
       });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setGraph(g);
+      setOutOfFocusVisual(null);
       setHasPendingChanges(false);
       if (!effFocus.trim()) {
         setAllNodeChoices(
@@ -554,44 +628,98 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
   };
 
-  const handleBrowseReport = async () => {
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: "Select Power BI .Report Folder (PBIR or classic report.json)",
-    });
+  const handleBrowseReport = async (pickPbix = false) => {
+    const picked = await open(
+      pickPbix
+        ? {
+            directory: false,
+            multiple: false,
+            filters: [{ name: "Power BI Report (.pbix)", extensions: ["pbix"] }],
+            title: "Select Power BI .pbix File",
+          }
+        : {
+            directory: true,
+            multiple: false,
+            title: "Select Power BI .Report Folder (PBIR or classic report.json)",
+          }
+    );
     if (typeof picked === "string" && picked.trim()) {
       setReportPath(picked);
       if (graph) setHasPendingChanges(true);
     }
   };
 
-  // Stage-aligned multi-hop SVG layout
+  const handleBrowseRepo = async () => {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "Select Local Git Repo Folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts)",
+    });
+    if (typeof picked === "string" && picked.trim()) {
+      setRepoPath(picked);
+      if (graph) setHasPendingChanges(true);
+    }
+  };
+
+  const handleExportHtmlPack = async () => {
+    if (!graph) return;
+    try {
+      const slugName = (graph.model_name || "lineage")
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .slice(0, 48);
+      const outPath = await save({
+        defaultPath: `${slugName}_lineage_pack.html`,
+        filters: [{ name: "Interactive HTML Lineage Pack", extensions: ["html"] }],
+        title: "Save Shareable Offline Interactive HTML Lineage & Audit Pack",
+      });
+      if (!outPath) return;
+      const bytes = await invoke<number>("dax_export_e2e_html_pack", {
+        graph,
+        outputPath: outPath,
+      });
+      onToast(`Saved Offline Interactive HTML Lineage Pack (${Math.round(bytes / 1024)} KB).`);
+    } catch (e) {
+      onToast(`HTML export failed: ${String(e)}`);
+    }
+  };
+
+  const toggleStageCollapse = (stage: string) => {
+    setCollapsedStages((prev) => {
+      const next = new Set(prev);
+      if (next.has(stage)) next.delete(stage);
+      else next.add(stage);
+      return next;
+    });
+  };
+
+  // Stage-aligned multi-hop SVG layout with Stage Collapsing (60fps on 500+ nodes!)
   const layout = useMemo(() => {
     if (!graph || graph.nodes.length === 0) {
       return {
         nodes: [] as PositionedE2eNode[],
         bands: [] as StageBand[],
+        collapsedStageMap: new Map<string, string>(),
         width: 900,
         height: 440,
       };
     }
 
-    const nodeW = 196;
-    const nodeH = 54;
-    const colGap = 240;
-    const rowGap = 70;
+    const nodeW = 204;
+    const nodeH = 60;
+    const colGap = 248;
+    const rowGap = 74;
     const padX = 24;
-    const headerH = 42;
+    const headerH = 44;
     const padY = 18;
 
     const visibleIds = new Set(graph.nodes.map((n) => n.id));
+    const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
     const predsByStage = new Map<string, string[]>();
     for (const e of graph.edges) {
       if (!visibleIds.has(e.from_id) || !visibleIds.has(e.to_id) || e.from_id === e.to_id) continue;
-      if (e.edge_type === "sql_fk") continue;
-      const a = graph.nodes.find((n) => n.id === e.from_id);
-      const b = graph.nodes.find((n) => n.id === e.to_id);
+      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
+      const a = nodeById.get(e.from_id);
+      const b = nodeById.get(e.to_id);
       if (a && b && a.stage === b.stage) {
         const arr = predsByStage.get(b.id) ?? [];
         if (!arr.includes(a.id)) arr.push(a.id);
@@ -601,12 +729,289 @@ export const E2eLineageModal: React.FC<Props> = ({
 
     const positioned: PositionedE2eNode[] = [];
     const bands: StageBand[] = [];
+    const collapsedStageMap = new Map<string, string>();
     let globalColIdx = 0;
     let maxRows = 1;
 
+    // Helper to extract database/lakehouse label from sql_table subtitles:
+    // - Single DB covering >= 90% of the lane -> returns that DB name (e.g. "Bronze" or "SilverLakehouse")
+    // - Mixed DBs including Bronze -> returns "BRONZE / SOURCE" so Bronze isn't hidden under a Silver header
+    // - Mixed non-Bronze DBs -> returns null (falls back to "UPSTREAM / INPUT TABLES" or "TABLES · HOP N")
+    const inferDbLabel = (list: E2eLineageNode[]): string | null => {
+      const counts = new Map<string, number>();
+      for (const n of list) {
+        const parts = (n.subtitle || "").split("·").map((p) => p.trim()).filter(Boolean);
+        const cand = parts.length >= 2 ? parts[1] : "";
+        const dbName = cand.split(".")[0]?.trim() ?? "";
+        if (dbName && !/^(upstream|downstream|focus|model|table|view)$/i.test(dbName)) {
+          counts.set(dbName, (counts.get(dbName) ?? 0) + 1);
+        }
+      }
+      if (counts.size === 0) return null;
+      let best: string | null = null;
+      let bestCnt = 0;
+      for (const [db, cnt] of counts.entries()) {
+        if (cnt > bestCnt) {
+          best = db;
+          bestCnt = cnt;
+        }
+      }
+      if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) {
+        return best;
+      }
+      const hasBronze = Array.from(counts.keys()).some((k) => /bronze|raw|landing/i.test(k));
+      if (hasBronze) {
+        return "BRONZE / SOURCE";
+      }
+      return null;
+    };
+
+    const sortLaneNodes = (list: E2eLineageNode[]) => {
+      list.sort((a, b) => {
+        const fa = a.role === "focus" ? -1 : 0;
+        const fb = b.role === "focus" ? -1 : 0;
+        if (fa !== fb) return fa - fb;
+        const da = b.upstream_count + b.downstream_count - (a.upstream_count + a.downstream_count);
+        if (da !== 0) return da;
+        return a.label.localeCompare(b.label);
+      });
+    };
+
+    const emitSingleBand = (bandKey: string, stage: string, label: string, list: E2eLineageNode[]) => {
+      if (list.length === 0) return;
+      if (collapsedStages.has(bandKey)) {
+        const synId = `__collapsed__:${bandKey}`;
+        for (const sn of list) collapsedStageMap.set(sn.id, synId);
+        const synNode: E2eLineageNode = {
+          id: synId,
+          stage,
+          label: `${list.length} ${STAGE_META[stage]?.short ?? stage}(s)`,
+          subtitle: "Collapsed lane · Click to expand",
+          engine: list[0]?.engine ?? "sql",
+          role: "model",
+          depth: 0,
+          upstream_count: list.reduce((a, b) => a + b.upstream_count, 0),
+          downstream_count: list.reduce((a, b) => a + b.downstream_count, 0),
+          detail_code: "",
+          metadata: [],
+        };
+        positioned.push({
+          node: synNode,
+          x: padX + globalColIdx * colGap,
+          y: headerH + padY,
+          w: nodeW,
+          h: nodeH,
+          collapsedCount: list.length,
+        });
+        bands.push({
+          key: bandKey,
+          stage,
+          label,
+          x: padX + globalColIdx * colGap - 12,
+          width: nodeW + 24,
+          count: list.length,
+          collapsed: true,
+        });
+        globalColIdx++;
+        return;
+      }
+
+      sortLaneNodes(list);
+      maxRows = Math.max(maxRows, list.length);
+      list.forEach((node, rowIdx) => {
+        positioned.push({
+          node,
+          x: padX + globalColIdx * colGap,
+          y: headerH + padY + rowIdx * rowGap,
+          w: nodeW,
+          h: nodeH,
+        });
+      });
+      bands.push({
+        key: bandKey,
+        stage,
+        label,
+        x: padX + globalColIdx * colGap - 12,
+        width: nodeW + 24,
+        count: list.length,
+        collapsed: false,
+      });
+      globalColIdx++;
+    };
+
+    // 1. Source Systems swim lane (always leftmost if present)
+    const sourceSystemNodes = graph.nodes.filter((n) => n.stage === "source_system");
+    if (sourceSystemNodes.length > 0) {
+      emitSingleBand("source_system", "source_system", STAGE_META.source_system.title, [...sourceSystemNodes]);
+    }
+
+    // 2. Medallion Ingestion Zone (Notebooks/Pipelines/Procs <-> Tables/Lakehouses):
+    //    Give EVERY hop its own dedicated left-to-right swim lane (e.g. Bronze Notebook -> Bronze Tables -> Silver Notebook -> Silver Tables)!
+    const medallionNodes = graph.nodes.filter((n) => n.stage === "upstream_code" || n.stage === "sql_table");
+    if (medallionNodes.length > 0) {
+      const medIds = new Set(medallionNodes.map((n) => n.id));
+      const medPreds = new Map<string, string[]>();
+      const medSuccs = new Map<string, string[]>();
+      const medHasOut = new Set<string>();
+      const pairSet = new Set<string>();
+      for (const e of graph.edges) {
+        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
+        if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
+        pairSet.add(`${e.from_id}->${e.to_id}`);
+      }
+      for (const e of graph.edges) {
+        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
+        if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
+        // Skip direct 2-cycles so layout always terminates cleanly
+        if (pairSet.has(`${e.to_id}->${e.from_id}`)) continue;
+        const pArr = medPreds.get(e.to_id) ?? [];
+        if (!pArr.includes(e.from_id)) pArr.push(e.from_id);
+        medPreds.set(e.to_id, pArr);
+        const sArr = medSuccs.get(e.from_id) ?? [];
+        if (!sArr.includes(e.to_id)) sArr.push(e.to_id);
+        medSuccs.set(e.from_id, sArr);
+        medHasOut.add(e.from_id);
+      }
+
+      // Pass 1: ASAP longest-path topological rank
+      const hop = new Map<string, number>();
+      for (const n of medallionNodes) hop.set(n.id, 0);
+      const maxPasses = Math.min(medallionNodes.length, 14);
+      for (let p = 0; p < maxPasses; p++) {
+        let changed = false;
+        for (const n of medallionNodes) {
+          const ps = medPreds.get(n.id);
+          if (!ps) continue;
+          let best = hop.get(n.id) ?? 0;
+          for (const pid of ps) {
+            const pr = hop.get(pid) ?? 0;
+            if (pr + 1 > best) best = Math.min(13, pr + 1);
+          }
+          if (best !== (hop.get(n.id) ?? 0)) {
+            hop.set(n.id, best);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+
+      // Pass 2: Snap terminal SQL tables (feeding SQL Views / Model) strictly right of all notebooks
+      let maxTableHop = 0;
+      let maxCodeHop = -1;
+      for (const n of medallionNodes) {
+        if (n.stage === "sql_table") {
+          maxTableHop = Math.max(maxTableHop, hop.get(n.id) ?? 0);
+        } else if (n.stage === "upstream_code") {
+          maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) ?? 0);
+        }
+      }
+      const terminalTableHop = Math.max(maxTableHop, maxCodeHop + 1);
+      for (const n of medallionNodes) {
+        if (n.stage === "sql_table" && !medHasOut.has(n.id)) {
+          hop.set(n.id, terminalTableHop);
+        } else if (n.stage === "upstream_code" && !medHasOut.has(n.id)) {
+          hop.set(n.id, Math.max(hop.get(n.id) ?? 0, terminalTableHop - 1));
+        }
+      }
+
+      // Pass 3: ALAP (As-Late-As-Possible) pull-right so isolated source tables & parallel branches
+      // align right next to the notebooks that consume them — shorter arrows & fewer empty columns!
+      for (let p = 0; p < maxPasses; p++) {
+        let changed = false;
+        for (const n of medallionNodes) {
+          const ss = medSuccs.get(n.id);
+          if (!ss || ss.length === 0) continue;
+          let minSucc = Infinity;
+          for (const sid of ss) {
+            const sr = hop.get(sid) ?? 0;
+            if (sr < minSucc) minSucc = sr;
+          }
+          const targetHop = minSucc - 1;
+          const curHop = hop.get(n.id) ?? 0;
+          if (targetHop > curHop && Number.isFinite(targetHop)) {
+            hop.set(n.id, targetHop);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+
+      const distinctHops = Array.from(new Set(medallionNodes.map((n) => hop.get(n.id) ?? 0))).sort((a, b) => a - b);
+      const rawLaneSpecs: { stage: "upstream_code" | "sql_table"; hopNum: number; nodes: E2eLineageNode[] }[] = [];
+      for (const h of distinctHops) {
+        const codes = medallionNodes.filter((n) => n.stage === "upstream_code" && (hop.get(n.id) ?? 0) === h);
+        const tables = medallionNodes.filter((n) => n.stage === "sql_table" && (hop.get(n.id) ?? 0) === h);
+        if (codes.length > 0) rawLaneSpecs.push({ stage: "upstream_code", hopNum: h, nodes: codes });
+        if (tables.length > 0) rawLaneSpecs.push({ stage: "sql_table", hopNum: h, nodes: tables });
+      }
+
+      // Pass 4: Compact consecutive same-stage lanes whenever ZERO edges run between them
+      const laneSpecs: { stage: "upstream_code" | "sql_table"; hopNum: number; nodes: E2eLineageNode[] }[] = [];
+      for (const lane of rawLaneSpecs) {
+        const prev = laneSpecs[laneSpecs.length - 1];
+        if (prev && prev.stage === lane.stage) {
+          const prevIds = new Set(prev.nodes.map((n) => n.id));
+          const hasEdgeBetween = lane.nodes.some((n) =>
+            (medPreds.get(n.id) ?? []).some((pid) => prevIds.has(pid))
+          );
+          if (!hasEdgeBetween) {
+            prev.nodes.push(...lane.nodes);
+            continue;
+          }
+        }
+        laneSpecs.push({ stage: lane.stage, hopNum: lane.hopNum, nodes: [...lane.nodes] });
+      }
+
+      const codeLaneCount = laneSpecs.filter((l) => l.stage === "upstream_code").length;
+      const tableLaneCount = laneSpecs.filter((l) => l.stage === "sql_table").length;
+      const usedTableLabels = new Set<string>();
+      let codeIdx = 0;
+      let tableIdx = 0;
+      for (const lane of laneSpecs) {
+        if (lane.stage === "upstream_code") {
+          codeIdx++;
+          const lbl =
+            codeLaneCount > 1
+              ? `NOTEBOOKS / PROCS · HOP ${codeIdx}`
+              : STAGE_META.upstream_code.title;
+          emitSingleBand(`upstream_code:hop${codeIdx}`, "upstream_code", lbl, lane.nodes);
+        } else {
+          tableIdx++;
+          const isLastTableLane = tableIdx === tableLaneCount;
+          const dbLbl = inferDbLabel(lane.nodes);
+          let lbl: string;
+          if (tableLaneCount > 1) {
+            if (dbLbl) {
+              const suffix = !isLastTableLane && dbLbl !== "BRONZE / SOURCE" ? "INPUTS" : "TABLES";
+              lbl = `${truncate(dbLbl.toUpperCase(), 20)} · ${suffix}`;
+            } else {
+              lbl = isLastTableLane ? "OUTPUT TABLES" : `UPSTREAM TABLES · HOP ${tableIdx}`;
+            }
+          } else {
+            lbl =
+              dbLbl && codeLaneCount > 0
+                ? `${truncate(dbLbl.toUpperCase(), 20)} · TABLES`
+                : STAGE_META.sql_table.title;
+          }
+          if (usedTableLabels.has(lbl)) {
+            lbl = `${lbl} (${tableIdx})`;
+          }
+          usedTableLabels.add(lbl);
+          emitSingleBand(`sql_table:hop${tableIdx}`, "sql_table", lbl, lane.nodes);
+        }
+      }
+    }
+
+    // 3. Downstream stages (SQL Views -> Model Tables -> DAX Measures -> Report Pages -> Report Visuals)
     for (const stage of STAGE_ORDER) {
+      if (stage === "source_system" || stage === "upstream_code" || stage === "sql_table") continue;
       const stageNodes = graph.nodes.filter((n) => n.stage === stage);
       if (stageNodes.length === 0) continue;
+
+      if (collapsedStages.has(stage)) {
+        emitSingleBand(stage, stage, STAGE_META[stage]?.title ?? stage.toUpperCase(), [...stageNodes]);
+        continue;
+      }
 
       const subRank = new Map<string, number>();
       for (const n of stageNodes) subRank.set(n.id, 0);
@@ -641,14 +1046,7 @@ export const E2eLineageModal: React.FC<Props> = ({
 
       for (const sk of subKeys) {
         const list = subBuckets.get(sk) ?? [];
-        list.sort((a, b) => {
-          const fa = a.role === "focus" ? -1 : 0;
-          const fb = b.role === "focus" ? -1 : 0;
-          if (fa !== fb) return fa - fb;
-          const da = b.upstream_count + b.downstream_count - (a.upstream_count + a.downstream_count);
-          if (da !== 0) return da;
-          return a.label.localeCompare(b.label);
-        });
+        sortLaneNodes(list);
         maxRows = Math.max(maxRows, list.length);
         list.forEach((node, rowIdx) => {
           positioned.push({
@@ -666,17 +1064,20 @@ export const E2eLineageModal: React.FC<Props> = ({
       const spanCols = subKeys.length;
       const bandW = (spanCols - 1) * colGap + nodeW + 24;
       bands.push({
+        key: stage,
         stage,
         label: STAGE_META[stage]?.title ?? stage.toUpperCase(),
         x: bandX,
         width: bandW,
+        count: stageNodes.length,
+        collapsed: false,
       });
     }
 
     const width = Math.max(880, padX * 2 + Math.max(0, globalColIdx - 1) * colGap + nodeW);
     const height = Math.max(440, headerH + padY * 2 + Math.max(0, maxRows - 1) * rowGap + nodeH);
-    return { nodes: positioned, bands, width, height };
-  }, [graph]);
+    return { nodes: positioned, bands, collapsedStageMap, width, height };
+  }, [graph, collapsedStages]);
 
   const {
     zoom,
@@ -719,6 +1120,34 @@ export const E2eLineageModal: React.FC<Props> = ({
     });
   }, [maximized, graph, layout.width, layout.nodes.length, setZoom]);
 
+  // Viewport culling tracker for smooth 60fps rendering on 500+ node graphs
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const syncVp = () => {
+      rafId = 0;
+      const z = Math.max(0.15, zoom);
+      setViewport({
+        left: el.scrollLeft / z,
+        top: el.scrollTop / z,
+        width: el.clientWidth / z,
+        height: el.clientHeight / z,
+      });
+    };
+    const onScroll = () => {
+      if (!rafId) rafId = requestAnimationFrame(syncVp);
+    };
+    syncVp();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [zoom, graph, maximized]);
+
   const posById = useMemo(() => {
     const m = new Map<string, PositionedE2eNode>();
     for (const pn of layout.nodes) m.set(pn.node.id, pn);
@@ -730,7 +1159,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     [graph, selectedNodeId]
   );
 
-  // Instant transitive Spotlight BFS: when a node is clicked, everything it does NOT touch falls away!
+  // Instant exact-chart Spotlight BFS: when a Measure is clicked, ONLY bound pages & exact bound charts glow!
   const spotlight = useMemo(() => {
     const empty = {
       active: false,
@@ -739,16 +1168,28 @@ export const E2eLineageModal: React.FC<Props> = ({
       touched: new Set<string>(),
     };
     if (!graph || !selectedNodeId) return empty;
-    if (!graph.nodes.some((n) => n.id === selectedNodeId)) return empty;
+    const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+    const focusObj = nodeMap.get(selectedNodeId);
+    if (!focusObj) return empty;
 
     const inAdj = new Map<string, string[]>();
     const outAdj = new Map<string, string[]>();
+    const directVisSrc = new Map<string, string[]>();
+    const visParentPage = new Map<string, string>();
     const fkNeighbors = new Set<string>();
     for (const e of graph.edges) {
       if (e.edge_type === "sql_fk") {
         if (e.from_id === selectedNodeId) fkNeighbors.add(e.to_id);
         if (e.to_id === selectedNodeId) fkNeighbors.add(e.from_id);
         continue;
+      }
+      if (e.edge_type === "visual_binding") {
+        const arr = directVisSrc.get(e.to_id) ?? [];
+        arr.push(e.from_id);
+        directVisSrc.set(e.to_id, arr);
+      }
+      if (e.edge_type === "page_contains") {
+        visParentPage.set(e.to_id, e.from_id);
       }
       const outs = outAdj.get(e.from_id) ?? [];
       outs.push(e.to_id);
@@ -762,6 +1203,18 @@ export const E2eLineageModal: React.FC<Props> = ({
     const qUp: string[] = [selectedNodeId];
     while (qUp.length > 0) {
       const cur = qUp.shift()!;
+      const curStage = nodeMap.get(cur)?.stage;
+      if (curStage === "report_visual") {
+        const pg = visParentPage.get(cur);
+        if (pg && pg !== selectedNodeId) upstream.add(pg);
+        for (const prev of directVisSrc.get(cur) ?? []) {
+          if (prev !== selectedNodeId && !upstream.has(prev)) {
+            upstream.add(prev);
+            qUp.push(prev);
+          }
+        }
+        continue;
+      }
       for (const prev of inAdj.get(cur) ?? []) {
         if (prev !== selectedNodeId && !upstream.has(prev)) {
           upstream.add(prev);
@@ -774,17 +1227,80 @@ export const E2eLineageModal: React.FC<Props> = ({
     const qDown: string[] = [selectedNodeId];
     while (qDown.length > 0) {
       const cur = qDown.shift()!;
+      const curStage = nodeMap.get(cur)?.stage;
+      if (curStage === "report_page" && focusObj.stage !== "report_page") continue;
       for (const nxt of outAdj.get(cur) ?? []) {
         if (nxt !== selectedNodeId && !downstream.has(nxt)) {
           downstream.add(nxt);
           qDown.push(nxt);
         }
       }
+      if (curStage === "report_visual") {
+        const pg = visParentPage.get(cur);
+        if (pg && pg !== selectedNodeId) downstream.add(pg);
+      }
     }
 
     const touched = new Set<string>([selectedNodeId, ...upstream, ...downstream, ...fkNeighbors]);
     return { active: true, upstream, downstream, touched };
   }, [graph, selectedNodeId]);
+
+  const relevantReportPages = useMemo<ReportPageLayout[]>(() => {
+    const pages = graph?.report_pages ?? [];
+    if (!pages.length) return [];
+    if (!selectedNode) return pages.slice(0, 2);
+    return pages.filter((pg) => {
+      if (pg.node_id === selectedNode.id) return true;
+      if (spotlight.active && (spotlight.downstream.has(pg.node_id) || spotlight.upstream.has(pg.node_id))) {
+        return true;
+      }
+      return pg.visuals.some((v) => v.node_id === selectedNode.id || spotlight.downstream.has(v.node_id));
+    });
+  }, [graph?.report_pages, selectedNode, spotlight]);
+
+  const graphNodeIdSet = useMemo(() => new Set((graph?.nodes ?? []).map((n) => n.id)), [graph?.nodes]);
+
+  const renderEdges = useMemo(() => {
+    if (!graph) return [];
+    const byKey = new Map<
+      string,
+      { fromId: string; toId: string; edgeType: string; label: string; origPairs: { from: string; to: string }[] }
+    >();
+    for (const e of graph.edges) {
+      if (e.edge_type === "visual_binding") continue;
+      const fromId = layout.collapsedStageMap.get(e.from_id) ?? e.from_id;
+      const toId = layout.collapsedStageMap.get(e.to_id) ?? e.to_id;
+      if (fromId === toId) continue;
+      const k = `${fromId}->${toId}:${e.edge_type}`;
+      const existing = byKey.get(k);
+      if (existing) {
+        existing.origPairs.push({ from: e.from_id, to: e.to_id });
+      } else {
+        byKey.set(k, {
+          fromId,
+          toId,
+          edgeType: e.edge_type,
+          label: e.label,
+          origPairs: [{ from: e.from_id, to: e.to_id }],
+        });
+      }
+    }
+    return Array.from(byKey.values());
+  }, [graph, layout.collapsedStageMap]);
+
+  const culledNodes = useMemo(() => {
+    if (layout.nodes.length <= 160) return layout.nodes;
+    const pad = 340;
+    const minX = viewport.left - pad;
+    const maxX = viewport.left + viewport.width + pad;
+    const minY = viewport.top - pad;
+    const maxY = viewport.top + viewport.height + pad;
+    return layout.nodes.filter(
+      (pn) =>
+        pn.node.id === selectedNodeId ||
+        (pn.x + pn.w >= minX && pn.x <= maxX && pn.y + pn.h >= minY && pn.y <= maxY)
+    );
+  }, [layout.nodes, viewport, selectedNodeId]);
 
   const isEdgeLit = (fromId: string, toId: string, edgeType: string): boolean => {
     if (!spotlight.active || !selectedNodeId) return true;
@@ -809,7 +1325,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   };
 
   const [wrapDetailCode, setWrapDetailCode] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<"code" | "details">("code");
+  const [inspectorTab, setInspectorTab] = useState<"code" | "details" | "wireframe">("code");
   const [descBoxMode, setDescBoxMode] = useState<"normal" | "expanded" | "minimized">("normal");
   const [codeBoxMode, setCodeBoxMode] = useState<"normal" | "expanded" | "minimized">("normal");
   const [colFilter, setColFilter] = useState("");
@@ -821,9 +1337,35 @@ export const E2eLineageModal: React.FC<Props> = ({
     setDescBoxMode("normal");
     setCodeBoxMode("normal");
     if (selectedNode) {
-      setInspectorTab(selectedNode.detail_code ? "code" : "details");
+      if ((selectedNode.stage === "report_page" || selectedNode.stage === "report_visual") && relevantReportPages.length > 0) {
+        setInspectorTab("wireframe");
+      } else if (selectedNode.detail_code) {
+        setInspectorTab("code");
+      } else if (selectedNode.metadata.length > 0) {
+        setInspectorTab("details");
+      } else if (relevantReportPages.length > 0) {
+        setInspectorTab("wireframe");
+      } else {
+        setInspectorTab("code");
+      }
     }
   }, [selectedNode?.id]);
+
+  const effectiveInspectorTab: "code" | "details" | "wireframe" = !selectedNode
+    ? "code"
+    : inspectorTab === "wireframe" && relevantReportPages.length > 0
+    ? "wireframe"
+    : inspectorTab === "code" && selectedNode.detail_code
+    ? "code"
+    : inspectorTab === "details" && selectedNode.metadata.length > 0
+    ? "details"
+    : selectedNode.detail_code
+    ? "code"
+    : selectedNode.metadata.length > 0
+    ? "details"
+    : relevantReportPages.length > 0
+    ? "wireframe"
+    : "code";
 
   const formattedDetailCode = useMemo(() => {
     if (!selectedNode?.detail_code) return "";
@@ -833,41 +1375,45 @@ export const E2eLineageModal: React.FC<Props> = ({
     return selectedNode.detail_code;
   }, [selectedNode?.id, selectedNode?.stage, selectedNode?.detail_code]);
 
+  const resolveMeasureTarget = (node: E2eLineageNode) => {
+    const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
+    const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+    let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph?.model_name || "";
+    let tableName = "";
+    if (parts.length >= 2) {
+      targetModel = parts[0];
+      tableName = parts[1];
+    } else if (parts.length === 1) {
+      tableName = parts[0];
+    }
+    const suffix = `:${rawName}`;
+    if (
+      parts.length < 2 &&
+      node.id.startsWith("measure:") &&
+      node.id.endsWith(suffix) &&
+      node.id.length > "measure:".length + suffix.length
+    ) {
+      targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
+    }
+    let targetPbiConn: ConnectionProfile | null = selectedPbiConn;
+    if (targetModel.includes(" / ")) {
+      const slashIdx = targetModel.indexOf(" / ");
+      const wsName = targetModel.slice(0, slashIdx).trim();
+      const realModel = targetModel.slice(slashIdx + 3).trim();
+      const foundWs = pbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase());
+      if (foundWs) targetPbiConn = foundWs;
+      if (realModel) targetModel = realModel;
+    }
+    if (!targetPbiConn) {
+      targetPbiConn = selectedPbiGroupConns[0] || pbiConns[0] || null;
+    }
+    return { rawName, tableName, targetModel, targetPbiConn };
+  };
+
   const openOrRunNode = (node: E2eLineageNode, autoRun: boolean) => {
     if (!onOpenCode) return;
     if (node.stage === "dax_measure") {
-      const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
-      const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
-      let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph?.model_name || "";
-      let tableName = "";
-      if (parts.length >= 2) {
-        targetModel = parts[0];
-        tableName = parts[1];
-      } else if (parts.length === 1) {
-        tableName = parts[0];
-      }
-      const suffix = `:${rawName}`;
-      if (
-        parts.length < 2 &&
-        node.id.startsWith("measure:") &&
-        node.id.endsWith(suffix) &&
-        node.id.length > "measure:".length + suffix.length
-      ) {
-        targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
-      }
-      // In multi-workspace mode, targetModel is namespaced as "<WorkspaceName> / <ModelName>"
-      let targetPbiConn: ConnectionProfile | null = selectedPbiConn;
-      if (targetModel.includes(" / ")) {
-        const slashIdx = targetModel.indexOf(" / ");
-        const wsName = targetModel.slice(0, slashIdx).trim();
-        const realModel = targetModel.slice(slashIdx + 3).trim();
-        const foundWs = pbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase());
-        if (foundWs) targetPbiConn = foundWs;
-        if (realModel) targetModel = realModel;
-      }
-      if (!targetPbiConn) {
-        targetPbiConn = selectedPbiGroupConns[0] || pbiConns[0] || null;
-      }
+      const { rawName, tableName, targetModel, targetPbiConn } = resolveMeasureTarget(node);
       const expr = (node.detail_code || "").trim();
       const safeMeasure = rawName.replace(/\]/g, "]]");
       const safeLabel = rawName.replace(/"/g, '""');
@@ -980,14 +1526,28 @@ export const E2eLineageModal: React.FC<Props> = ({
               onClick={() => void handleBrowsePbip()}
               title="Open a local Git PBIP folder or .SemanticModel folder (auto-discovers sibling .Report)"
             >
-              <FileCode2 size={12} /> Open PBIP / TMDL
+              <FileCode2 size={12} /> PBIP / TMDL
             </button>
             <button
               className="btn"
-              onClick={() => void handleBrowseReport()}
-              title="Attach a Power BI .Report folder (PBIR or classic report.json) to trace visuals & pages"
+              onClick={() => void handleBrowseReport(false)}
+              title="Attach a Power BI .Report folder (PBIR or classic report.json)"
             >
-              <FolderOpen size={12} /> {reportPath ? "Report Attached" : "Attach .Report"}
+              <FolderOpen size={12} /> {reportPath ? "Report Attached" : ".Report"}
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleBrowseReport(true)}
+              title="Attach a Power BI Desktop .pbix file directly (parses Report/Layout in memory)"
+            >
+              .pbix
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleBrowseRepo()}
+              title="Attach a local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)"
+            >
+              <GitBranch size={12} /> {repoPath ? "Repo Attached" : "Attach Repo"}
             </button>
             <button
               className="btn"
@@ -1011,17 +1571,41 @@ export const E2eLineageModal: React.FC<Props> = ({
               <Maximize2 size={12} />
             </button>
             <button className="btn" onClick={() => void copyMermaid()} disabled={!graph}>
-              <Copy size={12} /> Copy Mermaid
+              <Copy size={12} /> Mermaid
             </button>
             <button
-              className="btn btn-primary"
-              onClick={() => void runTrace()}
-              disabled={loading || (!tmdlPath && !selectedPbiConn && selectedPbiGroupConns.length === 0 && sqlSources.length === 0)}
-              title="Run End-to-End Cross-Stack Lineage trace across all attached workspaces"
+              className="btn"
+              onClick={() => void handleExportHtmlPack()}
+              disabled={!graph}
+              title="Save a 100% offline shareable Interactive HTML Lineage & Audit Pack"
             >
-              {loading ? <RefreshCw size={12} className="spin" /> : <Play size={12} />}
-              {loading ? "Tracing..." : hasPendingChanges ? "Run Trace •" : "Run Trace"}
+              <Download size={12} /> HTML Pack
             </button>
+            {loading ? (
+              <button
+                className="btn"
+                onClick={cancelTrace}
+                style={{
+                  borderColor: "var(--accent-red)",
+                  color: "var(--accent-red)",
+                  background: "rgba(239, 68, 68, 0.10)",
+                  fontWeight: 600,
+                }}
+                title="Cancel the active End-to-End trace immediately"
+              >
+                <X size={12} /> Cancel ({elapsedSec}s)
+              </button>
+            ) : (
+              <button
+                className="btn btn-primary"
+                onClick={() => void runTrace()}
+                disabled={!tmdlPath && !selectedPbiConn && selectedPbiGroupConns.length === 0 && sqlSources.length === 0 && !repoPath}
+                title="Run End-to-End Cross-Stack Lineage trace across all attached workspaces"
+              >
+                <Play size={12} />
+                {hasPendingChanges ? "Run Trace •" : "Run Trace"}
+              </button>
+            )}
             <button
               className="btn btn-ghost"
               onClick={toggleMaximize}
@@ -1582,7 +2166,188 @@ export const E2eLineageModal: React.FC<Props> = ({
                 </button>
               </div>
             )}
+
+            {/* Opt-in E2E Layer Toggles (Live Service Reports, Upstream Notebooks/Pipelines/Procs, Cache Refresh, Unused Audit) */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                paddingTop: 5,
+                borderTop: "1px solid var(--border)",
+                fontSize: 11.5,
+              }}
+            >
+              <span style={{ fontSize: 10, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.05em" }}>
+                E2E LAYERS:
+              </span>
+              <label
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", color: "var(--text-primary)" }}
+                title="Discover live Power BI / Fabric Service reports bound to traced models (Fabric getDefinition PBIR + in-memory .pbix fallback, cached 10m)"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeLiveReports}
+                  onChange={(e) => {
+                    setIncludeLiveReports(e.target.checked);
+                    if (graph) setHasPendingChanges(true);
+                  }}
+                />
+                <span>Live Reports</span>
+              </label>
+              <label
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", color: "var(--text-primary)" }}
+                title="Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews, FDWs & Source Systems across all 13 Tier 1 & Tier 2 engines"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeUpstreamCode}
+                  onChange={(e) => {
+                    setIncludeUpstreamCode(e.target.checked);
+                    if (graph) setHasPendingChanges(true);
+                  }}
+                />
+                <span>Notebooks / Pipelines / Procs</span>
+              </label>
+              {(includeLiveReports || includeUpstreamCode) && graph && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 22, fontSize: 10.5, padding: "0 8px" }}
+                  disabled={loading}
+                  onClick={() => void runTrace({ forceRefreshCache: true })}
+                  title="Bypass 10-minute in-memory cache and re-fetch Live Reports & Upstream Notebooks/Procs"
+                >
+                  <RefreshCw size={10} /> Refresh Cache
+                </button>
+              )}
+              {repoPath && (
+                <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Repo: {repoPath.split(/[\\/]/).pop()}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRepoPath(null);
+                      if (graph) setHasPendingChanges(true);
+                    }}
+                    style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0, display: "inline-flex", color: "inherit" }}
+                    aria-label="Remove repo"
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              )}
+              {reportPath && (
+                <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Report: {reportPath.split(/[\\/]/).pop()}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportPath(null);
+                      if (graph) setHasPendingChanges(true);
+                    }}
+                    style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0, display: "inline-flex", color: "inherit" }}
+                    aria-label="Remove report"
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              )}
+              {graph?.unused_audit && (
+                <button
+                  type="button"
+                  className={showUnusedAudit ? "btn btn-primary" : "btn"}
+                  style={{ height: 22, fontSize: 10.5, padding: "0 8px", marginLeft: "auto" }}
+                  onClick={() => setShowUnusedAudit((v) => !v)}
+                  title="Measure Killer-style audit of unused DAX measures and orphan columns across all traced models & reports"
+                >
+                  <Trash2 size={10} /> Unused Audit: {graph.unused_audit.unused_measures.length} M ·{" "}
+                  {graph.unused_audit.unused_columns.length} Cols
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Inline Unused Measures & Orphan Columns Audit Drawer */}
+          {showUnusedAudit && graph?.unused_audit && (
+            <div
+              style={{
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+                background: "var(--bg-elevated)",
+                padding: "10px 12px",
+                maxHeight: 220,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
+                  Unused Measures ({graph.unused_audit.unused_measures.length}/{graph.unused_audit.total_measures}) &amp;
+                  Orphan Columns ({graph.unused_audit.unused_columns.length}/{graph.unused_audit.total_columns})
+                  <span style={{ fontWeight: 400, color: "var(--text-muted)", marginLeft: 8, fontSize: 11 }}>
+                    {graph.unused_audit.note}
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <input
+                    className="text-input"
+                    style={{ height: 24, width: 190, fontSize: 11 }}
+                    placeholder="Filter unused objects..."
+                    value={unusedFilter}
+                    onChange={(e) => setUnusedFilter(e.target.value)}
+                  />
+                  <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px" }} onClick={() => setShowUnusedAudit(false)}>
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+              <div style={{ overflow: "auto", flex: 1 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", color: "var(--text-muted)", borderBottom: "1px solid var(--border)" }}>
+                      <th style={{ padding: "4px 6px" }}>Type</th>
+                      <th style={{ padding: "4px 6px" }}>Model</th>
+                      <th style={{ padding: "4px 6px" }}>Table</th>
+                      <th style={{ padding: "4px 6px" }}>Object</th>
+                      <th style={{ padding: "4px 6px" }}>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...graph.unused_audit.unused_measures, ...graph.unused_audit.unused_columns]
+                      .filter(
+                        (u) =>
+                          !unusedFilter.trim() ||
+                          `${u.object_type} ${u.model_name} ${u.table_name} ${u.name}`
+                            .toLowerCase()
+                            .includes(unusedFilter.trim().toLowerCase())
+                      )
+                      .slice(0, 120)
+                      .map((u, idx) => (
+                        <tr key={`${u.object_type}-${u.table_name}-${u.name}-${idx}`} style={{ borderBottom: "1px solid var(--border)" }}>
+                          <td style={{ padding: "4px 6px" }}>
+                            <span
+                              className="badge"
+                              style={{
+                                color: u.object_type === "measure" ? "var(--accent-green)" : "var(--accent-warn)",
+                              }}
+                            >
+                              {u.object_type}
+                            </span>
+                          </td>
+                          <td style={{ padding: "4px 6px", color: "var(--text-secondary)" }}>{u.model_name}</td>
+                          <td style={{ padding: "4px 6px", fontFamily: "var(--font-mono)" }}>{u.table_name}</td>
+                          <td style={{ padding: "4px 6px", fontWeight: 600, fontFamily: "var(--font-mono)" }}>{u.name}</td>
+                          <td style={{ padding: "4px 6px", color: "var(--text-secondary)" }}>{u.reason}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Stage Summary + Blast Radius Strip */}
           {graph && (
@@ -1677,9 +2442,40 @@ export const E2eLineageModal: React.FC<Props> = ({
               }}
             >
               {loading ? (
-                <div style={{ padding: 40, textAlign: "center", color: "var(--text-secondary)", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-                  <RefreshCw size={14} className="spin" />
-                  <span>Tracing cross-workspace SQL → Partitions → Semantic Model → DAX → Report lineage...</span>
+                <div
+                  style={{
+                    padding: 40,
+                    textAlign: "center",
+                    color: "var(--text-secondary)",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <RefreshCw size={14} className="spin" />
+                    <span>
+                      Tracing cross-workspace SQL → Partitions → Semantic Model → DAX → Report lineage...{" "}
+                      <strong style={{ fontVariantNumeric: "tabular-nums" }}>({elapsedSec}s)</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={cancelTrace}
+                    style={{
+                      height: 28,
+                      fontSize: 11.5,
+                      padding: "0 12px",
+                      borderColor: "var(--accent-red)",
+                      color: "var(--accent-red)",
+                      background: "rgba(239, 68, 68, 0.08)",
+                    }}
+                  >
+                    <X size={12} /> Cancel Trace
+                  </button>
                 </div>
               ) : !graph ? (
                 <div
@@ -1713,6 +2509,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                     )}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                    {repoPath ? `Repo: ${repoPath.split(/[\\/]/).pop()} → ` : ""}
                     {sqlSources.length > 0
                       ? `${sqlSources.length} SQL source${sqlSources.length === 1 ? "" : "s"} attached`
                       : "No SQL workspaces attached"}
@@ -1740,7 +2537,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                       className="btn btn-primary"
                       style={{ height: 34, padding: "0 18px", fontSize: 12.5, fontWeight: 700 }}
                       onClick={() => void runTrace()}
-                      disabled={loading || (!tmdlPath && !selectedPbiConn && selectedPbiGroupConns.length === 0 && sqlSources.length === 0)}
+                      disabled={loading || (!tmdlPath && !selectedPbiConn && selectedPbiGroupConns.length === 0 && sqlSources.length === 0 && !repoPath)}
                     >
                       <Play size={13} />{" "}
                       {focusNode ? `Trace ${truncate(activeFocusLabel, 32)}` : "Run End-to-End Trace"}
@@ -1782,11 +2579,11 @@ export const E2eLineageModal: React.FC<Props> = ({
                     </marker>
                   </defs>
 
-                  {/* Stage Swimlane Bands + Headers */}
+                  {/* Collapsible Stage Swimlane Bands + Headers */}
                   {layout.bands.map((b, idx) => {
                     const accent = STAGE_META[b.stage]?.accent ?? "var(--text-muted)";
                     return (
-                      <g key={b.stage}>
+                      <g key={b.key}>
                         <rect
                           x={b.x}
                           y={8}
@@ -1798,29 +2595,60 @@ export const E2eLineageModal: React.FC<Props> = ({
                           strokeWidth={0.8}
                           strokeOpacity={0.55}
                         />
-                        <text
-                          x={b.x + 12}
-                          y={28}
-                          fill={accent}
-                          fontSize={10.5}
-                          fontWeight={800}
-                          letterSpacing="0.06em"
+                        <g
+                          style={{ cursor: "pointer" }}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            if (consumeDidDrag()) return;
+                            toggleStageCollapse(b.key);
+                          }}
                         >
-                          {b.label}
-                        </text>
+                          <title>{`${b.label} (${b.count}) — Click to ${b.collapsed ? "expand" : "collapse"} stage`}</title>
+                          <text
+                            x={b.x + 12}
+                            y={28}
+                            fill={accent}
+                            fontSize={10}
+                            fontWeight={800}
+                            letterSpacing="0.04em"
+                          >
+                            {`${b.collapsed ? "▸" : "▾"} ${truncate(b.label, Math.max(18, Math.floor((b.width - 54) / 6.8)))} (${b.count})`}
+                          </text>
+                        </g>
                       </g>
                     );
                   })}
 
-                  {/* Cross-Stack Edges (dimmed edges first, lit spotlight edges on top!) */}
-                  {[...graph.edges]
-                    .map((e, idx) => ({ e, idx, lit: isEdgeLit(e.from_id, e.to_id, e.edge_type) }))
+                  {/* Cross-Stack Edges (bbox viewport-culled, collapsed-aware, dimmed first, lit spotlight on top!) */}
+                  {renderEdges
+                    .map((e, idx) => ({
+                      e,
+                      idx,
+                      lit: e.origPairs.some((p) => isEdgeLit(p.from, p.to, e.edgeType)),
+                    }))
+                    .filter(({ e, lit }) => {
+                      if (layout.nodes.length <= 160 || lit) return true;
+                      const a = posById.get(e.fromId);
+                      const b = posById.get(e.toId);
+                      if (!a || !b) return false;
+                      const pad = 340;
+                      const minX = Math.min(a.x, b.x);
+                      const maxX = Math.max(a.x + a.w, b.x + b.w);
+                      const minY = Math.min(a.y, b.y);
+                      const maxY = Math.max(a.y + a.h, b.y + b.h);
+                      return (
+                        maxX >= viewport.left - pad &&
+                        minX <= viewport.left + viewport.width + pad &&
+                        maxY >= viewport.top - pad &&
+                        minY <= viewport.top + viewport.height + pad
+                      );
+                    })
                     .sort((a, b) => Number(a.lit) - Number(b.lit))
                     .map(({ e, idx, lit }) => {
-                    const a = posById.get(e.from_id);
-                    const b = posById.get(e.to_id);
+                    const a = posById.get(e.fromId);
+                    const b = posById.get(e.toId);
                     if (!a || !b) return null;
-                    const isFk = e.edge_type === "sql_fk";
+                    const isFk = e.edgeType === "sql_fk";
                     let dPath: string;
                     if (a.x < b.x) {
                       const x1 = a.x + a.w;
@@ -1846,8 +2674,8 @@ export const E2eLineageModal: React.FC<Props> = ({
                     const hi = spotlight.active && lit;
                     const dim = spotlight.active && !lit;
                     return (
-                      <g key={`${e.from_id}-${e.to_id}-${e.edge_type}-${idx}`} style={{ transition: "opacity 140ms ease" }}>
-                        <title>{`${a.node.label} → ${b.node.label} (${e.label || e.edge_type})`}</title>
+                      <g key={`${e.fromId}-${e.toId}-${e.edgeType}-${idx}`} style={{ transition: "opacity 140ms ease" }}>
+                        <title>{`${a.node.label} → ${b.node.label} (${e.label || e.edgeType})`}</title>
                         <path
                           d={dPath}
                           fill="none"
@@ -1861,10 +2689,11 @@ export const E2eLineageModal: React.FC<Props> = ({
                     );
                   })}
 
-                  {/* Nodes */}
-                  {layout.nodes.map((pn) => {
-                    const isSel = selectedNodeId === pn.node.id;
-                    const isTouched = !spotlight.active || spotlight.touched.has(pn.node.id);
+                  {/* Viewport-Culled Nodes with Visibility & Binding Role Badges */}
+                  {culledNodes.map((pn) => {
+                    const isCollapsedCard = pn.collapsedCount !== undefined;
+                    const isSel = !isCollapsedCard && selectedNodeId === pn.node.id;
+                    const isTouched = isCollapsedCard || !spotlight.active || spotlight.touched.has(pn.node.id);
                     const stroke = isSel
                       ? "var(--accent-sql)"
                       : spotlight.active && spotlight.upstream.has(pn.node.id)
@@ -1872,6 +2701,23 @@ export const E2eLineageModal: React.FC<Props> = ({
                       : spotlight.active && spotlight.downstream.has(pn.node.id)
                       ? "var(--accent-red)"
                       : nodeStroke(pn.node);
+                    const badgeText = pn.node.page_visibility
+                      ? pn.node.page_visibility.toUpperCase()
+                      : pn.node.stage === "report_visual" && pn.node.is_hidden
+                      ? "HIDDEN"
+                      : pn.node.binding_roles && pn.node.binding_roles.length > 0
+                      ? pn.node.binding_roles[0].toUpperCase()
+                      : null;
+                    const badgeColor =
+                      pn.node.page_visibility === "Visible"
+                        ? "var(--accent-green)"
+                        : pn.node.page_visibility === "Tooltip"
+                        ? "#7c3aed"
+                        : pn.node.page_visibility === "Drillthrough"
+                        ? "#db2777"
+                        : pn.node.page_visibility === "Hidden" || pn.node.is_hidden
+                        ? "var(--accent-warn)"
+                        : "var(--accent-sql)";
                     return (
                       <g
                         key={pn.node.id}
@@ -1884,15 +2730,25 @@ export const E2eLineageModal: React.FC<Props> = ({
                         onClick={(ev) => {
                           ev.stopPropagation();
                           if (consumeDidDrag()) return;
+                          if (isCollapsedCard) {
+                            toggleStageCollapse(pn.node.id.replace(/^__collapsed__:/, ""));
+                            return;
+                          }
                           setSelectedNodeId((cur) => (cur === pn.node.id ? null : pn.node.id));
                         }}
                         onDoubleClick={(ev) => {
                           ev.stopPropagation();
+                          if (isCollapsedCard) {
+                            toggleStageCollapse(pn.node.id.replace(/^__collapsed__:/, ""));
+                            return;
+                          }
                           setFocusNode(pn.node.id);
                           void runTrace({ overrideFocus: pn.node.id });
                         }}
                       >
-                        <title>{`${pn.node.label}\n${pn.node.subtitle}\nClick to inspect · Double-click to trace full blast radius`}</title>
+                        <title>{`${pn.node.label}\n${pn.node.subtitle}${
+                          pn.node.binding_roles?.length ? `\nRoles: ${pn.node.binding_roles.join(", ")}` : ""
+                        }\nClick to inspect · Double-click to trace full blast radius`}</title>
                         <rect
                           width={pn.w}
                           height={pn.h}
@@ -1900,11 +2756,12 @@ export const E2eLineageModal: React.FC<Props> = ({
                           ry={8}
                           fill={isSel ? "var(--bg-hover)" : "var(--bg-elevated)"}
                           stroke={stroke}
+                          strokeDasharray={isCollapsedCard || pn.node.is_hidden ? "4 3" : undefined}
                           strokeWidth={isSel || pn.node.role === "focus" ? 2.5 : 1.4}
                         />
                         <text
                           x={11}
-                          y={22}
+                          y={21}
                           fill="var(--text-primary)"
                           fontSize={11.5}
                           fontWeight={700}
@@ -1913,9 +2770,9 @@ export const E2eLineageModal: React.FC<Props> = ({
                         </text>
                         <text
                           x={11}
-                          y={40}
+                          y={37}
                           fill="var(--text-secondary)"
-                          fontSize={10}
+                          fontSize={9.8}
                         >
                           {truncate(
                             pn.node.role !== "model"
@@ -1924,6 +2781,18 @@ export const E2eLineageModal: React.FC<Props> = ({
                             30
                           )}
                         </text>
+                        {badgeText && (
+                          <text
+                            x={11}
+                            y={52}
+                            fill={badgeColor}
+                            fontSize={8.8}
+                            fontWeight={700}
+                            letterSpacing="0.04em"
+                          >
+                            {truncate(badgeText, 28)}
+                          </text>
+                        )}
                       </g>
                     );
                   })}
@@ -2155,6 +3024,26 @@ export const E2eLineageModal: React.FC<Props> = ({
                             <Code2 size={12} /> Open
                           </button>
                         )}
+                        {onEditMeasure && selectedNode.stage === "dax_measure" && (
+                          <button
+                            className="btn"
+                            onClick={() => {
+                              const { rawName, tableName, targetModel, targetPbiConn } = resolveMeasureTarget(selectedNode);
+                              onEditMeasure({
+                                profile: targetPbiConn,
+                                database: targetModel,
+                                tmdlPath,
+                                tableName,
+                                measureName: rawName,
+                                expression: selectedNode.detail_code || "",
+                                description: selectedNode.description || "",
+                              });
+                            }}
+                            title="Edit DAX measure in Cross-Platform Authoring Lite (TMDL / Live XMLA TMSL with BPA pre-check)"
+                          >
+                            <Pencil size={11} /> Edit
+                          </button>
+                        )}
                       </div>
 
                       {selectedNode.description && (
@@ -2219,12 +3108,16 @@ export const E2eLineageModal: React.FC<Props> = ({
                     </>
                   )}
 
-                  {/* Segmented Inspector Tabs (full-height Code vs Columns/Details — no cramped split boxes!) */}
-                  {selectedNode.detail_code && selectedNode.metadata.length > 0 && (
+                  {/* Segmented Inspector Tabs (Code / Columns & Details / Interactive Report Page Wireframe) */}
+                  {(selectedNode.detail_code || selectedNode.metadata.length > 0 || relevantReportPages.length > 0) && (
                     <div
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
+                        gridTemplateColumns: `repeat(${
+                          (selectedNode.detail_code ? 1 : 0) +
+                          (selectedNode.metadata.length > 0 ? 1 : 0) +
+                          (relevantReportPages.length > 0 ? 1 : 0)
+                        }, 1fr)`,
                         gap: 4,
                         padding: 3,
                         borderRadius: 7,
@@ -2232,52 +3125,374 @@ export const E2eLineageModal: React.FC<Props> = ({
                         border: "1px solid var(--border)",
                       }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab("code")}
-                        style={{
-                          height: 26,
-                          border: "none",
-                          borderRadius: 5,
-                          fontSize: 11.5,
-                          fontWeight: inspectorTab === "code" ? 700 : 500,
-                          cursor: "pointer",
-                          background: inspectorTab === "code" ? "var(--bg-elevated)" : "transparent",
-                          color: inspectorTab === "code" ? "var(--text-primary)" : "var(--text-secondary)",
-                          boxShadow: inspectorTab === "code" ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
-                        }}
-                      >
-                        {selectedNode.stage === "dax_measure"
-                          ? "DAX Expression"
-                          : selectedNode.stage === "pbi_table"
-                          ? "Partition M"
-                          : selectedNode.stage === "report_visual"
-                          ? "Visual Bindings"
-                          : "SQL / Source"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab("details")}
-                        style={{
-                          height: 26,
-                          border: "none",
-                          borderRadius: 5,
-                          fontSize: 11.5,
-                          fontWeight: inspectorTab === "details" ? 700 : 500,
-                          cursor: "pointer",
-                          background: inspectorTab === "details" ? "var(--bg-elevated)" : "transparent",
-                          color: inspectorTab === "details" ? "var(--text-primary)" : "var(--text-secondary)",
-                          boxShadow: inspectorTab === "details" ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
-                        }}
-                      >
-                        {selectedNode.stage === "pbi_table" || selectedNode.stage === "sql_table" || selectedNode.stage === "sql_view"
-                          ? `Columns (${selectedNode.metadata.length})`
-                          : `Details (${selectedNode.metadata.length})`}
-                      </button>
+                      {selectedNode.detail_code && (
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("code")}
+                          style={{
+                            height: 26,
+                            border: "none",
+                            borderRadius: 5,
+                            fontSize: 11,
+                            fontWeight: effectiveInspectorTab === "code" ? 700 : 500,
+                            cursor: "pointer",
+                            background: effectiveInspectorTab === "code" ? "var(--bg-elevated)" : "transparent",
+                            color: effectiveInspectorTab === "code" ? "var(--text-primary)" : "var(--text-secondary)",
+                            boxShadow: effectiveInspectorTab === "code" ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
+                          }}
+                        >
+                          {selectedNode.stage === "dax_measure"
+                            ? "DAX"
+                            : selectedNode.stage === "pbi_table"
+                            ? "Partition M"
+                            : selectedNode.stage === "report_visual"
+                            ? "Bindings"
+                            : "Code / SQL"}
+                        </button>
+                      )}
+                      {selectedNode.metadata.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectorTab("details");
+                            setCodeBoxMode("normal");
+                          }}
+                          style={{
+                            height: 26,
+                            border: "none",
+                            borderRadius: 5,
+                            fontSize: 11,
+                            fontWeight: effectiveInspectorTab === "details" ? 700 : 500,
+                            cursor: "pointer",
+                            background: effectiveInspectorTab === "details" ? "var(--bg-elevated)" : "transparent",
+                            color: effectiveInspectorTab === "details" ? "var(--text-primary)" : "var(--text-secondary)",
+                            boxShadow: effectiveInspectorTab === "details" ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
+                          }}
+                        >
+                          {selectedNode.stage === "pbi_table" || selectedNode.stage === "sql_table" || selectedNode.stage === "sql_view"
+                            ? `Columns (${selectedNode.metadata.length})`
+                            : `Details (${selectedNode.metadata.length})`}
+                        </button>
+                      )}
+                      {relevantReportPages.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectorTab("wireframe");
+                            setCodeBoxMode("normal");
+                          }}
+                          style={{
+                            height: 26,
+                            border: "none",
+                            borderRadius: 5,
+                            fontSize: 11,
+                            fontWeight: effectiveInspectorTab === "wireframe" ? 700 : 500,
+                            cursor: "pointer",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 4,
+                            background: effectiveInspectorTab === "wireframe" ? "var(--bg-elevated)" : "transparent",
+                            color: effectiveInspectorTab === "wireframe" ? "var(--accent-sql)" : "var(--text-secondary)",
+                            boxShadow: effectiveInspectorTab === "wireframe" ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
+                          }}
+                        >
+                          <LayoutGrid size={11} /> Wireframe ({relevantReportPages.length})
+                        </button>
+                      )}
                     </div>
                   )}
 
-                  {selectedNode.detail_code && (inspectorTab === "code" || selectedNode.metadata.length === 0) && (
+                  {/* Interactive Mini Report Page Wireframe highlighting exact bound chart(s)! */}
+                  {effectiveInspectorTab === "wireframe" && relevantReportPages.length > 0 && (
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        overflowY: "auto",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      {relevantReportPages.map((pg) => {
+                        const pw = pg.width > 0 ? pg.width : 1280;
+                        const ph = pg.height > 0 ? pg.height : 720;
+                        const visColor =
+                          pg.visibility === "Visible"
+                            ? "var(--accent-green)"
+                            : pg.visibility === "Tooltip"
+                            ? "#7c3aed"
+                            : pg.visibility === "Drillthrough"
+                            ? "#db2777"
+                            : "var(--accent-warn)";
+                        return (
+                          <div
+                            key={pg.node_id}
+                            style={{
+                              border: "1px solid var(--border)",
+                              borderRadius: 8,
+                              background: "var(--bg-surface)",
+                              padding: 8,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 700,
+                                  color: "var(--text-primary)",
+                                  cursor: graphNodeIdSet.has(pg.node_id) ? "pointer" : "default",
+                                }}
+                                onClick={() => {
+                                  if (graphNodeIdSet.has(pg.node_id)) setSelectedNodeId(pg.node_id);
+                                }}
+                              >
+                                {pg.page_name}
+                              </span>
+                              <span className="badge" style={{ color: visColor, borderColor: visColor, fontSize: 9.5 }}>
+                                {pg.visibility}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                position: "relative",
+                                width: "100%",
+                                aspectRatio: `${pw} / ${ph}`,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border)",
+                                borderRadius: 6,
+                                overflow: "hidden",
+                              }}
+                            >
+                              {pg.visuals.map((v) => {
+                                const isDirectSel = selectedNode.id === v.node_id;
+                                const isOutSel = outOfFocusVisual?.visual.node_id === v.node_id;
+                                const isInGraph = graphNodeIdSet.has(v.node_id);
+                                const isHit =
+                                  isDirectSel ||
+                                  selectedNode.id === pg.node_id ||
+                                  (spotlight.active && spotlight.downstream.has(v.node_id));
+                                const leftPct = Math.max(0, Math.min(97, (v.x / pw) * 100));
+                                const topPct = Math.max(0, Math.min(96, (v.y / ph) * 100));
+                                const widthPct = Math.max(2.5, Math.min(100 - leftPct, (v.width / pw) * 100));
+                                const heightPct = Math.max(3, Math.min(100 - topPct, (v.height / ph) * 100));
+                                const isCompact = heightPct < 10.5 || widthPct < 14;
+                                const roles = Array.from(
+                                  new Set([
+                                    ...v.measure_bindings.map(([, r]) => r),
+                                    ...v.column_bindings.map(([, r]) => r),
+                                  ])
+                                );
+                                return (
+                                  <div
+                                    key={v.node_id}
+                                    onClick={() => {
+                                      if (isInGraph) {
+                                        setOutOfFocusVisual(null);
+                                        setSelectedNodeId(v.node_id);
+                                      } else {
+                                        setOutOfFocusVisual({
+                                          pageName: pg.page_name,
+                                          reportName: pg.report_name,
+                                          visual: v,
+                                        });
+                                      }
+                                    }}
+                                    title={`${v.title || v.visual_type} (${v.visual_type})${v.is_hidden ? " [Hidden]" : ""}${
+                                      !isInGraph ? " · Outside current focus slice" : ""
+                                    }${
+                                      roles.length ? `\nRoles: ${roles.join(", ")}` : ""
+                                    }\nClick to inspect bindings${!isInGraph ? " or re-focus trace" : ""}`}
+                                    style={{
+                                      position: "absolute",
+                                      left: `${leftPct}%`,
+                                      top: `${topPct}%`,
+                                      width: `${widthPct}%`,
+                                      height: `${heightPct}%`,
+                                      borderRadius: isCompact ? 3 : 4,
+                                      padding: isCompact ? "1px 3px" : "2px 4px",
+                                      fontSize: isCompact ? 7.5 : 9,
+                                      lineHeight: isCompact ? 1.1 : 1.2,
+                                      overflow: "hidden",
+                                      boxSizing: "border-box",
+                                      display: isCompact ? "flex" : "block",
+                                      alignItems: isCompact ? "center" : undefined,
+                                      cursor: "pointer",
+                                      border: isOutSel
+                                        ? "2px dashed #7c3aed"
+                                        : isHit
+                                        ? `${isCompact ? "1.5px" : "2px"} solid var(--accent-sql)`
+                                        : v.is_hidden
+                                        ? "1px dashed var(--text-muted)"
+                                        : "1px solid var(--border-strong)",
+                                      background: isOutSel
+                                        ? "rgba(124, 58, 237, 0.16)"
+                                        : isDirectSel
+                                        ? "rgba(37, 99, 235, 0.22)"
+                                        : isHit
+                                        ? "rgba(37, 99, 235, 0.12)"
+                                        : "var(--bg-surface)",
+                                      color: isOutSel || isHit ? "var(--text-primary)" : "var(--text-muted)",
+                                      fontWeight: isOutSel || isHit ? 700 : 500,
+                                      opacity: v.is_hidden && !isHit && !isOutSel ? 0.55 : 1,
+                                      zIndex: isOutSel ? 6 : isDirectSel ? 5 : isHit ? 3 : 1,
+                                    }}
+                                  >
+                                    <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>
+                                      {v.title || v.visual_type}
+                                    </div>
+                                    {isHit && !isCompact && roles.length > 0 && (
+                                      <div style={{ fontSize: 8, color: "var(--accent-sql)", marginTop: 1 }}>
+                                        {roles[0]}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                              {pg.report_name} · {pg.visuals.length} visual(s) · Click any chart to inspect bindings
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {outOfFocusVisual && (
+                        <div
+                          style={{
+                            border: "1px solid rgba(124, 58, 237, 0.45)",
+                            borderRadius: 8,
+                            padding: 9,
+                            background: "rgba(124, 58, 237, 0.06)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {outOfFocusVisual.visual.title || outOfFocusVisual.visual.visual_type}
+                              </div>
+                              <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                                {outOfFocusVisual.visual.visual_type} · {outOfFocusVisual.pageName}
+                                {outOfFocusVisual.visual.is_hidden ? " · HIDDEN" : ""}
+                              </div>
+                            </div>
+                            <span style={{ fontSize: 9.5, fontWeight: 700, color: "#7c3aed", background: "rgba(124,58,237,0.12)", padding: "2px 6px", borderRadius: 4, flexShrink: 0 }}>
+                              OUTSIDE FOCUS
+                            </span>
+                          </div>
+
+                          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ height: 24, fontSize: 10.5, padding: "0 8px" }}
+                              disabled={loading}
+                              onClick={() => {
+                                const v = outOfFocusVisual.visual;
+                                const target =
+                                  v.title?.trim() ||
+                                  (v.measure_bindings[0] ? v.measure_bindings[0][0] : "") ||
+                                  (v.column_bindings[0] ? v.column_bindings[0][0] : "");
+                                if (target) {
+                                  setFocusNode(target);
+                                  setOutOfFocusVisual(null);
+                                  void runTrace({ overrideFocus: target });
+                                }
+                              }}
+                              title="Re-run E2E trace focused on this chart and its upstream SQL & DAX measures"
+                            >
+                              <Crosshair size={11} /> Trace This Visual
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ height: 24, fontSize: 10.5, padding: "0 8px" }}
+                              disabled={loading}
+                              onClick={() => {
+                                setFocusNode("");
+                                setOutOfFocusVisual(null);
+                                void runTrace({ overrideFocus: "" });
+                              }}
+                              title="Clear focus filter so all charts on this page are interactive in the graph"
+                            >
+                              Show Full Graph
+                            </button>
+                          </div>
+
+                          {(outOfFocusVisual.visual.measure_bindings.length > 0 ||
+                            outOfFocusVisual.visual.column_bindings.length > 0) ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: 150, overflowY: "auto" }}>
+                              <div style={{ fontSize: 9.5, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.04em" }}>
+                                BOUND MEASURES &amp; COLUMNS ({outOfFocusVisual.visual.measure_bindings.length + outOfFocusVisual.visual.column_bindings.length})
+                              </div>
+                              {outOfFocusVisual.visual.measure_bindings.map(([m, role], i) => (
+                                <button
+                                  key={`ofm-${i}`}
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  style={{
+                                    justifyContent: "space-between",
+                                    height: "auto",
+                                    padding: "3px 6px",
+                                    fontSize: 10.5,
+                                    textAlign: "left",
+                                    border: "1px solid var(--border)",
+                                    borderRadius: 5,
+                                  }}
+                                  onClick={() => {
+                                    setFocusNode(m);
+                                    setOutOfFocusVisual(null);
+                                    void runTrace({ overrideFocus: m });
+                                  }}
+                                  title={`Click to trace measure [${m}] end-to-end`}
+                                >
+                                  <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent-green)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    [{m}]
+                                  </span>
+                                  <span style={{ fontSize: 9.5, color: "var(--text-muted)", flexShrink: 0, marginLeft: 6 }}>
+                                    {role}
+                                  </span>
+                                </button>
+                              ))}
+                              {outOfFocusVisual.visual.column_bindings.map(([c, role], i) => (
+                                <div
+                                  key={`ofc-${i}`}
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    padding: "3px 6px",
+                                    fontSize: 10.5,
+                                    border: "1px solid var(--border)",
+                                    borderRadius: 5,
+                                    background: "var(--bg-surface)",
+                                  }}
+                                >
+                                  <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    {c}
+                                  </span>
+                                  <span style={{ fontSize: 9.5, color: "var(--text-muted)", flexShrink: 0, marginLeft: 6 }}>
+                                    {role}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                              No direct measure or column bindings detected on this visual.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedNode.detail_code && effectiveInspectorTab === "code" && (
                     <div
                       style={{
                         flex: codeBoxMode === "minimized" ? "0 0 auto" : 1,
@@ -2370,7 +3585,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {selectedNode.metadata.length > 0 && (inspectorTab === "details" || !selectedNode.detail_code) && (
+                  {selectedNode.metadata.length > 0 && effectiveInspectorTab === "details" && (
                     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       {selectedNode.metadata.length >= 6 && (
                         <div style={{ position: "relative" }}>

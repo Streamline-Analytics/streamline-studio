@@ -16,6 +16,8 @@ use streamline_dax::models::{
 
 static RPC_ALL_QUERIES_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static RPC_LOAD_TEST_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static RPC_E2E_ABORT: Mutex<Option<(u64, tokio::task::AbortHandle)>> = Mutex::new(None);
+static RPC_E2E_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Subcommand)]
 pub enum DaxCommands {
@@ -306,9 +308,24 @@ pub enum DaxCommands {
         /// Local PBIP project folder, .pbip file, or .SemanticModel TMDL folder (auto-discovers sibling .Report)
         #[arg(long)]
         tmdl: Option<PathBuf>,
-        /// Optional explicit Power BI .Report folder (PBIR or classic report.json)
+        /// Optional explicit Power BI .Report folder (PBIR or classic report.json) or .pbix file
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Optional local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Discover live Power BI / Fabric Service reports bound to traced models (Fabric getDefinition + in-memory .pbix fallback)
+        #[arg(long)]
+        live_reports: bool,
+        /// Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 engines
+        #[arg(long)]
+        upstream_code: bool,
+        /// Bypass in-memory cache and re-fetch live reports & upstream code
+        #[arg(long)]
+        refresh_cache: bool,
+        /// Optional output path to write a Shareable Offline Interactive HTML Lineage & Audit Pack (.html)
+        #[arg(long)]
+        html_out: Option<PathBuf>,
         /// Optional saved SQL connection (Fabric, Databricks, Snowflake, SQL Server, Athena, Postgres, BigQuery, DuckDB, etc.) to expand upstream SQL views & base tables
         #[arg(long)]
         sql_conn: Option<String>,
@@ -327,6 +344,58 @@ pub enum DaxCommands {
         /// Output raw Mermaid flowchart LR diagram
         #[arg(long)]
         mermaid: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cross-Platform DAX Measure Authoring Lite (TMDL or Live XMLA TMSL) with diff & 36-rule BPA pre-check (dry-run by default; pass --apply to write/deploy)
+    EditMeasure {
+        #[arg(long)]
+        conn: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        tmdl: Option<PathBuf>,
+        #[arg(long)]
+        table: String,
+        #[arg(long)]
+        measure: String,
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        expression: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        format_string: String,
+        #[arg(long, default_value = "")]
+        display_folder: String,
+        #[arg(long)]
+        hidden: Option<bool>,
+        /// Apply edit atomically to TMDL or deploy via TMSL createOrReplace (omit for dry-run diff + BPA pre-check)
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture, list, or compare Model Memory & Schema Drift Snapshots
+    Snapshot {
+        /// Action: save | list | diff
+        #[arg(long, default_value = "list")]
+        action: String,
+        #[arg(long)]
+        conn: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        tmdl: Option<PathBuf>,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1391,6 +1460,11 @@ pub async fn run_dax_cli(
             model,
             tmdl,
             report,
+            repo,
+            live_reports,
+            upstream_code,
+            refresh_cache,
+            html_out,
             sql_conn,
             sql_db,
             sql_sources,
@@ -1399,17 +1473,22 @@ pub async fn run_dax_cli(
             mermaid,
             json: as_json,
         } => {
-            let pbi_profile = if tmdl.is_none() {
-                Some(build_ephemeral_profile(
+            let pbi_sources = if tmdl.is_none() && (conn.is_some() || workspace.is_some()) {
+                let p = build_ephemeral_profile(
                     conn.as_deref(),
                     workspace.as_deref(),
                     model.as_deref(),
                     None,
                     None,
                     find_conn,
-                )?)
+                )?;
+                let db = model.clone().unwrap_or_else(|| p.database.clone());
+                vec![streamline_core::models::SqlLineageSource {
+                    profile: p,
+                    database: db,
+                }]
             } else {
-                None
+                Vec::new()
             };
             let mut resolved_sql_sources: Vec<streamline_core::models::SqlLineageSource> = Vec::new();
             if let Some(ref sc) = sql_conn {
@@ -1439,16 +1518,28 @@ pub async fn run_dax_cli(
             }
             let tmdl_str = tmdl.as_ref().map(|p| p.to_string_lossy().to_string());
             let rep_str = report.as_ref().map(|p| p.to_string_lossy().to_string());
-            let graph = powerbi::build_e2e_lineage(
-                pbi_profile.as_ref(),
-                pbi_profile.as_ref().map(|p| p.database.as_str()),
+            let repo_str = repo.as_ref().map(|p| p.to_string_lossy().to_string());
+            let opts = streamline_core::models::E2eTraceOptions {
+                include_live_reports: live_reports,
+                include_upstream_code: upstream_code,
+                force_refresh_cache: refresh_cache,
+                repo_path: repo_str,
+            };
+            let graph = powerbi::build_e2e_lineage_with_options(
+                &pbi_sources,
                 tmdl_str.as_deref(),
                 rep_str.as_deref(),
                 &resolved_sql_sources,
                 sql_max_objects,
                 focus.as_deref(),
+                &opts,
             )
             .await?;
+
+            if let Some(ref out_p) = html_out {
+                let bytes = powerbi::write_e2e_lineage_html_pack(&graph, &out_p.to_string_lossy())?;
+                eprintln!("Saved Offline Interactive HTML Lineage Pack ({} bytes) -> {}", bytes, out_p.display());
+            }
 
             if as_json {
                 println!(
@@ -1467,19 +1558,184 @@ pub async fn run_dax_cli(
                     graph.downstream_count
                 );
                 for (stage, label) in [
+                    ("source_system", "Source Systems"),
+                    ("upstream_code", "Notebooks/Procs"),
                     ("sql_table", "SQL Tables"),
                     ("sql_view", "SQL Views"),
+                    ("upstream_model", "Upstream Models"),
                     ("pbi_table", "Model Tables"),
                     ("dax_measure", "DAX Measures"),
-                    ("report_visual", "Report Visuals"),
                     ("report_page", "Report Pages"),
+                    ("report_visual", "Report Visuals"),
                 ] {
                     if let Some(&cnt) = graph.stage_counts.get(stage) {
                         println!("  {:16} {}", label, cnt);
                     }
                 }
+                if let Some(ref audit) = graph.unused_audit {
+                    println!(
+                        "  Unused Audit:    {} unused measure(s) / {}, {} orphan column(s) / {} ({} report(s))",
+                        audit.unused_measures.len(),
+                        audit.total_measures,
+                        audit.unused_columns.len(),
+                        audit.total_columns,
+                        audit.reports_scanned
+                    );
+                }
                 for w in &graph.warnings {
                     eprintln!("WARN: {}", w);
+                }
+            }
+            Ok(())
+        }
+        DaxCommands::EditMeasure {
+            conn,
+            workspace,
+            model,
+            tmdl,
+            table,
+            measure,
+            new_name,
+            expression,
+            description,
+            format_string,
+            display_folder,
+            hidden,
+            apply,
+            json: as_json,
+        } => {
+            let pbi_profile = if tmdl.is_none() {
+                Some(build_ephemeral_profile(
+                    conn.as_deref(),
+                    workspace.as_deref(),
+                    model.as_deref(),
+                    None,
+                    None,
+                    find_conn,
+                )?)
+            } else {
+                None
+            };
+            let tmdl_str = tmdl.as_ref().map(|p| p.to_string_lossy().to_string());
+            let spec = streamline_dax::models::MeasureEditSpec {
+                table_name: table,
+                measure_name: measure,
+                new_name,
+                expression,
+                description,
+                format_string,
+                display_folder,
+                is_hidden: hidden,
+            };
+            if apply {
+                let res = powerbi::apply_measure_edit(
+                    pbi_profile.as_ref(),
+                    model.as_deref(),
+                    tmdl_str.as_deref(),
+                    &spec,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+                } else {
+                    println!("{}", res.message);
+                }
+            } else {
+                let prev = powerbi::preview_measure_edit(
+                    pbi_profile.as_ref(),
+                    model.as_deref(),
+                    tmdl_str.as_deref(),
+                    &spec,
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&prev).map_err(|e| e.to_string())?);
+                } else {
+                    println!("DRY-RUN PREVIEW ({}): {}", prev.target_kind, prev.target_location);
+                    println!(
+                        "BPA Health: {}/100 -> {}/100 (+{} new, -{} resolved)",
+                        prev.bpa_before_score,
+                        prev.bpa_after_score,
+                        prev.bpa_new_findings.len(),
+                        prev.bpa_resolved_findings.len()
+                    );
+                    println!("{}", prev.unified_diff);
+                    println!("Pass --apply to write atomically to TMDL or deploy via XMLA TMSL.");
+                }
+            }
+            Ok(())
+        }
+        DaxCommands::Snapshot {
+            action,
+            conn,
+            workspace,
+            model,
+            tmdl,
+            before,
+            after,
+            json: as_json,
+        } => {
+            match action.trim().to_ascii_lowercase().as_str() {
+                "save" => {
+                    let pbi_profile = if tmdl.is_none() {
+                        Some(build_ephemeral_profile(
+                            conn.as_deref(),
+                            workspace.as_deref(),
+                            model.as_deref(),
+                            None,
+                            None,
+                            find_conn,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let tmdl_str = tmdl.as_ref().map(|p| p.to_string_lossy().to_string());
+                    let snap = powerbi::capture_and_save_snapshot(
+                        pbi_profile.as_ref(),
+                        model.as_deref(),
+                        tmdl_str.as_deref(),
+                    )
+                    .await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?);
+                    } else {
+                        println!(
+                            "Saved snapshot {} for '{}' ({} bytes, BPA {:?}/100)",
+                            snap.id, snap.model_name, snap.total_size_bytes, snap.bpa_health_score
+                        );
+                    }
+                }
+                "diff" => {
+                    let b_id = before.ok_or_else(|| "--before <snapshot_id> is required for diff.".to_string())?;
+                    let a_id = after.ok_or_else(|| "--after <snapshot_id> is required for diff.".to_string())?;
+                    let b = streamline_core::snapshots::load_snapshot_by_id(&b_id)?;
+                    let a = streamline_core::snapshots::load_snapshot_by_id(&a_id)?;
+                    let diff = streamline_core::snapshots::diff_snapshots(&b, &a);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())?);
+                    } else {
+                        println!(
+                            "Drift '{}': size {:+} bytes ({:+.1}%), {} table delta(s), {} schema/DAX delta(s)",
+                            diff.model_name,
+                            diff.size_delta_bytes,
+                            diff.size_delta_pct,
+                            diff.table_drifts.len(),
+                            diff.schema_drifts.len()
+                        );
+                    }
+                }
+                _ => {
+                    let list = streamline_core::snapshots::list_snapshots(model.as_deref())?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                    } else {
+                        for s in list {
+                            println!(
+                                "{}  {:24}  {:>12} B  BPA:{:?}",
+                                s.id, s.model_name, s.total_size_bytes, s.bpa_health_score
+                            );
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1763,8 +2019,73 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                         }
                     },
                     "sql_max_objects": { "type": "integer", "default": 60 },
-                    "focus": { "type": "string", "description": "Optional focus node (SQL table/view, model table, measure, or report visual/page) for full blast radius" }
+                    "focus": { "type": "string", "description": "Optional focus node (SQL table/view, model table, measure, or report visual/page) for full blast radius" },
+                    "include_live_reports": { "type": "boolean", "default": false, "description": "Discover live Power BI / Fabric Service reports bound to traced models" },
+                    "include_upstream_code": { "type": "boolean", "default": false, "description": "Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 Tier 1 & Tier 2 engines" },
+                    "force_refresh_cache": { "type": "boolean", "default": false },
+                    "repo_path": { "type": "string", "description": "Optional local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts) to stitch upstream code" },
+                    "html_out": { "type": "string", "description": "Optional output .html path to write Shareable Offline Interactive HTML Lineage Pack (requires --allow-write)" }
                 }
+            }
+        }),
+        json!({
+            "name": "dax_edit_measure",
+            "description": "Cross-platform DAX Measure Authoring Lite (TMDL or Live XMLA TMSL). Dry-run returns unified diff + 36-rule BPA pre-check; set apply=true (requires --allow-write) to save atomically or deploy via TMSL createOrReplace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "model": { "type": "string" },
+                    "tmdl_path": { "type": "string" },
+                    "table": { "type": "string" },
+                    "measure": { "type": "string" },
+                    "new_name": { "type": "string" },
+                    "expression": { "type": "string" },
+                    "description": { "type": "string" },
+                    "format_string": { "type": "string" },
+                    "display_folder": { "type": "string" },
+                    "is_hidden": { "type": "boolean" },
+                    "apply": { "type": "boolean", "default": false }
+                },
+                "required": ["table", "measure", "expression"]
+            }
+        }),
+        json!({
+            "name": "dax_snapshot",
+            "description": "Capture, list, or diff lightweight Model Memory & Schema Drift Snapshots (action: save | list | diff). Saving a snapshot writes to disk and requires `streamline mcp --allow-write`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "list", "diff"], "default": "list" },
+                    "connection": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "model": { "type": "string" },
+                    "tmdl_path": { "type": "string" },
+                    "before_id": { "type": "string" },
+                    "after_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "ci_gate",
+            "description": "Run Streamline Studio's PR Impact & Quality Gate (36-rule BPA + E2E lineage blast radius + Unused Measures audit + optional .vpax diff + PR Markdown summary).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tmdl_path": { "type": "string" },
+                    "report_path": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "before_vpax": { "type": "string" },
+                    "after_vpax": { "type": "string" },
+                    "focus": { "type": "string" },
+                    "max_bpa_errors": { "type": "integer", "default": 0 },
+                    "max_bpa_warnings": { "type": "integer", "default": 25 },
+                    "min_health_score": { "type": "integer", "default": 70 },
+                    "max_size_growth_pct": { "type": "number", "default": 25.0 },
+                    "fail_on_unused_measures": { "type": "boolean", "default": false }
+                },
+                "required": ["tmdl_path"]
             }
         }),
         json!({
@@ -2271,6 +2592,13 @@ pub async fn try_handle_dax_mcp_tool(
                     for item in arr.iter().take(24) {
                         if let Some(cname) = item.get("connection").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                             let pp = find_conn(cname)?;
+                            if pp.engine != EngineKind::PowerBi {
+                                return Err(format!(
+                                    "Power BI source '{}' uses engine '{}', not 'power_bi'.",
+                                    pp.name,
+                                    pp.engine.as_str()
+                                ));
+                            }
                             let db = item
                                 .get("database")
                                 .and_then(|v| v.as_str())
@@ -2337,16 +2665,137 @@ pub async fn try_handle_dax_mcp_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60)
                 .clamp(10, 250) as usize;
-            let graph = powerbi::build_e2e_lineage_multi_pbi(
+            let opts = streamline_core::models::E2eTraceOptions {
+                include_live_reports: args.get("include_live_reports").and_then(|v| v.as_bool()).unwrap_or(false),
+                include_upstream_code: args.get("include_upstream_code").and_then(|v| v.as_bool()).unwrap_or(false),
+                force_refresh_cache: args.get("force_refresh_cache").and_then(|v| v.as_bool()).unwrap_or(false),
+                repo_path: opt_str("repo_path").map(String::from),
+            };
+            let graph = powerbi::build_e2e_lineage_with_options(
                 &resolved_pbi_sources,
                 tmdl_p,
                 rep_p,
                 &resolved_sql_sources,
                 sql_max,
                 opt_str("focus"),
+                &opts,
             )
             .await?;
+            if let Some(html_out) = opt_str("html_out") {
+                if !allow_write {
+                    return Err("Writing HTML lineage pack to disk requires `streamline mcp --allow-write`.".to_string());
+                }
+                powerbi::write_e2e_lineage_html_pack(&graph, html_out)?;
+            }
             serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_edit_measure" => Some(async {
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            if apply && !allow_write {
+                return Err("Applying measure edits (TMDL write or Live XMLA TMSL deploy) requires `streamline mcp --allow-write`.".to_string());
+            }
+            let tmdl_p = opt_str("tmdl_path");
+            let pbi_profile = if tmdl_p.is_none() {
+                Some(build_ephemeral_profile(
+                    opt_str("connection"),
+                    opt_str("workspace"),
+                    opt_str("model"),
+                    None,
+                    None,
+                    find_conn,
+                )?)
+            } else {
+                None
+            };
+            let spec = streamline_dax::models::MeasureEditSpec {
+                table_name: args.get("table").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                measure_name: args.get("measure").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                new_name: opt_str("new_name").map(String::from),
+                expression: args.get("expression").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                description: args.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                format_string: args.get("format_string").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                display_folder: args.get("display_folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                is_hidden: args.get("is_hidden").and_then(|v| v.as_bool()),
+            };
+            if apply {
+                let res = powerbi::apply_measure_edit(pbi_profile.as_ref(), opt_str("model"), tmdl_p, &spec).await?;
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            } else {
+                let prev = powerbi::preview_measure_edit(pbi_profile.as_ref(), opt_str("model"), tmdl_p, &spec).await?;
+                serde_json::to_string_pretty(&prev).map_err(|e| e.to_string())
+            }
+        }
+        .await),
+        "dax_snapshot" => Some(async {
+            let action = opt_str("action").unwrap_or("list").to_ascii_lowercase();
+            match action.as_str() {
+                "save" => {
+                    if !allow_write {
+                        return Err(
+                            "Saving drift snapshots writes to disk and requires `streamline mcp --allow-write`."
+                                .to_string(),
+                        );
+                    }
+                    let tmdl_p = opt_str("tmdl_path");
+                    let pbi_profile = if tmdl_p.is_none() {
+                        Some(build_ephemeral_profile(
+                            opt_str("connection"),
+                            opt_str("workspace"),
+                            opt_str("model"),
+                            None,
+                            None,
+                            find_conn,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let snap = powerbi::capture_and_save_snapshot(pbi_profile.as_ref(), opt_str("model"), tmdl_p).await?;
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
+                }
+                "diff" => {
+                    let b_id = opt_str("before_id").ok_or_else(|| "before_id is required.".to_string())?;
+                    let a_id = opt_str("after_id").ok_or_else(|| "after_id is required.".to_string())?;
+                    let b = streamline_core::snapshots::load_snapshot_by_id(b_id)?;
+                    let a = streamline_core::snapshots::load_snapshot_by_id(a_id)?;
+                    let diff = streamline_core::snapshots::diff_snapshots(&b, &a);
+                    serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())
+                }
+                _ => {
+                    let list = streamline_core::snapshots::list_snapshots(opt_str("model"))?;
+                    serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
+                }
+            }
+        }
+        .await),
+        "ci_gate" => Some(async {
+            let tmdl_p = opt_str("tmdl_path").ok_or_else(|| "tmdl_path is required.".to_string())?.to_string();
+            let rep_p = opt_str("report_path").map(String::from);
+            let repo_p = opt_str("repo_path").map(String::from);
+            let b_vpax = opt_str("before_vpax").map(String::from);
+            let a_vpax = opt_str("after_vpax").map(String::from);
+            let focus = opt_str("focus").map(String::from);
+            let cfg = streamline_dax::models::CiGateConfig {
+                max_bpa_errors: args.get("max_bpa_errors").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                max_bpa_warnings: args.get("max_bpa_warnings").and_then(|v| v.as_u64()).unwrap_or(25) as usize,
+                min_health_score: args.get("min_health_score").and_then(|v| v.as_u64()).unwrap_or(70).min(100) as u8,
+                max_size_growth_pct: args.get("max_size_growth_pct").and_then(|v| v.as_f64()).unwrap_or(25.0),
+                fail_on_unused_measures: args.get("fail_on_unused_measures").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let rep = tokio::task::spawn_blocking(move || {
+                streamline_dax::ci_gate::evaluate_ci_gate(
+                    std::path::Path::new(&tmdl_p),
+                    rep_p.as_deref().map(std::path::Path::new),
+                    repo_p.as_deref().map(std::path::Path::new),
+                    b_vpax.as_deref().map(std::path::Path::new),
+                    a_vpax.as_deref().map(std::path::Path::new),
+                    focus.as_deref(),
+                    &cfg,
+                )
+            })
+            .await
+            .map_err(|e| format!("CI gate task failed: {}", e))??;
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())
         }
         .await),
         _ => None,
@@ -2813,16 +3262,169 @@ pub async fn try_handle_dax_rpc(
                 .get("focusNode")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty());
-            let graph = powerbi::build_e2e_lineage_multi_pbi(
-                &resolved_pbi_sources,
-                tmdl_p,
-                rep_p,
-                &resolved_sql_sources,
-                sql_max,
-                focus,
-            )
-            .await?;
+            let opts = streamline_core::models::E2eTraceOptions {
+                include_live_reports: params.get("includeLiveReports").and_then(|v| v.as_bool()).unwrap_or(false),
+                include_upstream_code: params.get("includeUpstreamCode").and_then(|v| v.as_bool()).unwrap_or(false),
+                force_refresh_cache: params.get("forceRefreshCache").and_then(|v| v.as_bool()).unwrap_or(false),
+                repo_path: params
+                    .get("repoPath")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from),
+            };
+            let tmdl_owned = tmdl_p.map(String::from);
+            let rep_owned = rep_p.map(String::from);
+            let focus_owned = focus.map(String::from);
+            let handle = tokio::spawn(async move {
+                powerbi::build_e2e_lineage_with_options(
+                    &resolved_pbi_sources,
+                    tmdl_owned.as_deref(),
+                    rep_owned.as_deref(),
+                    &resolved_sql_sources,
+                    sql_max,
+                    focus_owned.as_deref(),
+                    &opts,
+                )
+                .await
+            });
+            let seq = RPC_E2E_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
+                if let Some((_, prev)) = guard.replace((seq, handle.abort_handle())) {
+                    prev.abort();
+                }
+            }
+            let joined = handle.await;
+            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
+                if guard.as_ref().map(|(s, _)| *s) == Some(seq) {
+                    *guard = None;
+                }
+            }
+            let graph = match joined {
+                Ok(res) => res?,
+                Err(e) if e.is_cancelled() => return Err("Trace cancelled.".to_string()),
+                Err(e) => return Err(format!("E2E trace task failed: {}", e)),
+            };
             serde_json::to_value(graph).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_e2e_lineage_stop" => Some(async {
+            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
+                if let Some((_, handle)) = guard.take() {
+                    handle.abort();
+                }
+            }
+            Ok(json!({ "cancelled": true }))
+        }
+        .await),
+        "dax_export_e2e_html_pack" => Some(async {
+            let graph: streamline_dax::models::E2eLineageGraph = serde_json::from_value(
+                params.get("graph").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| format!("Invalid graph payload: {}", e))?;
+            let out_path = params
+                .get("outputPath")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "outputPath is required.".to_string())?
+                .to_string();
+            let bytes = tokio::task::spawn_blocking(move || {
+                powerbi::write_e2e_lineage_html_pack(&graph, &out_path)
+            })
+            .await
+            .map_err(|e| format!("HTML export task failed: {}", e))??;
+            Ok(json!({ "bytes": bytes }))
+        }
+        .await),
+        "dax_preview_measure_edit" | "dax_apply_measure_edit" => Some(async {
+            let is_apply = method == "dax_apply_measure_edit";
+            let tmdl_p = params
+                .get("tmdlPath")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let pbi_profile = if tmdl_p.is_none()
+                && params.get("profile").map(|v| !v.is_null()).unwrap_or(false)
+            {
+                Some(require_pbi(params)?)
+            } else {
+                None
+            };
+            let db = params
+                .get("database")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let spec: streamline_dax::models::MeasureEditSpec = serde_json::from_value(
+                params.get("spec").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| format!("Invalid MeasureEditSpec: {}", e))?;
+            if is_apply {
+                let res = powerbi::apply_measure_edit(pbi_profile.as_ref(), db, tmdl_p, &spec).await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            } else {
+                let prev = powerbi::preview_measure_edit(pbi_profile.as_ref(), db, tmdl_p, &spec).await?;
+                serde_json::to_value(prev).map_err(|e| e.to_string())
+            }
+        }
+        .await),
+        "dax_save_snapshot" => Some(async {
+            let tmdl_p = params
+                .get("tmdlPath")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let pbi_profile = if tmdl_p.is_none()
+                && params.get("profile").map(|v| !v.is_null()).unwrap_or(false)
+            {
+                Some(require_pbi(params)?)
+            } else {
+                None
+            };
+            let db = params.get("database").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let snap = powerbi::capture_and_save_snapshot(pbi_profile.as_ref(), db, tmdl_p).await?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_list_snapshots" => Some(async {
+            let mf = params.get("modelFilter").and_then(|v| v.as_str());
+            let list = streamline_core::snapshots::list_snapshots(mf)?;
+            serde_json::to_value(list).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_diff_snapshots" => Some(async {
+            let b_id = params.get("beforeId").and_then(|v| v.as_str()).ok_or_else(|| "beforeId is required.".to_string())?;
+            let a_id = params.get("afterId").and_then(|v| v.as_str()).ok_or_else(|| "afterId is required.".to_string())?;
+            let b = streamline_core::snapshots::load_snapshot_by_id(b_id)?;
+            let a = streamline_core::snapshots::load_snapshot_by_id(a_id)?;
+            let diff = streamline_core::snapshots::diff_snapshots(&b, &a);
+            serde_json::to_value(diff).map_err(|e| e.to_string())
+        }
+        .await),
+        "dax_ci_gate" => Some(async {
+            let tmdl_p = params
+                .get("tmdlPath")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "tmdlPath is required.".to_string())?
+                .to_string();
+            let rep_p = params.get("reportPath").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from);
+            let repo_p = params.get("repoPath").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from);
+            let b_vpax = params.get("beforeVpax").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from);
+            let a_vpax = params.get("afterVpax").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from);
+            let focus = params.get("focusNode").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(String::from);
+            let cfg: streamline_dax::models::CiGateConfig = params
+                .get("config")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let rep = tokio::task::spawn_blocking(move || {
+                streamline_dax::ci_gate::evaluate_ci_gate(
+                    std::path::Path::new(&tmdl_p),
+                    rep_p.as_deref().map(std::path::Path::new),
+                    repo_p.as_deref().map(std::path::Path::new),
+                    b_vpax.as_deref().map(std::path::Path::new),
+                    a_vpax.as_deref().map(std::path::Path::new),
+                    focus.as_deref(),
+                    &cfg,
+                )
+            })
+            .await
+            .map_err(|e| format!("CI gate task failed: {}", e))??;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         .await),
         _ => None,

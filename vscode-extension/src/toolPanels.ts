@@ -7,12 +7,18 @@ import {
   AllQueriesEvent,
   BenchmarkReport,
   BpaReport,
+  CiGateReport,
   ConnectionProfile,
   DiffReport,
   E2eLineageGraph,
   ErGraph,
   LoadTestReport,
+  MeasureEditApplyResult,
+  MeasureEditPreview,
+  MeasureEditSpec,
   MeasureLineageGraph,
+  ModelDriftDiff,
+  ModelDriftSnapshot,
   RefreshHistoryEntry,
   StreamlineRpcClient,
   TableProfileReport,
@@ -37,6 +43,9 @@ function escapeHtml(val: unknown): string {
 
 function safeDiffStatusClass(status: unknown): string {
   const s = String(status ?? "").toLowerCase();
+  if (s === "changed") {
+    return "st-modified";
+  }
   if (s === "same" || s === "added" || s === "modified" || s === "removed") {
     return `st-${s}`;
   }
@@ -1378,23 +1387,27 @@ export function openRefreshHistoryPanel(modelName: string, entries: RefreshHisto
   </body></html>`;
 }
 
+const E2E_STAGES = [
+  { key: "source_system", title: "SOURCE SYSTEMS", accent: "var(--vscode-charts-lines, #475569)" },
+  { key: "upstream_code", title: "NOTEBOOKS / PIPELINES / PROCS", accent: "var(--vscode-charts-orange, #ea580c)" },
+  { key: "sql_table", title: "SOURCES & TABLES", accent: "var(--vscode-charts-blue, #0284c7)" },
+  { key: "sql_view", title: "SQL VIEWS", accent: "var(--vscode-charts-blue, #0891b2)" },
+  { key: "upstream_model", title: "MODELS / DATAFLOWS / SHEETS", accent: "var(--vscode-charts-yellow, #d97706)" },
+  { key: "pbi_table", title: "MODEL TABLES", accent: "var(--vscode-charts-yellow, #b45309)" },
+  { key: "dax_measure", title: "DAX MEASURES", accent: "var(--vscode-charts-green, #059669)" },
+  { key: "report_page", title: "REPORT PAGES", accent: "var(--vscode-charts-red, #db2777)" },
+  { key: "report_visual", title: "REPORT VISUALS", accent: "var(--vscode-charts-purple, #7c3aed)" },
+] as const;
+
 function buildE2eLineageSvg(graph: E2eLineageGraph): string {
   if (!graph.nodes.length) {
     return `<div class="muted">No nodes to draw.</div>`;
   }
-  const stages = [
-    { key: "sql_table", title: "SOURCES & TABLES", accent: "#38bdf8" },
-    { key: "sql_view", title: "SQL VIEWS", accent: "#22d3ee" },
-    { key: "upstream_model", title: "MODELS / DATAFLOWS / SHEETS", accent: "#f59e0b" },
-    { key: "pbi_table", title: "MODEL TABLES", accent: "#eab308" },
-    { key: "dax_measure", title: "DAX MEASURES", accent: "#34d399" },
-    { key: "report_visual", title: "REPORT VISUALS", accent: "#a855f7" },
-    { key: "report_page", title: "REPORT PAGES", accent: "#ec4899" },
-  ];
-  const nodeW = 192;
-  const nodeH = 50;
-  const colGap = 236;
-  const rowGap = 66;
+  const stages = E2E_STAGES;
+  const nodeW = 204;
+  const nodeH = 56;
+  const colGap = 248;
+  const rowGap = 72;
   const padX = 20;
   const headerH = 38;
   const padY = 16;
@@ -1402,7 +1415,7 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   const predsByStage = new Map<string, string[]>();
   for (const e of graph.edges) {
-    if (e.from_id === e.to_id || e.edge_type === "sql_fk") continue;
+    if (e.from_id === e.to_id || e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
     const fromN = nodeById.get(e.from_id);
     const toN = nodeById.get(e.to_id);
     if (!fromN || !toN || fromN.stage !== toN.stage) continue;
@@ -1416,8 +1429,186 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
   let colIdx = 0;
   let maxRows = 1;
 
+  const sortLane = (list: typeof graph.nodes) => {
+    list.sort((a, b) => {
+      const fa = a.role === "focus" ? -1 : 0;
+      const fb = b.role === "focus" ? -1 : 0;
+      if (fa !== fb) return fa - fb;
+      const deg = b.upstream_count + b.downstream_count - (a.upstream_count + a.downstream_count);
+      return deg !== 0 ? deg : a.label.localeCompare(b.label);
+    });
+  };
+  const inferDbLabel = (list: typeof graph.nodes): string | null => {
+    const counts = new Map<string, number>();
+    for (const n of list) {
+      const parts = (n.subtitle || "").split("·").map((p) => p.trim()).filter(Boolean);
+      const dbName = (parts.length >= 2 ? parts[1] : "").split(".")[0]?.trim() ?? "";
+      if (dbName && !/^(upstream|downstream|focus|model|table|view)$/i.test(dbName)) {
+        counts.set(dbName, (counts.get(dbName) ?? 0) + 1);
+      }
+    }
+    if (counts.size === 0) return null;
+    let best: string | null = null;
+    let bestCnt = 0;
+    for (const [db, cnt] of counts.entries()) {
+      if (cnt > bestCnt) { best = db; bestCnt = cnt; }
+    }
+    if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) return best;
+    if (Array.from(counts.keys()).some((k) => /bronze|raw|landing/i.test(k))) return "BRONZE / SOURCE";
+    return null;
+  };
+  const emitLane = (stageKey: string, title: string, accent: string, list: typeof graph.nodes) => {
+    if (!list.length) return;
+    sortLane(list);
+    maxRows = Math.max(maxRows, list.length);
+    const bx = padX + colIdx * colGap - 10;
+    list.forEach((n, ri) => {
+      pos.set(n.id, { x: padX + colIdx * colGap, y: headerH + padY + ri * rowGap });
+    });
+    const maxLbl = 24;
+    const shownTitle = title.length > maxLbl ? title.slice(0, maxLbl - 1) + "…" : title;
+    bands.push(
+      `<text class="e2e-band-lbl" data-stage="${stageKey}" x="${bx + 10}" y="24" fill="${accent}" font-size="9.5" font-weight="800"><title>${escapeHtml(title)} (${list.length})</title>${escapeHtml(shownTitle)} (${list.length})</text>`
+    );
+    colIdx++;
+  };
+
+  // 1. Source Systems
+  const srcNodes = graph.nodes.filter((n) => n.stage === "source_system").slice(0, 150);
+  if (srcNodes.length > 0) {
+    emitLane("source_system", "SOURCE SYSTEMS", stages[0].accent, srcNodes);
+  }
+
+  // 2. Medallion Hop Swim Lanes (Notebooks/Pipelines <-> Bronze/Silver/Gold Tables)
+  const medNodes = graph.nodes.filter((n) => n.stage === "upstream_code" || n.stage === "sql_table").slice(0, 300);
+  if (medNodes.length > 0) {
+    const medIds = new Set(medNodes.map((n) => n.id));
+    const medPreds = new Map<string, string[]>();
+    const medSuccs = new Map<string, string[]>();
+    const medHasOut = new Set<string>();
+    const pairSet = new Set<string>();
+    for (const e of graph.edges) {
+      if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
+      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
+      pairSet.add(`${e.from_id}->${e.to_id}`);
+    }
+    for (const e of graph.edges) {
+      if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
+      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
+      if (pairSet.has(`${e.to_id}->${e.from_id}`)) continue;
+      const pArr = medPreds.get(e.to_id) ?? [];
+      if (!pArr.includes(e.from_id)) pArr.push(e.from_id);
+      medPreds.set(e.to_id, pArr);
+      const sArr = medSuccs.get(e.from_id) ?? [];
+      if (!sArr.includes(e.to_id)) sArr.push(e.to_id);
+      medSuccs.set(e.from_id, sArr);
+      medHasOut.add(e.from_id);
+    }
+    const hop = new Map<string, number>();
+    for (const n of medNodes) hop.set(n.id, 0);
+    const maxPasses = Math.min(medNodes.length, 14);
+    for (let p = 0; p < maxPasses; p++) {
+      let changed = false;
+      for (const n of medNodes) {
+        const ps = medPreds.get(n.id);
+        if (!ps) continue;
+        let best = hop.get(n.id) ?? 0;
+        for (const pid of ps) {
+          const pr = hop.get(pid) ?? 0;
+          if (pr + 1 > best) best = Math.min(13, pr + 1);
+        }
+        if (best !== (hop.get(n.id) ?? 0)) { hop.set(n.id, best); changed = true; }
+      }
+      if (!changed) break;
+    }
+    let maxTableHop = 0;
+    let maxCodeHop = -1;
+    for (const n of medNodes) {
+      if (n.stage === "sql_table") maxTableHop = Math.max(maxTableHop, hop.get(n.id) ?? 0);
+      else if (n.stage === "upstream_code") maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) ?? 0);
+    }
+    const terminalTableHop = Math.max(maxTableHop, maxCodeHop + 1);
+    for (const n of medNodes) {
+      if (n.stage === "sql_table" && !medHasOut.has(n.id)) hop.set(n.id, terminalTableHop);
+      else if (n.stage === "upstream_code" && !medHasOut.has(n.id)) hop.set(n.id, Math.max(hop.get(n.id) ?? 0, terminalTableHop - 1));
+    }
+    // ALAP pull-right compaction
+    for (let p = 0; p < maxPasses; p++) {
+      let changed = false;
+      for (const n of medNodes) {
+        const ss = medSuccs.get(n.id);
+        if (!ss || ss.length === 0) continue;
+        let minSucc = Infinity;
+        for (const sid of ss) {
+          const sr = hop.get(sid) ?? 0;
+          if (sr < minSucc) minSucc = sr;
+        }
+        const targetHop = minSucc - 1;
+        const curHop = hop.get(n.id) ?? 0;
+        if (targetHop > curHop && Number.isFinite(targetHop)) {
+          hop.set(n.id, targetHop);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    const distinctHops = Array.from(new Set(medNodes.map((n) => hop.get(n.id) ?? 0))).sort((a, b) => a - b);
+    const rawLanes: { stage: "upstream_code" | "sql_table"; list: typeof graph.nodes }[] = [];
+    for (const h of distinctHops) {
+      const codes = medNodes.filter((n) => n.stage === "upstream_code" && (hop.get(n.id) ?? 0) === h);
+      const tables = medNodes.filter((n) => n.stage === "sql_table" && (hop.get(n.id) ?? 0) === h);
+      if (codes.length > 0) rawLanes.push({ stage: "upstream_code", list: codes });
+      if (tables.length > 0) rawLanes.push({ stage: "sql_table", list: tables });
+    }
+    const lanes: { stage: "upstream_code" | "sql_table"; list: typeof graph.nodes }[] = [];
+    for (const lane of rawLanes) {
+      const prev = lanes[lanes.length - 1];
+      if (prev && prev.stage === lane.stage) {
+        const prevIds = new Set(prev.list.map((n) => n.id));
+        const hasEdgeBetween = lane.list.some((n) => (medPreds.get(n.id) ?? []).some((pid) => prevIds.has(pid)));
+        if (!hasEdgeBetween) {
+          prev.list.push(...lane.list);
+          continue;
+        }
+      }
+      lanes.push({ stage: lane.stage, list: [...lane.list] });
+    }
+    const codeCnt = lanes.filter((l) => l.stage === "upstream_code").length;
+    const tblCnt = lanes.filter((l) => l.stage === "sql_table").length;
+    const usedTblLabels = new Set<string>();
+    let cIdx = 0;
+    let tIdx = 0;
+    for (const lane of lanes) {
+      if (lane.stage === "upstream_code") {
+        cIdx++;
+        emitLane("upstream_code", codeCnt > 1 ? `NOTEBOOKS / PROCS · HOP ${cIdx}` : "NOTEBOOKS / PIPELINES / PROCS", stages[1].accent, lane.list);
+      } else {
+        tIdx++;
+        const isLastTbl = tIdx === tblCnt;
+        const dbLbl = inferDbLabel(lane.list);
+        let title: string;
+        if (tblCnt > 1) {
+          if (dbLbl) {
+            const shortDb = dbLbl.length > 16 ? dbLbl.slice(0, 15) + "…" : dbLbl;
+            const suf = !isLastTbl && dbLbl !== "BRONZE / SOURCE" ? "INPUTS" : "TABLES";
+            title = `${shortDb.toUpperCase()} · ${suf}`;
+          } else {
+            title = isLastTbl ? "OUTPUT TABLES" : `UPSTREAM TABLES · HOP ${tIdx}`;
+          }
+        } else {
+          const shortDb = dbLbl && dbLbl.length > 16 ? dbLbl.slice(0, 15) + "…" : dbLbl;
+          title = shortDb && codeCnt > 0 ? `${shortDb.toUpperCase()} · TABLES` : "SOURCES & TABLES";
+        }
+        if (usedTblLabels.has(title)) title = `${title} (${tIdx})`;
+        usedTblLabels.add(title);
+        emitLane("sql_table", title, stages[2].accent, lane.list);
+      }
+    }
+  }
+
   for (const st of stages) {
-    const stageNodes = graph.nodes.filter((n) => n.stage === st.key).slice(0, 120);
+    if (st.key === "source_system" || st.key === "upstream_code" || st.key === "sql_table") continue;
+    const stageNodes = graph.nodes.filter((n) => n.stage === st.key).slice(0, 150);
     if (stageNodes.length === 0) continue;
 
     const subRank = new Map<string, number>();
@@ -1452,13 +1643,7 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
     const startCol = colIdx;
     for (const k of keys) {
       const list = buckets.get(k) ?? [];
-      list.sort((a, b) => {
-        const fa = a.role === "focus" ? -1 : 0;
-        const fb = b.role === "focus" ? -1 : 0;
-        if (fa !== fb) return fa - fb;
-        const deg = b.upstream_count + b.downstream_count - (a.upstream_count + a.downstream_count);
-        return deg !== 0 ? deg : a.label.localeCompare(b.label);
-      });
+      sortLane(list);
       maxRows = Math.max(maxRows, list.length);
       list.forEach((n, ri) => {
         pos.set(n.id, { x: padX + colIdx * colGap, y: headerH + padY + ri * rowGap });
@@ -1467,8 +1652,11 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
     }
 
     const bx = padX + startCol * colGap - 10;
+    const spanCols = Math.max(1, colIdx - startCol);
+    const maxStageChars = spanCols > 1 ? 48 : 24;
+    const shownStageTitle = st.title.length > maxStageChars ? st.title.slice(0, maxStageChars - 1) + "…" : st.title;
     bands.push(
-      `<text x="${bx + 10}" y="24" fill="${st.accent}" font-size="10" font-weight="800">${escapeHtml(st.title)}</text>`
+      `<text class="e2e-band-lbl" data-stage="${st.key}" x="${bx + 10}" y="24" fill="${st.accent}" font-size="9.5" font-weight="800"><title>${escapeHtml(st.title)} (${stageNodes.length})</title>${escapeHtml(shownStageTitle)} (${stageNodes.length})</text>`
     );
   }
 
@@ -1477,25 +1665,35 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
 
   const edgeSvg = graph.edges
     .map((e) => {
+      if (e.edge_type === "visual_binding") return "";
       const a = pos.get(e.from_id);
       const b = pos.get(e.to_id);
       if (!a || !b) return "";
+      const fromStage = nodeById.get(e.from_id)?.stage || "";
+      const toStage = nodeById.get(e.to_id)?.stage || "";
       const isFk = e.edge_type === "sql_fk";
       const x1 = a.x + nodeW;
       const y1 = a.y + nodeH / 2;
       const x2 = b.x;
       const y2 = b.y + nodeH / 2;
-      const d =
-        a.x < b.x
-          ? `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`
-          : `M ${x1} ${y1} C ${x1 + 28} ${y1}, ${x1 + 28} ${y2}, ${b.x + nodeW} ${y2}`;
-      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" data-edge-type="${escapeHtml(e.edge_type)}" d="${d}" fill="none" stroke="${isFk ? "#fbbf24" : "#38bdf8"}" stroke-width="${
+      let d: string;
+      if (a.x < b.x) {
+        d = `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`;
+      } else if (a.x > b.x) {
+        const bx1 = a.x;
+        const bx2 = b.x + nodeW;
+        const midX = (bx1 + bx2) / 2;
+        d = `M ${bx1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${bx2} ${y2}`;
+      } else {
+        d = `M ${x1} ${y1} C ${x1 + 28} ${y1}, ${x1 + 28} ${y2}, ${b.x + nodeW} ${y2}`;
+      }
+      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" data-from-stage="${escapeHtml(fromStage)}" data-to-stage="${escapeHtml(toStage)}" data-edge-type="${escapeHtml(e.edge_type)}" d="${d}" fill="none" stroke="${isFk ? "#fbbf24" : "#38bdf8"}" stroke-width="${
         isFk ? "1.1" : "1.5"
       }"${isFk ? ` stroke-dasharray="4 3"` : ""} marker-end="${isFk ? "url(#e2e-vsc-fk)" : "url(#e2e-vsc-arr)"}" />`;
     })
     .join("");
 
-  const stageAccent = new Map(stages.map((s) => [s.key, s.accent]));
+  const stageAccent = new Map<string, string>(stages.map((s) => [s.key, s.accent]));
   const nodeSvg = graph.nodes
     .filter((n) => pos.has(n.id))
     .map((n) => {
@@ -1508,15 +1706,29 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
           : n.role === "upstream"
           ? "#34d399"
           : stageAccent.get(n.stage) || "#38bdf8";
-      const lbl = n.label.length > 23 ? `${n.label.slice(0, 22)}…` : n.label;
-      const sub = n.subtitle.length > 29 ? `${n.subtitle.slice(0, 28)}…` : n.subtitle;
-      return `<g class="e2e-node" data-id="${escapeHtml(n.id)}" transform="translate(${p.x},${p.y})">
-        <title>${escapeHtml(`${n.label} — ${n.subtitle}${n.description ? `\n${n.description}` : ""}\nClick to spotlight lineage`)}</title>
+      const lbl = n.label.length > 24 ? `${n.label.slice(0, 23)}…` : n.label;
+      const sub = n.subtitle.length > 30 ? `${n.subtitle.slice(0, 29)}…` : n.subtitle;
+      const badgeParts: string[] = [];
+      if (n.page_visibility && n.page_visibility !== "Visible") {
+        badgeParts.push(n.page_visibility.toUpperCase());
+      } else if (n.is_hidden) {
+        badgeParts.push("HIDDEN");
+      }
+      if (Array.isArray(n.binding_roles) && n.binding_roles.length > 0) {
+        badgeParts.push(n.binding_roles[0]);
+      }
+      const badgeText = badgeParts.join(" · ");
+      const badgeSvg = badgeText
+        ? `<text x="10" y="50" fill="${stageAccent.get(n.stage) || "#38bdf8"}" font-size="8.5" font-weight="700">${escapeHtml(badgeText.slice(0, 32))}</text>`
+        : "";
+      return `<g class="e2e-node" data-id="${escapeHtml(n.id)}" data-stage="${escapeHtml(n.stage)}" transform="translate(${p.x},${p.y})">
+        <title>${escapeHtml(`${n.label} — ${n.subtitle}${badgeText ? ` [${badgeText}]` : ""}${n.description ? `\n${n.description}` : ""}\nClick to spotlight lineage`)}</title>
         <rect width="${nodeW}" height="${nodeH}" rx="7" ry="7" fill="rgba(128,128,128,0.10)" stroke="${stroke}" stroke-width="${
         n.role === "focus" ? "2.4" : "1.4"
-      }" />
-        <text x="10" y="21" fill="currentColor" font-size="11" font-weight="700">${escapeHtml(lbl)}</text>
-        <text x="10" y="38" fill="currentColor" opacity="0.65" font-size="9.5">${escapeHtml(sub)}</text>
+      }"${n.is_hidden ? ` stroke-dasharray="4 2"` : ""} />
+        <text x="10" y="20" fill="currentColor" font-size="11" font-weight="700">${escapeHtml(lbl)}</text>
+        <text x="10" y="36" fill="currentColor" opacity="0.65" font-size="9.5">${escapeHtml(sub)}</text>
+        ${badgeSvg}
       </g>`;
     })
     .join("");
@@ -1537,6 +1749,17 @@ export interface E2ePanelActions {
   attachedSqlDbs?: string[];
   hasPbiConnection?: boolean;
   onOpenOrRun?: (node: E2eLineageGraph["nodes"][number], autoRun: boolean) => Promise<void>;
+  onExportHtmlPack?: () => Promise<void>;
+  onEditMeasure?: (node: E2eLineageGraph["nodes"][number]) => Promise<void>;
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelActions): void {
@@ -1549,7 +1772,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
   const nonce = crypto.randomBytes(16).toString("hex");
   const svg = buildE2eLineageSvg(graph);
   const rows = graph.nodes
-    .slice(0, 150)
+    .slice(0, 200)
     .map(
       (n) => `<tr class="e2e-row" data-id="${escapeHtml(n.id)}">
         <td><span class="pill">${escapeHtml(n.stage)}</span></td>
@@ -1567,12 +1790,65 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       ? `<div class="warn-box">${graph.warnings.map((w) => escapeHtml(w)).join("<br/>")}</div>`
       : "";
 
-  const safeNodesJson = JSON.stringify(graph.nodes)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
+  const stageCounts = new Map<string, number>();
+  for (const n of graph.nodes) {
+    stageCounts.set(n.stage, (stageCounts.get(n.stage) ?? 0) + 1);
+  }
+  const stageToggleHtml = E2E_STAGES.filter((s) => (stageCounts.get(s.key) ?? 0) > 0)
+    .map(
+      (s) =>
+        `<button class="btn btn-xs stage-toggle" data-stage="${s.key}" title="Click to hide/show stage">${escapeHtml(s.title)} (${stageCounts.get(s.key)})</button>`
+    )
+    .join("");
+
+  const unusedAudit = graph.unused_audit;
+  const unusedMeasures = unusedAudit?.unused_measures ?? [];
+  const unusedColumns = unusedAudit?.unused_columns ?? [];
+  const unusedHtml = unusedAudit
+    ? `<details class="audit-drawer">
+        <summary>
+          <strong>Unused Measures &amp; Orphan Columns Audit</strong>
+          <span class="pill">${unusedAudit.reports_scanned} reports scanned</span>
+          <span class="pill">${unusedMeasures.length} / ${unusedAudit.total_measures} unused measures</span>
+          <span class="pill">${unusedColumns.length} / ${unusedAudit.total_columns} orphan columns</span>
+        </summary>
+        ${unusedAudit.note ? `<div class="muted mt-6">${escapeHtml(unusedAudit.note)}</div>` : ""}
+        <div class="audit-grid">
+          <div>
+            <h4>Unused Measures (${unusedMeasures.length})</h4>
+            ${
+              unusedMeasures.length === 0
+                ? `<div class="muted">All measures are referenced in downstream reports or other measures.</div>`
+                : `<table><thead><tr><th>Model</th><th>Table</th><th>Measure</th><th>Reason</th></tr></thead><tbody>${unusedMeasures
+                    .slice(0, 100)
+                    .map(
+                      (u) =>
+                        `<tr><td>${escapeHtml(u.model_name)}</td><td>${escapeHtml(u.table_name)}</td><td><code>${escapeHtml(u.name)}</code></td><td class="muted">${escapeHtml(u.reason)}</td></tr>`
+                    )
+                    .join("")}</tbody></table>`
+            }
+          </div>
+          <div>
+            <h4>Orphan Columns (${unusedColumns.length})</h4>
+            ${
+              unusedColumns.length === 0
+                ? `<div class="muted">No orphan columns detected.</div>`
+                : `<table><thead><tr><th>Model</th><th>Table</th><th>Column</th><th>Reason</th></tr></thead><tbody>${unusedColumns
+                    .slice(0, 100)
+                    .map(
+                      (u) =>
+                        `<tr><td>${escapeHtml(u.model_name)}</td><td>${escapeHtml(u.table_name)}</td><td><code>${escapeHtml(u.name)}</code></td><td class="muted">${escapeHtml(u.reason)}</td></tr>`
+                    )
+                    .join("")}</tbody></table>`
+            }
+          </div>
+        </div>
+      </details>`
+    : "";
+
+  const safeNodesJson = safeInlineJson(graph.nodes);
+  const safeEdgesJson = safeInlineJson(graph.edges);
+  const safePagesJson = safeInlineJson(graph.report_pages || []);
 
   const panZoom = svgPanZoomAssets();
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
@@ -1580,10 +1856,12 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     ${baseStyle(
       nonce,
       `${panZoom.css}
-       .e2e-split { display: grid; grid-template-columns: minmax(0, 1fr) 365px; gap: 12px; align-items: stretch; margin-bottom: 14px; }
+       .e2e-split { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 12px; align-items: stretch; margin-bottom: 14px; }
        @media (max-width: 900px) { .e2e-split { grid-template-columns: 1fr; } }
        .e2e-canvas-col { min-width: 0; display: flex; flex-direction: column; }
        .e2e-canvas-col .svg-wrap { flex: 1; margin-bottom: 0; max-height: 72vh; min-height: 440px; }
+       .stage-bar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
+       .stage-toggle.is-collapsed { opacity: 0.42; text-decoration: line-through; }
        .e2e-inspector { border: 1px solid var(--vscode-panel-border, #333); border-radius: 6px; background: var(--vscode-sideBar-background); padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: 72vh; min-height: 440px; overflow: hidden; }
        .insp-empty { color: var(--vscode-descriptionForeground); font-size: 12px; line-height: 1.5; padding: 8px 4px; }
        .insp-hdr-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -1599,17 +1877,17 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .insp-box-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
        .insp-box-lbl { font-size: 10px; font-weight: 700; opacity: 0.72; letter-spacing: 0.04em; }
        .insp-box-actions { display: flex; align-items: center; gap: 3px; }
-       .insp-actions { display: flex; gap: 6px; }
+       .insp-actions { display: flex; gap: 6px; flex-wrap: wrap; }
        .insp-actions .btn { flex: 1; justify-content: center; text-align: center; padding: 5px 10px; font-size: 11.5px; }
        .btn-xs { padding: 2px 6px; font-size: 10px; border-radius: 3px; }
        .btn-run { background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: 600; }
        .btn-run:hover { background: var(--vscode-button-hoverBackground); }
        .insp-desc { font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 96px; overflow-y: auto; }
        .insp-box.is-expanded .insp-desc { max-height: none; flex: 1; }
-       .insp-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 6px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); }
-       .insp-tab { height: 24px; border: none; border-radius: 4px; font-size: 11px; font-weight: 500; cursor: pointer; background: transparent; color: var(--vscode-descriptionForeground); }
+       .insp-tabs { display: flex; gap: 4px; padding: 3px; border-radius: 6px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); }
+       .insp-tab { flex: 1; height: 24px; border: none; border-radius: 4px; font-size: 11px; font-weight: 500; cursor: pointer; background: transparent; color: var(--vscode-descriptionForeground); }
        .insp-tab.is-active { background: var(--vscode-sideBar-background); color: var(--vscode-foreground); font-weight: 700; }
-       .insp-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 5px; }
+       .insp-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 5px; overflow: hidden; }
        .insp-code { margin: 0; padding: 9px; border-radius: 5px; border: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); font-family: var(--vscode-editor-font-family); font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; overflow: auto; flex: 1; min-height: 0; max-height: none; }
        .insp-code.no-wrap { white-space: pre; overflow-wrap: normal; }
        .insp-search { width: 100%; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); background: var(--vscode-input-background); color: var(--vscode-input-foreground); font-size: 11px; }
@@ -1622,6 +1900,19 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .insp-col-desc { margin-top: 4px; font-size: 11px; line-height: 1.45; color: var(--vscode-descriptionForeground); white-space: pre-wrap; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
        .insp-col-card.is-open .insp-col-desc { display: block; overflow: visible; }
        .insp-col-more { margin-top: 3px; font-size: 10px; font-weight: 600; color: var(--vscode-textLink-foreground, #38bdf8); }
+       .wf-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+       .wf-page-card { padding: 8px; border-radius: 6px; border: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); }
+       .wf-page-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 11px; font-weight: 700; }
+       .wf-canvas { position: relative; width: 100%; border: 1px solid var(--vscode-panel-border); border-radius: 4px; background: rgba(128,128,128,0.06); overflow: hidden; }
+       .wf-box { position: absolute; border: 1px solid rgba(148,163,184,0.55); border-radius: 3px; background: rgba(148,163,184,0.12); padding: 2px 4px; font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+       .wf-box.is-hit { border: 2px solid #a855f7; background: rgba(168,85,247,0.24); font-weight: 700; z-index: 2; }
+       .wf-box.is-hidden-vis { border-style: dashed; opacity: 0.72; }
+       .audit-drawer { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; background: var(--vscode-sideBar-background); }
+       .mt-6 { margin-top: 6px; }
+       .audit-drawer summary { cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+       .audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+       @media (max-width: 900px) { .audit-grid { grid-template-columns: 1fr; } }
+       .audit-grid h4 { margin: 0 0 6px; font-size: 11.5px; }
        .is-hidden { display: none; }
        .e2e-node { cursor: pointer; transition: opacity 140ms ease; }
        .e2e-edge { transition: opacity 140ms ease; }
@@ -1629,6 +1920,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .e2e-row:hover { background: var(--vscode-list-hoverBackground); }
        .is-dim { opacity: 0.12; }
        .is-edge-dim { opacity: 0.05; }
+       .stage-hidden { display: none; }
        .warn-box { padding: 8px 10px; border: 1px solid var(--vscode-editorWarning-foreground, #b45309); border-radius: 6px; color: var(--vscode-editorWarning-foreground, #b45309); margin-bottom: 12px; font-size: 12px; }
        pre { padding: 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; overflow: auto; }`
     )}
@@ -1639,35 +1931,73 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       <span class="pill">${graph.edges.length} edges</span>
       ${graph.focus_node ? `<span class="pill">Upstream: ${graph.upstream_count} · Blast Radius: ${graph.downstream_count}</span>` : ""}
       <span class="spacer"></span>
+      ${actions?.onExportHtmlPack ? `<button class="btn" id="exportHtmlPack">Export Offline HTML Pack</button>` : ""}
       <button class="btn" id="copyMermaid">Copy Mermaid</button>
     </div>
     ${warnBanner}
+    <div class="stage-bar"><span class="muted">Stages (click to toggle):</span>${stageToggleHtml}</div>
     ${panZoom.toolbarHtml}
     <div class="e2e-split">
       <div class="e2e-canvas-col">
         <div class="svg-wrap">${svg}</div>
       </div>
       <aside class="e2e-inspector" id="e2eInspector">
-        <div class="insp-empty">Click any node in the graph (or any row below) to spotlight its lineage and inspect its SQL, Power Query M, DAX definition, descriptions, and columns.</div>
+        <div class="insp-empty">Click any node in the graph (or any row below) to spotlight its exact lineage, inspect its SQL / PySpark / Power Query M / DAX / bindings, or preview its Report Page Wireframe.</div>
       </aside>
     </div>
+    ${unusedHtml}
     <h3>Nodes (${graph.nodes.length})</h3>
     <table><thead><tr><th>Stage</th><th>Object</th><th>Source / Context</th><th>Role</th><th>Up</th><th>Down</th></tr></thead><tbody>${rows}</tbody></table>
     <h3>Mermaid Flowchart</h3>
     <pre>${escapeHtml(graph.mermaid)}</pre>
     <script id="e2eNodesData" type="application/json">${safeNodesJson}</script>
+    <script id="e2eEdgesData" type="application/json">${safeEdgesJson}</script>
+    <script id="e2ePagesData" type="application/json">${safePagesJson}</script>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
       document.getElementById("copyMermaid").addEventListener("click", () => vscode.postMessage({ type: "copyMermaid" }));
+      const exportBtn = document.getElementById("exportHtmlPack");
+      if (exportBtn) exportBtn.addEventListener("click", () => vscode.postMessage({ type: "exportHtmlPack" }));
       ${panZoom.script}
       (function initE2eInspectorAndSpotlight() {
         const nodesDataEl = document.getElementById("e2eNodesData");
+        const edgesDataEl = document.getElementById("e2eEdgesData");
+        const pagesDataEl = document.getElementById("e2ePagesData");
         const inspector = document.getElementById("e2eInspector");
         const allNodes = nodesDataEl ? JSON.parse(nodesDataEl.textContent || "[]") : [];
+        const allEdges = edgesDataEl ? JSON.parse(edgesDataEl.textContent || "[]") : [];
+        const reportPages = pagesDataEl ? JSON.parse(pagesDataEl.textContent || "[]") : [];
         const nodeById = new Map(allNodes.map((n) => [n.id, n]));
         const svgNodes = Array.from(document.querySelectorAll(".e2e-node"));
         const svgEdges = Array.from(document.querySelectorAll(".e2e-edge"));
+        const bandLabels = Array.from(document.querySelectorAll(".e2e-band-lbl"));
         const tableRows = Array.from(document.querySelectorAll(".e2e-row"));
+        const hiddenStages = new Set();
+
+        document.querySelectorAll(".stage-toggle").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const st = btn.getAttribute("data-stage");
+            if (!st) return;
+            if (hiddenStages.has(st)) {
+              hiddenStages.delete(st);
+              btn.classList.remove("is-collapsed");
+            } else {
+              hiddenStages.add(st);
+              btn.classList.add("is-collapsed");
+            }
+            svgNodes.forEach((n) => {
+              n.classList.toggle("stage-hidden", hiddenStages.has(n.getAttribute("data-stage") || ""));
+            });
+            bandLabels.forEach((b) => {
+              b.classList.toggle("stage-hidden", hiddenStages.has(b.getAttribute("data-stage") || ""));
+            });
+            svgEdges.forEach((e) => {
+              const fs = e.getAttribute("data-from-stage") || "";
+              const ts = e.getAttribute("data-to-stage") || "";
+              e.classList.toggle("stage-hidden", hiddenStages.has(fs) || hiddenStages.has(ts));
+            });
+          });
+        });
 
         function formatEmbeddedSql(sql, baseIndent) {
           const unescaped = sql
@@ -1763,30 +2093,102 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
 
         const outAdj = new Map();
         const inAdj = new Map();
-        svgEdges.forEach((p) => {
-          if (p.getAttribute("data-edge-type") === "sql_fk") return;
-          const f = p.getAttribute("data-from");
-          const t = p.getAttribute("data-to");
-          if (!f || !t) return;
-          if (!outAdj.has(f)) outAdj.set(f, []);
-          outAdj.get(f).push(t);
-          if (!inAdj.has(t)) inAdj.set(t, []);
-          inAdj.get(t).push(f);
+        const fkAdj = new Map();
+        allEdges.forEach((e) => {
+          if (!e.from_id || !e.to_id) return;
+          if (e.edge_type === "sql_fk") {
+            if (!fkAdj.has(e.from_id)) fkAdj.set(e.from_id, []);
+            fkAdj.get(e.from_id).push(e.to_id);
+            if (!fkAdj.has(e.to_id)) fkAdj.set(e.to_id, []);
+            fkAdj.get(e.to_id).push(e.from_id);
+            return;
+          }
+          if (!outAdj.has(e.from_id)) outAdj.set(e.from_id, []);
+          outAdj.get(e.from_id).push({ to: e.to_id, type: e.edge_type });
+          if (!inAdj.has(e.to_id)) inAdj.set(e.to_id, []);
+          inAdj.get(e.to_id).push({ from: e.from_id, type: e.edge_type });
         });
 
         let activeId = null;
+        let currentTouched = new Set();
+
+        function computeLineageSets(seedId) {
+          const seedNode = nodeById.get(seedId);
+          const seedIsPage = seedNode && seedNode.stage === "report_page";
+          const up = new Set();
+          const down = new Set();
+          const fkPeers = new Set(fkAdj.get(seedId) || []);
+          const qUp = [seedId];
+          while (qUp.length) {
+            const cur = qUp.shift();
+            const curNode = nodeById.get(cur);
+            (inAdj.get(cur) || []).forEach((edge) => {
+              const prev = edge.from;
+              if (curNode && curNode.stage === "report_visual" && edge.type === "page_contains") {
+                if (!up.has(prev)) up.add(prev);
+                return;
+              }
+              if (prev !== seedId && !up.has(prev)) {
+                up.add(prev);
+                qUp.push(prev);
+              }
+            });
+          }
+          const qDn = [seedId];
+          while (qDn.length) {
+            const cur = qDn.shift();
+            const curNode = nodeById.get(cur);
+            if (curNode && curNode.stage === "report_page" && !seedIsPage) {
+              continue;
+            }
+            (outAdj.get(cur) || []).forEach((edge) => {
+              const nxt = edge.to;
+              if (nxt !== seedId && !down.has(nxt)) {
+                down.add(nxt);
+                qDn.push(nxt);
+              }
+            });
+          }
+          return { up, down, fkPeers };
+        }
+
+        function matchingPagesForNode(node, touchedSet) {
+          if (!reportPages.length || !node) return [];
+          if (node.stage === "report_page") {
+            return reportPages.filter((p) => p.node_id === node.id);
+          }
+          if (node.stage === "report_visual") {
+            return reportPages.filter((p) =>
+              (p.visuals || []).some((v) => v.node_id === node.id)
+            );
+          }
+          return reportPages.filter(
+            (p) =>
+              touchedSet.has(p.node_id) ||
+              (p.visuals || []).some((v) => touchedSet.has(v.node_id))
+          );
+        }
 
         function renderInspector(node) {
           if (!inspector) return;
           inspector.replaceChildren();
           if (!node) {
             inspector.appendChild(
-              el("div", "insp-empty", "Click any node in the graph (or any row below) to spotlight its lineage and inspect its SQL, Power Query M, DAX definition, descriptions, and columns.")
+              el("div", "insp-empty", "Click any node in the graph (or any row below) to spotlight its exact lineage, inspect its SQL / PySpark / Power Query M / DAX / bindings, or preview its Report Page Wireframe.")
             );
             return;
           }
 
-          let activeTab = node.detail_code ? "code" : "details";
+          const matchedPages = matchingPagesForNode(node, currentTouched);
+          const hasWireframe = matchedPages.length > 0;
+          let activeTab =
+            (node.stage === "report_page" || node.stage === "report_visual") && hasWireframe
+              ? "wireframe"
+              : node.detail_code
+              ? "code"
+              : hasWireframe
+              ? "wireframe"
+              : "details";
           let descMode = "normal";
           let codeMode = "normal";
           let wrapCode = true;
@@ -1797,10 +2199,17 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
             const hdr = el("div");
             const meta = el("div", "insp-hdr-meta");
             meta.appendChild(el("span", "pill", (node.stage || "").replace(/_/g, " ").toUpperCase()));
+            if (node.page_visibility) meta.appendChild(el("span", "pill", node.page_visibility));
+            if (node.is_hidden) meta.appendChild(el("span", "pill", "HIDDEN"));
             meta.appendChild(el("span", "muted", (node.engine || "").toUpperCase() + " · " + (node.role || "").toUpperCase()));
             hdr.appendChild(meta);
             hdr.appendChild(el("div", "insp-title", node.label || ""));
             if (node.subtitle) hdr.appendChild(el("div", "insp-sub", node.subtitle));
+            if (Array.isArray(node.binding_roles) && node.binding_roles.length > 0) {
+              const rolesWrap = el("div", "insp-hdr-meta");
+              node.binding_roles.forEach((r) => rolesWrap.appendChild(el("span", "chip", r)));
+              hdr.appendChild(rolesWrap);
+            }
             inspector.appendChild(hdr);
 
             if (codeMode !== "expanded") {
@@ -1814,9 +2223,10 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
               stats.append(upCard, dnCard);
               inspector.appendChild(stats);
 
-              const hasSqlSources = ${JSON.stringify(actions?.hasSqlSources ?? Boolean(graph.sql_engine))};
-              const attachedSqlDbs = new Set(${JSON.stringify(actions?.attachedSqlDbs ?? [])});
-              const hasPbiConnection = ${JSON.stringify(actions?.hasPbiConnection ?? true)};
+              const hasSqlSources = ${safeInlineJson(actions?.hasSqlSources ?? Boolean(graph.sql_engine))};
+              const attachedSqlDbs = new Set(${safeInlineJson(actions?.attachedSqlDbs ?? [])});
+              const hasPbiConnection = ${safeInlineJson(actions?.hasPbiConnection ?? true)};
+              const hasEditMeasure = ${safeInlineJson(Boolean(actions?.onEditMeasure))};
               const nonSqlEngines = new Set([
                 "excel", "csv", "parquet", "json", "xml", "file", "folder",
                 "adls", "sharepoint", "odata", "web_api", "dataverse",
@@ -1835,7 +2245,11 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                 !nonSqlEngines.has(String(node.engine || "").toLowerCase()) &&
                 !/\\(Cross-Workspace\\)/i.test(String(node.subtitle || ""));
               const canRun = (node.stage === "dax_measure" && hasPbiConnection) || isRunnableSql;
-              if (canRun || (node.detail_code && node.detail_code.trim() && (node.stage === "dax_measure" || node.stage === "sql_view" || node.stage === "sql_table"))) {
+              if (
+                canRun ||
+                (node.stage === "dax_measure" && hasEditMeasure) ||
+                (node.detail_code && node.detail_code.trim() && (node.stage === "dax_measure" || node.stage === "sql_view" || node.stage === "sql_table" || node.stage === "upstream_code"))
+              ) {
                 const actRow = el("div", "insp-actions");
                 if (canRun) {
                   const runBtn = el(
@@ -1848,8 +2262,19 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                   });
                   actRow.appendChild(runBtn);
                 }
+                if (node.stage === "dax_measure" && hasEditMeasure) {
+                  const editBtn = el("button", "btn", "✎ Edit Measure");
+                  editBtn.addEventListener("click", () => {
+                    vscode.postMessage({ type: "editMeasure", nodeId: node.id });
+                  });
+                  actRow.appendChild(editBtn);
+                }
                 if (node.detail_code && node.detail_code.trim()) {
-                  const openBtn = el("button", "btn", node.stage === "dax_measure" ? "Open DAX" : "Open SQL");
+                  const openBtn = el(
+                    "button",
+                    "btn",
+                    node.stage === "dax_measure" ? "Open DAX" : node.stage === "upstream_code" ? "Open Script" : "Open SQL"
+                  );
                   openBtn.addEventListener("click", () => {
                     vscode.postMessage({
                       type: "openCode",
@@ -1890,28 +2315,137 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
             const hasMeta = metaList.length > 0;
             const codeLabel =
               node.stage === "dax_measure"
-                ? "DAX Expression"
+                ? "DAX"
                 : node.stage === "pbi_table"
                 ? "Partition M"
                 : node.stage === "report_visual"
-                ? "Visual Bindings"
-                : "SQL / Source";
+                ? "Bindings"
+                : node.stage === "upstream_code"
+                ? "Code"
+                : "SQL";
             const metaLabel =
               node.stage === "pbi_table" || node.stage === "sql_table" || node.stage === "sql_view"
                 ? "Columns (" + metaList.length + ")"
                 : "Details (" + metaList.length + ")";
 
-            if (hasCode && hasMeta) {
+            const tabCount = (hasCode ? 1 : 0) + (hasMeta ? 1 : 0) + (hasWireframe ? 1 : 0);
+            if (tabCount >= 2) {
               const tabs = el("div", "insp-tabs");
-              const tCode = el("button", "insp-tab" + (activeTab === "code" ? " is-active" : ""), codeLabel);
-              tCode.addEventListener("click", () => { activeTab = "code"; rerender(); });
-              const tMeta = el("button", "insp-tab" + (activeTab === "details" ? " is-active" : ""), metaLabel);
-              tMeta.addEventListener("click", () => { activeTab = "details"; codeMode = "normal"; rerender(); });
-              tabs.append(tCode, tMeta);
+              if (hasCode) {
+                const tCode = el("button", "insp-tab" + (activeTab === "code" ? " is-active" : ""), codeLabel);
+                tCode.addEventListener("click", () => { activeTab = "code"; rerender(); });
+                tabs.appendChild(tCode);
+              }
+              if (hasWireframe) {
+                const tWf = el("button", "insp-tab" + (activeTab === "wireframe" ? " is-active" : ""), "Wireframe (" + matchedPages.length + ")");
+                tWf.addEventListener("click", () => { activeTab = "wireframe"; codeMode = "normal"; rerender(); });
+                tabs.appendChild(tWf);
+              }
+              if (hasMeta) {
+                const tMeta = el("button", "insp-tab" + (activeTab === "details" ? " is-active" : ""), metaLabel);
+                tMeta.addEventListener("click", () => { activeTab = "details"; codeMode = "normal"; rerender(); });
+                tabs.appendChild(tMeta);
+              }
               inspector.appendChild(tabs);
             }
 
-            if (hasCode && (activeTab === "code" || !hasMeta)) {
+            if (hasWireframe && activeTab === "wireframe") {
+              const pane = el("div", "insp-pane");
+              const wfList = el("div", "wf-list");
+              matchedPages.forEach((pg) => {
+                const card = el("div", "wf-page-card");
+                const phdr = el("div", "wf-page-hdr");
+                phdr.appendChild(el("span", "", pg.page_name + " (" + pg.report_name + ")"));
+                phdr.appendChild(el("span", "pill", pg.visibility || "Visible"));
+                card.appendChild(phdr);
+
+                const pw = Math.max(320, Number(pg.width) || 1280);
+                const ph = Math.max(180, Number(pg.height) || 720);
+                const canvas = el("div", "wf-canvas");
+                canvas.style.aspectRatio = pw + " / " + ph;
+
+                (pg.visuals || []).forEach((v, idx) => {
+                  const hit =
+                    v.node_id === node.id ||
+                    currentTouched.has(v.node_id);
+                  const hasCoords = typeof v.width === "number" && v.width > 0 && typeof v.height === "number" && v.height > 0;
+                  const rx = hasCoords ? Number(v.x) || 0 : (idx % 3) * (pw / 3) + 20;
+                  const ry = hasCoords ? Number(v.y) || 0 : Math.floor(idx / 3) * 180 + 20;
+                  const rw = hasCoords ? Number(v.width) : pw / 3 - 40;
+                  const rh = hasCoords ? Number(v.height) : 150;
+                  const roles = Array.from(
+                    new Set([
+                      ...(Array.isArray(v.measure_bindings) ? v.measure_bindings.map((b) => b[1]).filter(Boolean) : []),
+                      ...(Array.isArray(v.column_bindings) ? v.column_bindings.map((b) => b[1]).filter(Boolean) : []),
+                    ])
+                  );
+                  const box = el(
+                    "div",
+                    "wf-box" + (hit ? " is-hit" : "") + (v.is_hidden ? " is-hidden-vis" : ""),
+                    v.title || v.visual_type
+                  );
+                  const lPct = Math.max(0, Math.min(97, (rx / pw) * 100));
+                  const tPct = Math.max(0, Math.min(96, (ry / ph) * 100));
+                  const wPct = Math.max(2.5, Math.min(100 - lPct, (rw / pw) * 100));
+                  const hPct = Math.max(3, Math.min(100 - tPct, (rh / ph) * 100));
+                  box.style.left = lPct.toFixed(2) + "%";
+                  box.style.top = tPct.toFixed(2) + "%";
+                  box.style.width = wPct.toFixed(2) + "%";
+                  box.style.height = hPct.toFixed(2) + "%";
+                  if (hPct < 10.5) {
+                    box.style.fontSize = "7.5px";
+                    box.style.padding = "1px 3px";
+                  }
+                  box.title =
+                    (v.title || v.visual_type) +
+                    " [" + v.visual_type + "]" +
+                    (v.is_hidden ? " (Hidden)" : "") +
+                    (roles.length ? " · " + roles.join(", ") : "");
+                  box.addEventListener("click", (ev) => {
+                    ev.stopPropagation();
+                    if (nodeById.has(v.node_id)) {
+                      selectNode(v.node_id, false);
+                    } else {
+                      const prev = wfList.querySelector(".wf-oof-card");
+                      if (prev) prev.remove();
+                      const oof = el("div", "wf-page-card wf-oof-card");
+                      const ohdr = el("div", "wf-page-hdr");
+                      ohdr.appendChild(el("span", "", (v.title || v.visual_type) + " (" + v.visual_type + ")"));
+                      ohdr.appendChild(el("span", "pill", "OUTSIDE FOCUS"));
+                      oof.appendChild(ohdr);
+                      const mbs = Array.isArray(v.measure_bindings) ? v.measure_bindings : [];
+                      const cbs = Array.isArray(v.column_bindings) ? v.column_bindings : [];
+                      if (mbs.length === 0 && cbs.length === 0) {
+                        oof.appendChild(el("div", "insp-col-desc", "No direct measure or column bindings on this visual."));
+                      } else {
+                        mbs.forEach((pair) => {
+                          const row = el("div", "insp-col-card");
+                          const top = el("div", "insp-col-top");
+                          top.appendChild(el("span", "insp-col-name", "[" + pair[0] + "]"));
+                          top.appendChild(el("span", "pill", String(pair[1] || "Measure")));
+                          row.appendChild(top);
+                          oof.appendChild(row);
+                        });
+                        cbs.forEach((pair) => {
+                          const row = el("div", "insp-col-card");
+                          const top = el("div", "insp-col-top");
+                          top.appendChild(el("span", "insp-col-name", String(pair[0] || "")));
+                          top.appendChild(el("span", "pill", String(pair[1] || "Column")));
+                          row.appendChild(top);
+                          oof.appendChild(row);
+                        });
+                      }
+                      wfList.appendChild(oof);
+                    }
+                  });
+                  canvas.appendChild(box);
+                });
+                card.appendChild(canvas);
+                wfList.appendChild(card);
+              });
+              pane.appendChild(wfList);
+              inspector.appendChild(pane);
+            } else if (hasCode && (activeTab === "code" || (!hasMeta && !hasWireframe))) {
               const pane = el("div", "insp-pane");
               const chdr = el("div", "insp-box-hdr");
               chdr.appendChild(el("span", "insp-box-lbl", codeLabel.toUpperCase()));
@@ -1942,9 +2476,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                 pane.appendChild(pre);
               }
               inspector.appendChild(pane);
-            }
-
-            if (hasMeta && (activeTab === "details" || !hasCode)) {
+            } else if (hasMeta) {
               const pane = el("div", "insp-pane");
               if (metaList.length >= 6) {
                 const inp = document.createElement("input");
@@ -2005,31 +2537,26 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         function selectNode(id, allowToggle) {
           activeId = allowToggle && id === activeId ? null : id;
           if (!activeId) {
+            currentTouched = new Set();
             svgNodes.forEach((n) => n.classList.remove("is-dim"));
             svgEdges.forEach((e) => e.classList.remove("is-edge-dim"));
             renderInspector(null);
             return;
           }
-          const up = new Set();
-          const down = new Set();
-          const qUp = [activeId];
-          while (qUp.length) {
-            const cur = qUp.shift();
-            (inAdj.get(cur) || []).forEach((prev) => { if (prev !== activeId && !up.has(prev)) { up.add(prev); qUp.push(prev); } });
-          }
-          const qDn = [activeId];
-          while (qDn.length) {
-            const cur = qDn.shift();
-            (outAdj.get(cur) || []).forEach((nxt) => { if (nxt !== activeId && !down.has(nxt)) { down.add(nxt); qDn.push(nxt); } });
-          }
-          const touched = new Set([activeId, ...up, ...down]);
+          const { up, down, fkPeers } = computeLineageSets(activeId);
+          currentTouched = new Set([activeId, ...up, ...down, ...fkPeers]);
           svgNodes.forEach((n) => {
             const nid = n.getAttribute("data-id");
-            n.classList.toggle("is-dim", !touched.has(nid));
+            n.classList.toggle("is-dim", !currentTouched.has(nid));
           });
           svgEdges.forEach((e) => {
             const f = e.getAttribute("data-from");
             const t = e.getAttribute("data-to");
+            const et = e.getAttribute("data-edge-type");
+            if (et === "sql_fk") {
+              e.classList.toggle("is-edge-dim", !(f === activeId || t === activeId));
+              return;
+            }
             const inUp = (f === activeId || up.has(f)) && (t === activeId || up.has(t));
             const inDn = (f === activeId || down.has(f)) && (t === activeId || down.has(t));
             e.classList.toggle("is-edge-dim", !(inUp || inDn));
@@ -2057,11 +2584,9 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
           });
         }
 
-        // Auto-select the focused node on open so its SQL/M/DAX & columns are visible right away
         const focusNode = allNodes.find((n) => n.role === "focus");
         if (focusNode) {
-          activeId = focusNode.id;
-          renderInspector(focusNode);
+          selectNode(focusNode.id, false);
         }
       })();
     </script>
@@ -2072,6 +2597,11 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     if (msg.type === "copyMermaid") {
       await vscode.env.clipboard.writeText(graph.mermaid);
       vscode.window.showInformationMessage("Copied End-to-End Mermaid flowchart LR to clipboard.");
+    } else if (msg.type === "exportHtmlPack" && actions?.onExportHtmlPack) {
+      await actions.onExportHtmlPack();
+    } else if (msg.type === "editMeasure" && typeof msg.nodeId === "string" && actions?.onEditMeasure) {
+      const target = graph.nodes.find((n) => n.id === msg.nodeId);
+      if (target) await actions.onEditMeasure(target);
     } else if (msg.type === "copyText" && typeof msg.text === "string") {
       await vscode.env.clipboard.writeText(msg.text);
       vscode.window.showInformationMessage(`Copied ${msg.label || "definition"} to clipboard.`);
@@ -2089,6 +2619,353 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       const lang = msg.language === "dax" ? "dax" : "sql";
       const doc = await vscode.workspace.openTextDocument({ language: lang, content: msg.code });
       await vscode.window.showTextDocument(doc, vscode.ViewColumn.Active);
+    }
+  });
+}
+
+export interface MeasureAuthoringOptions {
+  targetLabel: string;
+  mode: "tmdl" | "xmla";
+  initialSpec: MeasureEditSpec;
+  onFormatDax: (expr: string) => Promise<string>;
+  onPreview: (spec: MeasureEditSpec) => Promise<MeasureEditPreview>;
+  onApply: (spec: MeasureEditSpec) => Promise<MeasureEditApplyResult>;
+}
+
+export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.daxAuthoring",
+    shortTabTitle("Edit Measure", opts.initialSpec.measure_name || opts.targetLabel),
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const safeInit = safeInlineJson(opts.initialSpec);
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+    ${baseStyle(
+      nonce,
+      `
+      .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+      .field { display: flex; flex-direction: column; gap: 4px; }
+      .field label { font-size: 11px; font-weight: 700; opacity: 0.8; }
+      .field input, .field textarea { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 6px 8px; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+      .field textarea { min-height: 140px; resize: vertical; }
+      .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+      .btn-primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: 700; }
+      .btn-primary:hover { background: var(--vscode-button-hoverBackground); }
+      .status-bar { padding: 8px 10px; border-radius: 5px; border: 1px solid var(--vscode-panel-border); margin-top: 10px; display: none; }
+      .status-bar.ok { border-color: #10b981; color: #10b981; display: block; }
+      .status-bar.err { border-color: #ef4444; color: #ef4444; display: block; }
+      .preview-box { margin-top: 12px; display: none; }
+      .mb-10 { margin-bottom: 10px; }
+      .mt-6 { margin-top: 6px; }
+      .m-0 { margin: 0; }
+      .mb-6 { margin-bottom: 6px; }
+      `
+    )}
+  </head><body>
+    <div class="hdr">
+      <h2>DAX Measure Authoring Lite</h2>
+      <span class="pill">${opts.mode === "tmdl" ? "LOCAL TMDL" : "LIVE XMLA TMSL"}</span>
+      <span class="muted">${escapeHtml(opts.targetLabel)}</span>
+      <span class="spacer"></span>
+      <button class="btn" id="fmtBtn">Format DAX</button>
+      <button class="btn" id="previewBtn">Preview Diff &amp; 36-Rule BPA</button>
+      <button class="btn btn-primary" id="applyBtn">${opts.mode === "tmdl" ? "Save to TMDL" : "Deploy via TMSL"}</button>
+    </div>
+    <div class="form-grid">
+      <div class="field"><label>Table Name</label><input id="fTable" /></div>
+      <div class="field"><label>Measure Name</label><input id="fMeasure" /></div>
+      <div class="field"><label>Format String</label><input id="fFmt" placeholder="#,##0.00;(#,##0.00);0" /></div>
+      <div class="field"><label>Display Folder</label><input id="fFolder" placeholder="Finance\\KPIs" /></div>
+    </div>
+    <div class="field mb-10"><label>Description</label><input id="fDesc" placeholder="Business definition shown in Power BI tooltips" /></div>
+    <div class="field"><label>DAX Expression</label><textarea id="fExpr"></textarea></div>
+    <div id="statusBar" class="status-bar"></div>
+    <div id="previewBox" class="preview-box">
+      <div class="hdr" id="bpaSummary"></div>
+      <div class="diff-grid">
+        <div><h3>Before</h3><pre id="beforePre"></pre></div>
+        <div><h3>After</h3><pre id="afterPre"></pre></div>
+      </div>
+      <div id="findingsWrap"></div>
+    </div>
+    <script id="initSpec" type="application/json">${safeInit}</script>
+    <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
+      const init = JSON.parse(document.getElementById("initSpec").textContent || "{}");
+      const fTable = document.getElementById("fTable");
+      const fMeasure = document.getElementById("fMeasure");
+      const fFmt = document.getElementById("fFmt");
+      const fFolder = document.getElementById("fFolder");
+      const fDesc = document.getElementById("fDesc");
+      const fExpr = document.getElementById("fExpr");
+      const statusBar = document.getElementById("statusBar");
+      const previewBox = document.getElementById("previewBox");
+
+      fTable.value = init.table_name || "";
+      fMeasure.value = init.measure_name || "";
+      fFmt.value = init.format_string || "";
+      fFolder.value = init.display_folder || "";
+      fDesc.value = init.description || "";
+      fExpr.value = init.expression || "";
+
+      function readSpec() {
+        return {
+          table_name: fTable.value.trim(),
+          measure_name: fMeasure.value.trim(),
+          expression: fExpr.value,
+          description: fDesc.value.trim(),
+          format_string: fFmt.value.trim(),
+          display_folder: fFolder.value.trim(),
+        };
+      }
+
+      function showStatus(msg, isErr) {
+        statusBar.textContent = msg;
+        statusBar.className = "status-bar " + (isErr ? "err" : "ok");
+      }
+
+      document.getElementById("fmtBtn").addEventListener("click", () => {
+        vscode.postMessage({ type: "format", expression: fExpr.value });
+      });
+      document.getElementById("previewBtn").addEventListener("click", () => {
+        showStatus("Running diff & 36-rule BPA pre-check...", false);
+        vscode.postMessage({ type: "preview", spec: readSpec() });
+      });
+      document.getElementById("applyBtn").addEventListener("click", () => {
+        showStatus("Applying change...", false);
+        vscode.postMessage({ type: "apply", spec: readSpec() });
+      });
+
+      window.addEventListener("message", (ev) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "formatted") {
+          fExpr.value = msg.expression;
+          showStatus("Formatted DAX offline.", false);
+        } else if (msg.type === "previewResult") {
+          const p = msg.preview;
+          previewBox.style.display = "block";
+          const bpaSummary = document.getElementById("bpaSummary");
+          bpaSummary.replaceChildren();
+          const h = document.createElement("h3");
+          h.className = "m-0";
+          h.textContent = (p.is_new_measure ? "NEW MEASURE" : "UPDATE MEASURE") + " · BPA Health Score";
+          const sPill = document.createElement("span");
+          sPill.className = "pill";
+          sPill.textContent = "Score: " + p.bpa_before_score + " → " + p.bpa_after_score + "/100";
+          const nPill = document.createElement("span");
+          nPill.className = "pill";
+          nPill.textContent = "New findings: " + (Array.isArray(p.bpa_new_findings) ? p.bpa_new_findings.length : 0) + " · Resolved: " + (Array.isArray(p.bpa_resolved_findings) ? p.bpa_resolved_findings.length : 0);
+          bpaSummary.append(h, sPill, nPill);
+          document.getElementById("beforePre").textContent = p.before_text || "(new measure)";
+          document.getElementById("afterPre").textContent = p.after_text || p.tmsl_payload || p.unified_diff || "";
+          const fw = document.getElementById("findingsWrap");
+          fw.replaceChildren();
+          if (Array.isArray(p.bpa_new_findings) && p.bpa_new_findings.length > 0) {
+            const title = document.createElement("h3");
+            title.textContent = "New BPA Findings Introduced (" + p.bpa_new_findings.length + ")";
+            fw.appendChild(title);
+            p.bpa_new_findings.forEach((f) => {
+              const div = document.createElement("div");
+              div.className = "card mb-6";
+              div.textContent = "[" + String(f.severity || "info").toUpperCase() + "] " + f.rule_name + ": " + f.message;
+              fw.appendChild(div);
+            });
+          }
+          showStatus("Preview ready — review diff and BPA pre-check before saving/deploying.", false);
+        } else if (msg.type === "applyResult") {
+          showStatus(msg.result.message || "Measure saved successfully.", false);
+        } else if (msg.type === "error") {
+          showStatus(msg.message || "Operation failed.", true);
+        }
+      });
+    </script>
+  </body></html>`;
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (!msg || typeof msg !== "object") return;
+    try {
+      if (msg.type === "format" && typeof msg.expression === "string") {
+        const formatted = await opts.onFormatDax(msg.expression);
+        panel.webview.postMessage({ type: "formatted", expression: formatted });
+      } else if (msg.type === "preview" && msg.spec) {
+        const preview = await opts.onPreview(msg.spec as MeasureEditSpec);
+        panel.webview.postMessage({ type: "previewResult", preview });
+      } else if (msg.type === "apply" && msg.spec) {
+        const result = await opts.onApply(msg.spec as MeasureEditSpec);
+        panel.webview.postMessage({ type: "applyResult", result });
+      }
+    } catch (err) {
+      panel.webview.postMessage({ type: "error", message: String(err) });
+    }
+  });
+}
+
+export function showDriftSnapshotsPanel(
+  modelName: string,
+  snapshots: ModelDriftSnapshot[],
+  diff: ModelDriftDiff | null
+): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.daxSnapshots",
+    shortTabTitle("Drift Snapshots", modelName),
+    vscode.ViewColumn.Beside,
+    { enableScripts: false, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const fmtBytes = (b: number) =>
+    Math.abs(b) >= 1048576
+      ? `${(b / 1048576).toFixed(2)} MB`
+      : Math.abs(b) >= 1024
+      ? `${(b / 1024).toFixed(1)} KB`
+      : `${b} B`;
+
+  const snapRows = snapshots
+    .map(
+      (s) => `<tr>
+        <td><code>${escapeHtml(s.id)}</code></td>
+        <td>${escapeHtml(s.connection_name || s.model_name)}</td>
+        <td>${escapeHtml(s.captured_at_utc)}</td>
+        <td>${fmtBytes(s.total_size_bytes)}</td>
+        <td>${s.table_count}</td>
+        <td>${s.measure_count}</td>
+        <td>${s.ri_violations}</td>
+        <td>${s.bpa_health_score != null ? `${s.bpa_health_score}/100` : "—"}</td>
+      </tr>`
+    )
+    .join("");
+
+  const tableDrifts = diff?.table_drifts ?? [];
+  const schemaDrifts = diff?.schema_drifts ?? [];
+  const diffSection = diff
+    ? `<h3>Drift Diff: ${escapeHtml(diff.before_id)} → ${escapeHtml(diff.after_id)}</h3>
+      <div class="cards">
+        <div class="card"><div class="muted">MEMORY DELTA</div><div class="card-title">${diff.size_delta_bytes >= 0 ? "+" : ""}${fmtBytes(diff.size_delta_bytes)} (${diff.size_delta_pct >= 0 ? "+" : ""}${diff.size_delta_pct.toFixed(1)}%)</div></div>
+        <div class="card"><div class="muted">BEFORE → AFTER</div><div class="card-title">${fmtBytes(diff.before_size_bytes)} → ${fmtBytes(diff.after_size_bytes)}</div></div>
+        <div class="card"><div class="muted">TABLE DRIFTS</div><div class="card-title">${tableDrifts.length} changed tables</div></div>
+        <div class="card"><div class="muted">SCHEMA / BPA DRIFT</div><div class="card-title">${schemaDrifts.length} schema changes${diff.bpa_score_delta != null ? ` · BPA ${diff.bpa_score_delta >= 0 ? "+" : ""}${diff.bpa_score_delta}` : ""}</div></div>
+      </div>
+      ${
+        tableDrifts.length > 0
+          ? `<h3>Table Memory &amp; Row Drift (${tableDrifts.length})</h3>
+            <table>
+              <thead><tr><th>Table</th><th>Status</th><th>Before Size</th><th>After Size</th><th>Delta</th><th>Rows Delta</th></tr></thead>
+              <tbody>${tableDrifts
+                .map(
+                  (t) => `<tr>
+                    <td><code>${escapeHtml(t.table_name)}</code></td>
+                    <td class="${safeDiffStatusClass(t.status)}">${escapeHtml(String(t.status || "").toUpperCase())}</td>
+                    <td>${fmtBytes(t.before_bytes)}</td>
+                    <td>${fmtBytes(t.after_bytes)}</td>
+                    <td>${t.bytes_delta >= 0 ? "+" : ""}${fmtBytes(t.bytes_delta)}</td>
+                    <td>${t.rows_delta >= 0 ? "+" : ""}${t.rows_delta.toLocaleString()}</td>
+                  </tr>`
+                )
+                .join("")}</tbody>
+            </table>`
+          : ""
+      }
+      ${
+        schemaDrifts.length > 0
+          ? `<h3>Schema Drift (${schemaDrifts.length})</h3>
+            <table>
+              <thead><tr><th>Type</th><th>Table</th><th>Object</th><th>Status</th><th>Detail</th></tr></thead>
+              <tbody>${schemaDrifts
+                .map(
+                  (sd) => `<tr>
+                    <td>${escapeHtml(sd.object_type)}</td>
+                    <td><code>${escapeHtml(sd.table_name)}</code></td>
+                    <td><code>${escapeHtml(sd.name)}</code></td>
+                    <td class="${safeDiffStatusClass(sd.status)}">${escapeHtml(String(sd.status || "").toUpperCase())}</td>
+                    <td class="muted">${escapeHtml(sd.detail)}</td>
+                  </tr>`
+                )
+                .join("")}</tbody>
+            </table>`
+          : ""
+      }`
+    : `<div class="muted">Capture at least 2 snapshots of the same model to compare memory &amp; schema drift over time.</div>`;
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
+    ${baseStyle(nonce)}
+  </head><body>
+    <div class="hdr">
+      <h2>Model Memory &amp; Schema Drift Snapshots: ${escapeHtml(modelName)}</h2>
+      <span class="pill">${snapshots.length} snapshots</span>
+    </div>
+    ${diffSection}
+    <h3>Saved Snapshots</h3>
+    <table>
+      <thead><tr><th>Snapshot ID</th><th>Source</th><th>Captured (UTC)</th><th>Size</th><th>Tables</th><th>Measures</th><th>RI Violations</th><th>BPA Score</th></tr></thead>
+      <tbody>${snapRows}</tbody>
+    </table>
+  </body></html>`;
+}
+
+export function showCiGatePanel(report: CiGateReport): void {
+  const panel = vscode.window.createWebviewPanel(
+    "streamline.ciGate",
+    shortTabTitle("CI Gate", report.model_name),
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, localResourceRoots: [] }
+  );
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const violRows = (report.violations || [])
+    .map(
+      (v) => `<tr>
+        <td><span class="pill">${escapeHtml(v.gate)}</span></td>
+        <td class="st-removed">FAIL</td>
+        <td>${escapeHtml(v.message)}</td>
+      </tr>`
+    )
+    .join("");
+  const e2eNodes = report.lineage?.total_nodes ?? 0;
+  const e2eBlast = report.lineage?.downstream_count ?? 0;
+  const unusedMeasuresCount = report.lineage?.unused_audit?.unused_measures?.length ?? 0;
+  const unusedColsCount = report.lineage?.unused_audit?.unused_columns?.length ?? 0;
+
+  panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+    ${baseStyle(
+      nonce,
+      `.pill-pass { background: #10b981; color: #fff; }
+       .pill-fail { background: #ef4444; color: #fff; }`
+    )}
+  </head><body>
+    <div class="hdr">
+      <h2>PR Impact &amp; Quality Gate: ${escapeHtml(report.model_name)}</h2>
+      <span class="pill ${report.passed ? "pill-pass" : "pill-fail"}">${report.passed ? "PASSED" : "FAILED"}</span>
+      <span class="spacer"></span>
+      <button class="btn" id="copyMd">Copy PR Markdown</button>
+    </div>
+    <div class="cards">
+      <div class="card"><div class="muted">BPA HEALTH SCORE</div><div class="card-title">${report.bpa?.health_score ?? 0} / 100 (${report.bpa?.error_count ?? 0} err · ${report.bpa?.warning_count ?? 0} warn)</div></div>
+      <div class="card"><div class="muted">E2E LINEAGE</div><div class="card-title">${e2eNodes} nodes · Blast Radius ${e2eBlast}</div></div>
+      <div class="card"><div class="muted">UNUSED AUDIT</div><div class="card-title">${unusedMeasuresCount} unused measures · ${unusedColsCount} orphan cols</div></div>
+    </div>
+    ${
+      (report.violations || []).length > 0
+        ? `<h3>Gate Violations (${report.violations.length})</h3>
+           <table><thead><tr><th>Gate</th><th>Status</th><th>Message</th></tr></thead><tbody>${violRows}</tbody></table>`
+        : `<p class="st-same">All CI quality gates passed with zero violations.</p>`
+    }
+    <h3>PR Markdown Summary</h3>
+    <pre>${escapeHtml(report.markdown_summary)}</pre>
+    <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
+      document.getElementById("copyMd").addEventListener("click", () => vscode.postMessage({ type: "copyMd" }));
+    </script>
+  </body></html>`;
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (msg?.type === "copyMd") {
+      await vscode.env.clipboard.writeText(report.markdown_summary);
+      vscode.window.showInformationMessage("Copied CI Gate PR Markdown summary to clipboard.");
     }
   });
 }

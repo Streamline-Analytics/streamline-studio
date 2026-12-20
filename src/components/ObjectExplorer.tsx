@@ -118,6 +118,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [databases, setDatabases] = useState<Record<string, string[]>>({});
+  const [wsItems, setWsItems] = useState<Record<string, ObjectItem[]>>({});
   const [objects, setObjects] = useState<Record<string, ObjectItem[]>>({});
   const [columns, setColumns] = useState<Record<string, ColumnItem[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -265,6 +266,15 @@ export const ObjectExplorer: React.FC<Props> = ({
         const dbs = await invoke<string[]>("list_databases", { profile: conn });
         setDatabases((d) => ({ ...d, [conn.id]: dbs }));
         onDatabasesLoaded?.(conn.id, dbs);
+        if (conn.engine === "fabric" || conn.engine === "power_bi") {
+          invoke<ObjectItem[]>("list_fabric_workspace_items", { profile: conn, databases: dbs })
+            .then((items) => {
+              setWsItems((prev) => ({ ...prev, [conn.id]: items }));
+            })
+            .catch(() => {
+              // best-effort Fabric workspace notebooks & pipelines
+            });
+        }
         if (conn.database && dbs.includes(conn.database)) {
           await toggleDb(conn, conn.database, true);
         }
@@ -300,7 +310,11 @@ export const ObjectExplorer: React.FC<Props> = ({
     onSelectDatabase?.(conn, db);
     const key = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
     setSelectedKey(key);
-    if (conn.engine === "power_bi" && (obj.kind === "FUNCTION" || obj.kind === "CALC_GROUP")) {
+    if (
+      (conn.engine === "power_bi" && (obj.kind === "FUNCTION" || obj.kind === "CALC_GROUP")) ||
+      obj.kind === "NOTEBOOK" ||
+      obj.kind === "PIPELINE"
+    ) {
       onScriptObject(conn, db, obj);
       return;
     }
@@ -547,6 +561,111 @@ export const ObjectExplorer: React.FC<Props> = ({
                 </div>
               )}
 
+              {cOpen && (conn.engine === "fabric" || conn.engine === "power_bi") && (() => {
+                const allWs = (wsItems[conn.id] || []).filter(
+                  (o) => !q || `${o.schema}.${o.name}`.toLowerCase().includes(q)
+                );
+                const wsNotebooks = allWs.filter((o) => o.kind === "NOTEBOOK");
+                const wsPipelines = allWs.filter((o) => o.kind === "PIPELINE");
+                const wsFolders: FolderGroup[] = [];
+                if (wsNotebooks.length > 0) {
+                  wsFolders.push({ id: "ws_notebooks", label: "Notebooks", color: "#f97316", items: wsNotebooks });
+                }
+                if (wsPipelines.length > 0) {
+                  wsFolders.push({ id: "ws_pipelines", label: "Data Pipelines", color: "#6366f1", items: wsPipelines });
+                }
+                if (wsFolders.length === 0) return null;
+                const primaryDb =
+                  (conn.database && dbs.includes(conn.database) && !/^(master|tempdb|model|msdb)$/i.test(conn.database)
+                    ? conn.database
+                    : dbs.find((d) => !/^(master|tempdb|model|msdb)$/i.test(d))) ||
+                  dbs[0] ||
+                  "";
+                return wsFolders.map((folder) => {
+                  const fKey = `wsfolder:${conn.id}:${folder.id}`;
+                  const fOpen = q ? folder.items.length > 0 : !!expanded[fKey];
+                  const wsLabel = folder.items[0]?.schema;
+                  return (
+                    <div key={fKey} style={{ paddingLeft: 12 }}>
+                      <div
+                        className="tree-row"
+                        onClick={() => toggleKey(fKey)}
+                        title={wsLabel ? `Fabric Workspace: ${wsLabel}` : folder.label}
+                      >
+                        {fOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        {fOpen ? (
+                          <FolderOpen size={13} color={folder.color} />
+                        ) : (
+                          <Folder size={13} color={folder.color} />
+                        )}
+                        <span style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                          {folder.label}
+                        </span>
+                        {wsLabel && (
+                          <span className="tree-meta" style={{ fontSize: 10, opacity: 0.7 }}>
+                            {wsLabel}
+                          </span>
+                        )}
+                        <span className="tree-meta">{folder.items.length}</span>
+                      </div>
+                      {fOpen &&
+                        folder.items.map((obj) => {
+                          const oKey = `wsobj:${conn.id}:${obj.kind}:${obj.schema}.${obj.name}`;
+                          return (
+                            <div key={oKey} style={{ paddingLeft: 14 }}>
+                              <div
+                                className={`tree-row ${selectedKey === oKey ? "active" : ""}`}
+                                onClick={() => {
+                                  setSelectedKey(oKey);
+                                  onScriptObject(conn, primaryDb, obj);
+                                }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setSelectedKey(oKey);
+                                  setCtxMenu({
+                                    kind: "object",
+                                    x: e.clientX,
+                                    y: e.clientY,
+                                    conn,
+                                    db: primaryDb,
+                                    obj,
+                                  });
+                                }}
+                              >
+                                <span style={{ width: 12 }} />
+                                {obj.kind === "NOTEBOOK" ? (
+                                  <FileCode2 size={13} color="#f97316" />
+                                ) : (
+                                  <Workflow size={13} color="#6366f1" />
+                                )}
+                                <span
+                                  style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                                  title={obj.schema ? `${obj.name} (${obj.schema})` : obj.name}
+                                >
+                                  {obj.name}
+                                </span>
+                                <span
+                                  className="tree-actions"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    className="mini-btn"
+                                    title={obj.kind === "NOTEBOOK" ? "View Notebook Code" : "View Pipeline JSON"}
+                                    onClick={() => onScriptObject(conn, primaryDb, obj)}
+                                  >
+                                    Code
+                                  </button>
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  );
+                });
+              })()}
+
               {cOpen &&
                 dbs.map((db) => {
                   const dbKey = `db:${conn.id}:${db}`;
@@ -560,6 +679,8 @@ export const ObjectExplorer: React.FC<Props> = ({
                   const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
                   const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
                   const calcGroupItems = allObjs.filter((o) => o.kind === "CALC_GROUP");
+                  const notebookItems = allObjs.filter((o) => o.kind === "NOTEBOOK");
+                  const pipelineItems = allObjs.filter((o) => o.kind === "PIPELINE");
 
                   const folders: FolderGroup[] =
                     conn.engine === "power_bi"
@@ -574,6 +695,22 @@ export const ObjectExplorer: React.FC<Props> = ({
                           { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
                           { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
                         ];
+                  if (notebookItems.length > 0) {
+                    folders.push({
+                      id: "notebooks",
+                      label: "Notebooks",
+                      color: "#f97316",
+                      items: notebookItems,
+                    });
+                  }
+                  if (pipelineItems.length > 0) {
+                    folders.push({
+                      id: "pipelines",
+                      label: "Data Pipelines",
+                      color: "#6366f1",
+                      items: pipelineItems,
+                    });
+                  }
                   if (
                     conn.engine !== "power_bi" &&
                     (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks"))
@@ -668,14 +805,17 @@ export const ObjectExplorer: React.FC<Props> = ({
                                   const cols = columns[oKey] || [];
                                   const isPbiMeasure =
                                     conn.engine === "power_bi" && obj.kind === "FUNCTION";
-                                  const display =
-                                    conn.engine === "power_bi"
-                                      ? isPbiMeasure
-                                        ? `[${obj.name}]`
-                                        : obj.name
-                                      : conn.engine === "athena"
-                                      ? obj.name
-                                      : `${obj.schema}.${obj.name}`;
+                                  const isFabricCode =
+                                    obj.kind === "NOTEBOOK" || obj.kind === "PIPELINE";
+                                  const display = isFabricCode
+                                    ? obj.name
+                                    : conn.engine === "power_bi"
+                                    ? isPbiMeasure
+                                      ? `[${obj.name}]`
+                                      : obj.name
+                                    : conn.engine === "athena"
+                                    ? obj.name
+                                    : `${obj.schema}.${obj.name}`;
                                   return (
                                     <div key={oKey} style={{ paddingLeft: 14 }}>
                                       <div
@@ -713,13 +853,25 @@ export const ObjectExplorer: React.FC<Props> = ({
                                         {obj.kind === "CALC_GROUP" && (
                                           <Layers size={13} color="#a855f7" />
                                         )}
+                                        {obj.kind === "NOTEBOOK" && (
+                                          <FileCode2 size={13} color="#f97316" />
+                                        )}
+                                        {obj.kind === "PIPELINE" && (
+                                          <Workflow size={13} color="#6366f1" />
+                                        )}
                                         <span
                                           style={{ overflow: "hidden", textOverflow: "ellipsis" }}
-                                          title={isPbiMeasure && obj.schema ? `${obj.schema}[${obj.name}]` : display}
+                                          title={
+                                            isPbiMeasure && obj.schema
+                                              ? `${obj.schema}[${obj.name}]`
+                                              : isFabricCode && obj.schema
+                                              ? `${obj.name} (${obj.schema})`
+                                              : display
+                                          }
                                         >
                                           {display}
                                         </span>
-                                        {isPbiMeasure && obj.schema && (
+                                        {(isPbiMeasure || isFabricCode) && obj.schema && (
                                           <span className="tree-meta hide-on-hover" style={{ fontSize: 10 }}>
                                             {obj.schema}
                                           </span>
@@ -1242,6 +1394,10 @@ export const ObjectExplorer: React.FC<Props> = ({
                     : ctxMenu.obj.kind === "CALC_GROUP"
                     ? "Script Calculation Group (DAX)"
                     : "Define Measure (DAX)"
+                  : ctxMenu.obj.kind === "NOTEBOOK"
+                  ? "View Notebook Code (PySpark / SQL)"
+                  : ctxMenu.obj.kind === "PIPELINE"
+                  ? "View Pipeline Definition (JSON)"
                   : ctxMenu.obj.kind === "VIEW"
                   ? "View Definition (CREATE)"
                   : ctxMenu.obj.kind === "TABLE"
@@ -1289,6 +1445,8 @@ export const ObjectExplorer: React.FC<Props> = ({
                 </button>
               )}
               {ctxMenu.obj.kind !== "TABLE" &&
+                ctxMenu.obj.kind !== "NOTEBOOK" &&
+                ctxMenu.obj.kind !== "PIPELINE" &&
                 (ctxMenu.conn.engine === "fabric" || ctxMenu.conn.engine === "sql_server") && (
                 <button
                   className="ctx-item"
@@ -1353,12 +1511,28 @@ export const ObjectExplorer: React.FC<Props> = ({
                   )}
                 </>
               )}
+              {(ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE") && onE2eTrace && (
+                <>
+                  <div className="ctx-sep" />
+                  <button
+                    className="ctx-item"
+                    onClick={() => {
+                      onE2eTrace(ctxMenu.conn, ctxMenu.db, ctxMenu.obj.name);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <Workflow size={12} /> Trace End-to-End (Notebook → Report)
+                  </button>
+                </>
+              )}
               <div className="ctx-sep" />
               <button
                 className="ctx-item"
                 onClick={() => {
                   const qualified =
-                    ctxMenu.conn.engine === "power_bi"
+                    ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE"
+                      ? ctxMenu.obj.name
+                      : ctxMenu.conn.engine === "power_bi"
                       ? ctxMenu.obj.kind === "FUNCTION"
                         ? `[${ctxMenu.obj.name.replace(/\]/g, "]]")}]`
                         : `'${ctxMenu.obj.name.replace(/'/g, "''")}'`

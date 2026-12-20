@@ -377,6 +377,28 @@ pub fn validate_vpax_output_path(path: &Path) -> Result<(), String> {
             return Err("Refused writing .vpax archive over a directory.".to_string());
         }
     }
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() || dir.parent().is_none() {
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if matches!(dir.to_str(), Some("/tmp") | Some("/var") | Some("/etc")) {
+                ancestor = dir.parent();
+                continue;
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refused writing .vpax archive through symlinked directory '{}'.",
+                    dir.display()
+                ));
+            }
+        }
+        ancestor = dir.parent();
+    }
     Ok(())
 }
 
@@ -506,6 +528,78 @@ pub fn validate_tmdl_input_path(path: &Path) -> Result<(), String> {
         }
     } else if !meta.is_dir() {
         return Err(format!("Refused non-directory/non-file TMDL path '{}'.", path.display()));
+    }
+    Ok(())
+}
+
+/// Validate a Power BI Report input path (`.Report` folder, PBIP project folder, `.pbip`, `.tmdl`, or `.pbix` file).
+pub fn validate_report_input_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Report path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Refused report path containing '..' parent directory traversal.".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect report path '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refused symlink report path '{}'.", path.display()));
+    }
+    if meta.is_file() {
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| {
+                e.eq_ignore_ascii_case("pbix")
+                    || e.eq_ignore_ascii_case("pbip")
+                    || e.eq_ignore_ascii_case("tmdl")
+                    || e.eq_ignore_ascii_case("json")
+            })
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err(format!(
+                "Expected a .Report folder, .pbix, .pbip, or report.json file (got '{}').",
+                path.display()
+            ));
+        }
+    } else if !meta.is_dir() {
+        return Err(format!("Refused non-directory/non-file report path '{}'.", path.display()));
+    }
+    Ok(())
+}
+
+/// Validate a local upstream code repository path (directory or single `.ipynb`/`.py`/`.sql`/`.json` file).
+pub fn validate_repo_input_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Repository path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Refused repository path containing '..' parent directory traversal.".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect repository path '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refused symlink repository path '{}'.", path.display()));
+    }
+    if meta.is_file() {
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| {
+                e.eq_ignore_ascii_case("ipynb")
+                    || e.eq_ignore_ascii_case("py")
+                    || e.eq_ignore_ascii_case("sql")
+                    || e.eq_ignore_ascii_case("json")
+            })
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err(format!(
+                "Expected a repository folder or .ipynb/.py/.sql/.json file (got '{}').",
+                path.display()
+            ));
+        }
+    } else if !meta.is_dir() {
+        return Err(format!("Refused non-directory/non-file repository path '{}'.", path.display()));
     }
     Ok(())
 }

@@ -3,12 +3,14 @@
 //! Query Plans, Cold/Warm & Query-Group Benchmarking, Offline DAX Formatter, and Local
 //! Power BI Desktop (`[MS-SSAS-T]` + `[MS-BINXML]`) engine for Streamline Studio.
 //!
-//! 100% MIT licensed. Zero `.NET`, zero `AdomdClient`, cross-platform macOS / Windows / Linux.
+//! Licensed under the Microsoft Public License (MS-PL). Zero `.NET`, zero `AdomdClient`, cross-platform macOS / Windows / Linux.
 //! Automatically detects Power BI Pro (`isOnDedicatedCapacity == false`) vs Fabric / Premium
 //! workspaces so Pro workspaces go straight to REST `executeQueries` + `INFO.VIEW.*()` cleanly!
 
+pub mod authoring;
 pub mod benchmark;
 pub mod bpa;
+pub mod ci_gate;
 pub mod dmv;
 pub mod e2e_lineage;
 pub mod formatter;
@@ -21,6 +23,7 @@ pub mod rest_fallback;
 pub mod safety;
 pub mod tmdl;
 pub mod trace;
+pub mod upstream_parser;
 pub mod vertipaq;
 pub mod vpax_diff;
 pub mod xml_parse;
@@ -679,6 +682,79 @@ impl DaxEngine {
         path: &Path,
     ) -> Result<u64, String> {
         html_report::write_audit_html_report(input, path)
+    }
+
+    /// Generate a shareable 100% offline Interactive HTML Lineage & Audit Pack (v0.9.0).
+    pub fn generate_e2e_lineage_html_pack(graph: &crate::models::E2eLineageGraph) -> String {
+        html_report::generate_e2e_lineage_html_pack(graph)
+    }
+
+    /// Write a shareable 100% offline Interactive HTML Lineage & Audit Pack safely to disk (v0.9.0).
+    pub fn write_e2e_lineage_html_pack(
+        graph: &crate::models::E2eLineageGraph,
+        path: &Path,
+    ) -> Result<u64, String> {
+        html_report::write_e2e_lineage_html_pack(graph, path)
+    }
+
+    /// Deploy a validated DAX measure edit via TMSL `createOrReplace` over XMLA-over-HTTPS (write-gated).
+    pub async fn deploy_measure_xmla(
+        endpoint: &str,
+        workspace_id: Option<&str>,
+        model: &str,
+        dataset_id: Option<&str>,
+        token: &str,
+        spec: &crate::models::MeasureEditSpec,
+    ) -> Result<crate::models::MeasureEditApplyResult, String> {
+        let is_aas = endpoint.trim().to_ascii_lowercase().starts_with("asazure://");
+        let ctx = if is_aas {
+            None
+        } else {
+            resolve_pbi_context(token, endpoint, workspace_id, model, dataset_id).await
+        };
+        if let Some(ref c) = ctx {
+            if !c.is_on_dedicated_capacity {
+                return Err(format!(
+                    "Workspace '{}' is Power BI Pro (no XMLA write endpoint). Live XMLA measure deployment requires a Fabric / Premium / PPU capacity with XMLA read-write enabled (use local PBIP/TMDL authoring for Pro workspaces).",
+                    c.workspace_name
+                ));
+            }
+        }
+        let catalog = ctx
+            .as_ref()
+            .and_then(|c| c.model_name.as_deref())
+            .unwrap_or(model);
+        let schema = Self::load_schema_with_ids(endpoint, workspace_id, catalog, dataset_id, token)
+            .await?;
+        let preview = authoring::preview_xmla_measure_edit(&schema, spec)?;
+        let mut client = xmla_http::XmlaHttpClient::connect(endpoint, catalog, token).await?;
+        let res = client.execute_tmsl_json(&preview.tmsl_payload).await;
+        client.end_session().await;
+        res?;
+        let new_errors = preview
+            .bpa_new_findings
+            .iter()
+            .filter(|f| f.severity == "error")
+            .count();
+        let target_name = spec
+            .new_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(spec.measure_name.trim())
+            .to_string();
+        Ok(crate::models::MeasureEditApplyResult {
+            target_kind: "xmla".to_string(),
+            target_location: preview.target_location,
+            measure_name: target_name.clone(),
+            table_name: spec.table_name.trim().to_string(),
+            message: format!(
+                "Deployed measure '{}' to '{}' via TMSL createOrReplace (BPA health: {}/100).",
+                target_name, catalog, preview.bpa_after_score
+            ),
+            bpa_after_score: preview.bpa_after_score,
+            bpa_new_errors: new_errors,
+        })
     }
 
     /// Capture live multi-session queries (`All Queries` server trace) on a Fabric / Premium

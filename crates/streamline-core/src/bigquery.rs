@@ -38,7 +38,7 @@ fn project_id(profile: &ConnectionProfile) -> Result<&str, String> {
     }
 }
 
-async fn resolve_token(profile: &ConnectionProfile) -> Result<String, String> {
+pub(crate) async fn resolve_token(profile: &ConnectionProfile) -> Result<String, String> {
     match profile.auth_mode {
         AuthMode::ServiceAccount => {
             if profile.service_account_json.trim().is_empty() {

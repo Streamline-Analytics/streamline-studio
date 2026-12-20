@@ -25,6 +25,7 @@ struct AppState {
     next_run_id: AtomicU64,
     all_queries_cancel: Mutex<Option<Arc<AtomicBool>>>,
     load_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    e2e_trace_cancel: Mutex<Option<(u64, AbortHandle)>>,
     launch_args: Mutex<LaunchArgs>,
 }
 
@@ -111,6 +112,14 @@ async fn list_objects(
     database: String,
 ) -> Result<Vec<ObjectItem>, String> {
     dispatcher::list_objects(&profile, &database).await
+}
+
+#[tauri::command]
+async fn list_fabric_workspace_items(
+    profile: ConnectionProfile,
+    databases: Vec<String>,
+) -> Result<Vec<ObjectItem>, String> {
+    Ok(dispatcher::list_fabric_workspace_items(&profile, &databases).await)
 }
 
 #[tauri::command]
@@ -214,6 +223,19 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
         &profile.username,
         tag,
     );
+    if matches!(profile.engine, EngineKind::PowerBi | EngineKind::Fabric) {
+        entra_sso::clear_tokens_and_keychain_for_group(
+            &profile.id,
+            &profile.group,
+            &profile.tenant_id,
+            &profile.username,
+            entra_sso::TAG_FABRIC,
+        );
+        streamline_core::powerbi::clear_powerbi_az_token_cache();
+        streamline_core::powerbi::clear_schema_cache();
+        streamline_core::powerbi::clear_live_report_cache();
+    }
+    streamline_core::upstream_lineage::clear_upstream_cache();
     let _ = entra_sso::interactive_sign_in_for_group(
         &profile.id,
         &profile.group,
@@ -235,6 +257,7 @@ async fn google_sso_login(profile: ConnectionProfile) -> Result<String, String> 
     tokio::task::spawn_blocking(move || {
         google_sso::clear_cached_token(&conn_id);
         let _ = google_sso::interactive_google_sso_login(&conn_id, &cid, &csec)?;
+        streamline_core::upstream_lineage::clear_upstream_cache();
         Ok("Signed in with Google Cloud OAuth2 SSO (BigQuery).".to_string())
     })
     .await
@@ -245,6 +268,9 @@ async fn google_sso_login(profile: ConnectionProfile) -> Result<String, String> 
 fn refresh_azure_token() -> Result<String, String> {
     mssql::clear_azure_token_cache();
     powerbi::clear_powerbi_az_token_cache();
+    powerbi::clear_schema_cache();
+    powerbi::clear_live_report_cache();
+    streamline_core::upstream_lineage::clear_upstream_cache();
     let _ = mssql::fetch_azure_cli_token()?;
     Ok("Azure Entra ID access token refreshed!".to_string())
 }
@@ -259,6 +285,9 @@ async fn azure_cli_login() -> Result<String, String> {
                 Ok(out) if out.status.success() => {
                     mssql::clear_azure_token_cache();
                     powerbi::clear_powerbi_az_token_cache();
+                    powerbi::clear_schema_cache();
+                    powerbi::clear_live_report_cache();
+                    streamline_core::upstream_lineage::clear_upstream_cache();
                     let _ = mssql::fetch_azure_cli_token();
                     return Ok("Azure CLI login succeeded!".to_string());
                 }
@@ -295,6 +324,7 @@ async fn aws_native_sso_login(profile: ConnectionProfile) -> Result<String, Stri
             &profile.aws_sso_account_id,
             &profile.aws_sso_role_name,
         )?;
+        streamline_core::upstream_lineage::clear_upstream_cache();
         Ok(format!(
             "AWS IAM Identity Center SSO succeeded (account {}, role {})",
             profile.aws_sso_account_id, profile.aws_sso_role_name
@@ -325,6 +355,7 @@ async fn aws_sso_login(aws_profile: String) -> Result<String, String> {
         for bin in &candidates {
             match platform::run_cli_output(bin, &["sso", "login", "--profile", &profile]) {
                 Ok(out) if out.status.success() => {
+                    streamline_core::upstream_lineage::clear_upstream_cache();
                     return Ok(format!("AWS SSO login succeeded for profile '{}'!", profile));
                 }
                 Ok(out) => {
@@ -374,6 +405,7 @@ async fn databricks_cli_login(host: String) -> Result<String, String> {
                 .output()
             {
                 Ok(out) if out.status.success() => {
+                    streamline_core::upstream_lineage::clear_upstream_cache();
                     return Ok(format!("Databricks OAuth login succeeded for {}!", clean_url));
                 }
                 Ok(out) => {
@@ -408,14 +440,67 @@ async fn kill_session(
     dispatcher::kill_session(&profile, database.as_deref(), &session_id).await
 }
 
+fn validate_local_script_path(path: &str, for_write: bool) -> Result<std::path::PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("File path cannot be empty.".into());
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return Err("Only absolute file paths are permitted.".into());
+    }
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Path traversal ('..') is not permitted.".into());
+        }
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "sql" | "dax" | "tmdl" | "py" | "ipynb" | "json" | "txt" | "md" | "csv" | "m" | "pq"
+    ) {
+        return Err(format!(
+            "Unsupported script file extension '.{}' (allowed: .sql, .dax, .tmdl, .py, .ipynb, .json, .txt, .md, .csv, .m, .pq).",
+            ext
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to follow symlinked script file.".into());
+        }
+        if !for_write && meta.len() > 16 * 1024 * 1024 {
+            return Err("Refusing to read script file larger than 16 MB.".into());
+        }
+    }
+    if for_write {
+        if let Some(parent) = p.parent() {
+            if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+                if pmeta.file_type().is_symlink() {
+                    return Err("Refusing to write into symlinked directory.".into());
+                }
+            }
+        }
+    }
+    Ok(p)
+}
+
 #[tauri::command]
 fn read_sql_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| format!("Failed reading {}: {}", path, e))
+    let valid = validate_local_script_path(&path, false)?;
+    std::fs::read_to_string(&valid).map_err(|e| format!("Failed reading {}: {}", valid.display(), e))
 }
 
 #[tauri::command]
 fn write_sql_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("Failed writing {}: {}", path, e))
+    if content.len() > 16 * 1024 * 1024 {
+        return Err("Refusing to write script content larger than 16 MB.".into());
+    }
+    let valid = validate_local_script_path(&path, true)?;
+    std::fs::write(&valid, content).map_err(|e| format!("Failed writing {}: {}", valid.display(), e))
 }
 
 #[tauri::command]
@@ -938,6 +1023,7 @@ async fn dax_export_html_report(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn dax_e2e_lineage(
+    state: State<'_, AppState>,
     profile: Option<ConnectionProfile>,
     database: Option<String>,
     pbi_sources: Option<Vec<streamline_core::models::SqlLineageSource>>,
@@ -948,6 +1034,10 @@ async fn dax_e2e_lineage(
     sql_sources: Option<Vec<streamline_core::models::SqlLineageSource>>,
     sql_max_objects: Option<usize>,
     focus_node: Option<String>,
+    include_live_reports: Option<bool>,
+    include_upstream_code: Option<bool>,
+    force_refresh_cache: Option<bool>,
+    repo_path: Option<String>,
 ) -> Result<streamline_dax::models::E2eLineageGraph, String> {
     if let Some(ref p) = profile {
         if p.engine != EngineKind::PowerBi {
@@ -986,15 +1076,145 @@ async fn dax_e2e_lineage(
             });
         }
     }
-    powerbi::build_e2e_lineage_multi_pbi(
-        &resolved_pbi,
-        tmdl_path.as_deref(),
-        report_path.as_deref(),
-        &sources,
-        sql_max_objects.unwrap_or(60),
-        focus_node.as_deref(),
-    )
+    let opts = streamline_core::models::E2eTraceOptions {
+        include_live_reports: include_live_reports.unwrap_or(false),
+        include_upstream_code: include_upstream_code.unwrap_or(false),
+        force_refresh_cache: force_refresh_cache.unwrap_or(false),
+        repo_path,
+    };
+    let max_objs = sql_max_objects.unwrap_or(60);
+    let run_id = state.next_run_id.fetch_add(1, Ordering::Relaxed);
+    let handle = tokio::spawn(async move {
+        powerbi::build_e2e_lineage_with_options(
+            &resolved_pbi,
+            tmdl_path.as_deref(),
+            report_path.as_deref(),
+            &sources,
+            max_objs,
+            focus_node.as_deref(),
+            &opts,
+        )
+        .await
+    });
+    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
+        if let Some((_, prev)) = guard.replace((run_id, handle.abort_handle())) {
+            prev.abort();
+        }
+    }
+    let res = handle.await;
+    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
+        if guard.as_ref().map(|(id, _)| *id) == Some(run_id) {
+            *guard = None;
+        }
+    }
+    match res {
+        Ok(inner) => inner,
+        Err(je) if je.is_cancelled() => Err("Trace cancelled.".to_string()),
+        Err(je) => Err(format!("E2E trace task failed: {}", je)),
+    }
+}
+
+#[tauri::command]
+fn cancel_e2e_trace(state: State<'_, AppState>) -> bool {
+    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
+        if let Some((_, abort_handle)) = guard.take() {
+            abort_handle.abort();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn dax_export_e2e_html_pack(
+    graph: streamline_dax::models::E2eLineageGraph,
+    output_path: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || powerbi::write_e2e_lineage_html_pack(&graph, &output_path))
+        .await
+        .map_err(|e| format!("HTML lineage pack export failed: {}", e))?
+}
+
+#[tauri::command]
+async fn dax_preview_measure_edit(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    tmdl_path: Option<String>,
+    spec: streamline_dax::models::MeasureEditSpec,
+) -> Result<streamline_dax::models::MeasureEditPreview, String> {
+    if let Some(ref p) = profile {
+        if p.engine != EngineKind::PowerBi {
+            return Err("Measure authoring requires a Power BI connection or local PBIP/TMDL folder.".to_string());
+        }
+    }
+    powerbi::preview_measure_edit(profile.as_ref(), database.as_deref(), tmdl_path.as_deref(), &spec).await
+}
+
+#[tauri::command]
+async fn dax_apply_measure_edit(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    tmdl_path: Option<String>,
+    spec: streamline_dax::models::MeasureEditSpec,
+) -> Result<streamline_dax::models::MeasureEditApplyResult, String> {
+    if let Some(ref p) = profile {
+        if p.engine != EngineKind::PowerBi {
+            return Err("Measure authoring requires a Power BI connection or local PBIP/TMDL folder.".to_string());
+        }
+    }
+    powerbi::apply_measure_edit(profile.as_ref(), database.as_deref(), tmdl_path.as_deref(), &spec).await
+}
+
+#[tauri::command]
+async fn dax_save_snapshot(
+    profile: Option<ConnectionProfile>,
+    database: Option<String>,
+    tmdl_path: Option<String>,
+) -> Result<streamline_core::snapshots::ModelDriftSnapshot, String> {
+    powerbi::capture_and_save_snapshot(profile.as_ref(), database.as_deref(), tmdl_path.as_deref()).await
+}
+
+#[tauri::command]
+fn dax_list_snapshots(
+    model_filter: Option<String>,
+) -> Result<Vec<streamline_core::snapshots::ModelDriftSnapshot>, String> {
+    streamline_core::snapshots::list_snapshots(model_filter.as_deref())
+}
+
+#[tauri::command]
+fn dax_diff_snapshots(
+    before_id: String,
+    after_id: String,
+) -> Result<streamline_core::snapshots::ModelDriftDiff, String> {
+    let b = streamline_core::snapshots::load_snapshot_by_id(&before_id)?;
+    let a = streamline_core::snapshots::load_snapshot_by_id(&after_id)?;
+    Ok(streamline_core::snapshots::diff_snapshots(&b, &a))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn dax_ci_gate(
+    tmdl_path: String,
+    report_path: Option<String>,
+    repo_path: Option<String>,
+    before_vpax: Option<String>,
+    after_vpax: Option<String>,
+    focus_node: Option<String>,
+    config: Option<streamline_dax::models::CiGateConfig>,
+) -> Result<streamline_dax::models::CiGateReport, String> {
+    tokio::task::spawn_blocking(move || {
+        streamline_dax::ci_gate::evaluate_ci_gate(
+            std::path::Path::new(&tmdl_path),
+            report_path.as_deref().filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+            repo_path.as_deref().filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+            before_vpax.as_deref().filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+            after_vpax.as_deref().filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+            focus_node.as_deref(),
+            &config.unwrap_or_default(),
+        )
+    })
     .await
+    .map_err(|e| format!("CI gate task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1029,6 +1249,7 @@ pub fn run() {
             next_run_id: AtomicU64::new(1),
             all_queries_cancel: Mutex::new(None),
             load_test_cancel: Mutex::new(None),
+            e2e_trace_cancel: Mutex::new(None),
             launch_args: Mutex::new(parse_launch_args()),
         })
         .invoke_handler(tauri::generate_handler![
@@ -1039,6 +1260,7 @@ pub fn run() {
             test_connection,
             list_databases,
             list_objects,
+            list_fabric_workspace_items,
             list_columns,
             script_object,
             execute_query,
@@ -1090,6 +1312,14 @@ pub fn run() {
             dax_refresh_history,
             dax_export_html_report,
             dax_e2e_lineage,
+            cancel_e2e_trace,
+            dax_export_e2e_html_pack,
+            dax_preview_measure_edit,
+            dax_apply_measure_edit,
+            dax_save_snapshot,
+            dax_list_snapshots,
+            dax_diff_snapshots,
+            dax_ci_gate,
             check_app_update,
             download_and_open_update,
             open_release_page,

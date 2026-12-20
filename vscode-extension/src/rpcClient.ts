@@ -370,6 +370,164 @@ export interface RefreshHistoryEntry {
   service_exception_json: string;
 }
 
+export interface ReportVisualRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  page_width: number;
+  page_height: number;
+  page_id: string;
+  visual_type: string;
+  is_hidden?: boolean;
+  title?: string;
+}
+
+export interface ReportVisualWireframeItem {
+  node_id: string;
+  visual_id: string;
+  title: string;
+  visual_type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_hidden?: boolean;
+  measure_bindings: [string, string][];
+  column_bindings: [string, string][];
+}
+
+export interface ReportPageLayout {
+  node_id: string;
+  report_name: string;
+  page_id: string;
+  page_name: string;
+  visibility: string;
+  width: number;
+  height: number;
+  page_filter_measures: string[];
+  page_filter_columns: string[];
+  visuals: ReportVisualWireframeItem[];
+}
+
+export interface UnusedObjectItem {
+  model_name: string;
+  table_name: string;
+  name: string;
+  object_type: string;
+  data_type?: string;
+  is_hidden?: boolean;
+  reason: string;
+}
+
+export interface UnusedModelAudit {
+  reports_scanned: number;
+  total_measures: number;
+  used_measures: number;
+  unused_measures: UnusedObjectItem[];
+  total_columns: number;
+  used_columns: number;
+  unused_columns: UnusedObjectItem[];
+  note: string;
+}
+
+export interface MeasureEditSpec {
+  table_name: string;
+  measure_name: string;
+  new_name?: string | null;
+  expression: string;
+  description: string;
+  format_string: string;
+  display_folder: string;
+  is_hidden?: boolean | null;
+}
+
+export interface MeasureEditPreview {
+  target_kind: string;
+  target_location: string;
+  is_new_measure: boolean;
+  before_text: string;
+  after_text: string;
+  unified_diff: string;
+  tmsl_payload: string;
+  bpa_before_score: number;
+  bpa_after_score: number;
+  bpa_new_findings: BpaReport["findings"];
+  bpa_resolved_findings: BpaReport["findings"];
+}
+
+export interface MeasureEditApplyResult {
+  target_kind: string;
+  target_location: string;
+  measure_name: string;
+  table_name: string;
+  message: string;
+  bpa_after_score: number;
+  bpa_new_errors: number;
+}
+
+export interface ModelDriftSnapshot {
+  id: string;
+  model_name: string;
+  connection_name: string;
+  captured_at_utc: string;
+  total_size_bytes: number;
+  table_count: number;
+  column_count: number;
+  measure_count: number;
+  relationship_count: number;
+  ri_violations: number;
+  bpa_health_score?: number | null;
+  bpa_error_count: number;
+  bpa_warning_count: number;
+}
+
+export interface ModelDriftDiff {
+  before_id: string;
+  after_id: string;
+  model_name: string;
+  before_captured_at: string;
+  after_captured_at: string;
+  before_size_bytes: number;
+  after_size_bytes: number;
+  size_delta_bytes: number;
+  size_delta_pct: number;
+  bpa_score_delta?: number | null;
+  table_drifts: {
+    table_name: string;
+    status: string;
+    before_bytes: number;
+    after_bytes: number;
+    bytes_delta: number;
+    before_rows: number;
+    after_rows: number;
+    rows_delta: number;
+  }[];
+  schema_drifts: {
+    object_type: string;
+    table_name: string;
+    name: string;
+    status: string;
+    detail: string;
+  }[];
+}
+
+export interface CiGateViolation {
+  gate: string;
+  message: string;
+}
+
+export interface CiGateReport {
+  passed: boolean;
+  model_name: string;
+  evaluated_at_utc: string;
+  violations: CiGateViolation[];
+  bpa: BpaReport;
+  lineage?: E2eLineageGraph | null;
+  vpax_diff?: VpaxDiffReport | null;
+  markdown_summary: string;
+}
+
 export interface E2eLineageGraph {
   title: string;
   focus_node: string | null;
@@ -393,6 +551,10 @@ export interface E2eLineageGraph {
     detail_code: string;
     description?: string;
     metadata: string[];
+    page_visibility?: string | null;
+    is_hidden?: boolean;
+    binding_roles?: string[];
+    visual_rect?: ReportVisualRect | null;
   }[];
   edges: {
     from_id: string;
@@ -401,6 +563,8 @@ export interface E2eLineageGraph {
     label: string;
   }[];
   stage_counts: Record<string, number>;
+  report_pages?: ReportPageLayout[];
+  unused_audit?: UnusedModelAudit | null;
   warnings: string[];
   mermaid: string;
 }

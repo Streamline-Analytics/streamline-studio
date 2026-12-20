@@ -25,9 +25,11 @@ const ENTRA_POWERBI_CLIENT_ID: &str = "23d8f6bd-1eb0-4cc2-a08c-7bf525c67bcd";
 pub const SCOPE_SQL: &str = "https://database.windows.net//.default offline_access";
 pub const SCOPE_DATABRICKS: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default offline_access";
 pub const SCOPE_POWERBI: &str = "https://analysis.windows.net/powerbi/api/.default offline_access";
+pub const SCOPE_FABRIC: &str = "https://api.fabric.microsoft.com/.default offline_access";
 pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
 pub const TAG_POWERBI: &str = "entra_refresh_powerbi_v2";
+pub const TAG_FABRIC: &str = "entra_refresh_fabric";
 
 fn client_id_for_tag(resource_tag: &str) -> &'static str {
     if resource_tag == TAG_POWERBI {

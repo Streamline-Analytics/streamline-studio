@@ -384,6 +384,18 @@ pub struct SqlLineageSource {
     pub database: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct E2eTraceOptions {
+    #[serde(default)]
+    pub include_live_reports: bool,
+    #[serde(default)]
+    pub include_upstream_code: bool,
+    #[serde(default)]
+    pub force_refresh_cache: bool,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErEdge {
     pub from_id: String,

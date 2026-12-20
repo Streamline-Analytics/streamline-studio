@@ -13,17 +13,21 @@
 use crate::dmv::extract_dax_references_detailed;
 use crate::models::{
     E2eLineageEdge, E2eLineageGraph, E2eLineageNode, ExternalSqlEdge, ExternalSqlNode,
-    ModelSchema,
+    ExternalUpstreamEdge, ExternalUpstreamNode, ModelSchema, ReportPageLayout, ReportVisualRect,
+    ReportVisualWireframeItem, UnusedModelAudit, UnusedObjectItem,
 };
-use crate::safety::validate_tmdl_input_path;
+use crate::safety::validate_report_input_path;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_REPORT_FILES: usize = 512;
 const MAX_REPORT_VISITED_DIRS: usize = 1024;
 const MAX_REPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_REPORT_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_PBIX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PBIX_LAYOUT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Upstream source table/view parsed from a Power Query M or DirectLake partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +40,29 @@ pub struct PartitionSourceRef {
     pub mode: String,
 }
 
-/// Visual field binding parsed from a PBIP `.Report` folder.
+/// Measure or column binding on a Power BI visual, page filter, or report filter with explicit role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportFieldBinding {
+    pub entity: String,
+    pub property: String,
+    /// "Values/Axis" | "Tooltip" | "Visual Filter" | "Page Filter" | "Report Filter" | "Conditional Formatting"
+    pub role: String,
+}
+
+/// Parsed Power BI Report Page metadata (visibility, canvas size, page-level filters).
+#[derive(Debug, Clone)]
+pub struct ReportPageInfo {
+    pub page_id: String,
+    pub display_name: String,
+    /// "Visible" | "Hidden" | "Tooltip" | "Drillthrough"
+    pub visibility: String,
+    pub width: f64,
+    pub height: f64,
+    pub page_filter_measures: Vec<ReportFieldBinding>,
+    pub page_filter_columns: Vec<ReportFieldBinding>,
+}
+
+/// Visual field binding parsed from a PBIP `.Report` folder, `.pbix`, or Fabric `getDefinition`.
 #[derive(Debug, Clone)]
 pub struct ReportVisualBinding {
     pub page_id: String,
@@ -44,18 +70,26 @@ pub struct ReportVisualBinding {
     pub visual_id: String,
     pub visual_type: String,
     pub visual_title: String,
-    /// `(table_entity, measure_name)`
-    pub measures: Vec<(String, String)>,
-    /// `(table_entity, column_name)`
-    pub columns: Vec<(String, String)>,
+    pub is_hidden: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub measures: Vec<ReportFieldBinding>,
+    pub columns: Vec<ReportFieldBinding>,
 }
 
-/// Parsed Power BI `.Report` metadata.
+/// Parsed Power BI `.Report` / `.pbix` metadata.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedPbipReport {
     pub report_name: String,
-    pub pages: Vec<(String, String)>, // (page_id, display_name)
+    /// Optional target semantic model name (e.g. `"Sales Analytics / Executive"` or `"Executive"`)
+    /// so multi-model traces strictly bind each report's visuals/measures to its own Semantic Model!
+    pub model_name: Option<String>,
+    pub pages: Vec<ReportPageInfo>,
     pub visuals: Vec<ReportVisualBinding>,
+    pub report_filter_measures: Vec<ReportFieldBinding>,
+    pub report_filter_columns: Vec<ReportFieldBinding>,
 }
 
 /// Parse upstream SQL / Lakehouse / Warehouse sources from a partition definition
@@ -466,7 +500,7 @@ fn extract_connector_host_db(m: &str, connector_calls: &[&str]) -> (String, Stri
             let after = &m[pos + call.len()..];
             let lits = extract_m_string_literals_before_close_paren(after, 2);
             if let Some(h) = lits.first() {
-                host = h.clone();
+                host = crate::upstream_parser::sanitize_endpoint_for_display(h);
             }
             if let Some(d) = lits.get(1) {
                 if !d.starts_with('/') && !d.to_ascii_lowercase().starts_with("select ") {
@@ -1616,14 +1650,261 @@ fn extract_sql_from_join_tables(sql: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Discover and parse a PBIP Power BI `.Report` directory (auto-detects sibling `*.Report`
-/// next to a `.pbip` file, PBIP root folder, or `*.SemanticModel` folder).
+/// Discover and parse a PBIP Power BI `.Report` directory OR a direct `.pbix` archive
+/// (auto-detects `.pbix` files, `*.Report` folders, or sibling `*.Report` next to `.pbip` / `*.SemanticModel`).
 pub fn discover_and_parse_pbip_report(path: &Path) -> Result<Option<ParsedPbipReport>, String> {
-    validate_tmdl_input_path(path)?;
+    validate_report_input_path(path)?;
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pbix"))
+            .unwrap_or(false)
+    {
+        return parse_pbix_file(path).map(Some);
+    }
     let Some(report_dir) = resolve_report_dir(path) else {
         return Ok(None);
     };
     parse_report_dir(&report_dir).map(Some)
+}
+
+/// Parse a `.pbix` Power BI Desktop file directly from disk (bounded against ZIP bombs).
+pub fn parse_pbix_file(path: &Path) -> Result<ParsedPbipReport, String> {
+    validate_report_input_path(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("Refused non-regular or symlink .pbix '{}'.", path.display()));
+    }
+    if meta.len() > MAX_PBIX_ARCHIVE_BYTES {
+        return Err(format!(
+            "Refused .pbix archive '{}' exceeding 128 MB safety limit.",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Cannot open '{}': {}", path.display(), e))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_PBIX_ARCHIVE_BYTES) as usize);
+    file.take(MAX_PBIX_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading .pbix '{}': {}", path.display(), e))?;
+    if bytes.len() as u64 > MAX_PBIX_ARCHIVE_BYTES {
+        return Err(format!(
+            "Refused .pbix archive '{}' exceeding 128 MB safety limit.",
+            path.display()
+        ));
+    }
+    let report_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Power BI Report");
+    parse_pbix_bytes(&bytes, report_name)
+}
+
+/// Parse a `.pbix` ZIP archive completely in memory (extracting `Report/Layout` UTF-16LE or UTF-8 JSON).
+pub fn parse_pbix_bytes(bytes: &[u8], report_name: &str) -> Result<ParsedPbipReport, String> {
+    const MAX_PBIX_ENTRIES: usize = 4096;
+    if bytes.len() as u64 > MAX_PBIX_ARCHIVE_BYTES {
+        return Err("Refused .pbix payload exceeding 128 MB safety limit.".to_string());
+    }
+    let reader = Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| format!("Invalid .pbix ZIP archive '{}': {}", report_name, e))?;
+    if archive.len() > MAX_PBIX_ENTRIES {
+        return Err(format!(
+            "Refused .pbix archive '{}' with {} entries (exceeds {} entry limit).",
+            report_name,
+            archive.len(),
+            MAX_PBIX_ENTRIES
+        ));
+    }
+
+    let layout_name: Option<String> = archive
+        .file_names()
+        .filter_map(|r| r.ok())
+        .find(|ename| {
+            let norm = ename.replace('\\', "/").to_ascii_lowercase();
+            norm == "report/layout" || norm.ends_with("/report/layout")
+        })
+        .map(|ename| ename.into_owned());
+    let ename = layout_name.ok_or_else(|| {
+        format!(
+            "Archive '{}' does not contain a Report/Layout entry (may be encrypted, Live Connect-only, or not a valid .pbix).",
+            report_name
+        )
+    })?;
+    let entry = archive
+        .by_name(&ename)
+        .map_err(|e| format!("Failed reading Report/Layout from '{}': {}", report_name, e))?;
+    if entry.size() > MAX_PBIX_LAYOUT_BYTES {
+        return Err(format!(
+            "Refused Report/Layout in '{}' exceeding 32 MB uncompressed limit.",
+            report_name
+        ));
+    }
+    let mut raw = Vec::with_capacity((entry.size().min(MAX_PBIX_LAYOUT_BYTES)) as usize);
+    entry
+        .take(MAX_PBIX_LAYOUT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed decompressing Report/Layout: {}", e))?;
+    if raw.len() as u64 > MAX_PBIX_LAYOUT_BYTES {
+        return Err("Refused Report/Layout exceeding 32 MB uncompressed limit.".to_string());
+    }
+
+    let text = decode_pbix_layout_text(&raw)?;
+    let root: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid JSON in Report/Layout for '{}': {}", report_name, e))?;
+    let mut parsed = ParsedPbipReport {
+        report_name: report_name.trim().to_string(),
+        ..Default::default()
+    };
+    parse_classic_report_json(&root, &mut parsed);
+    Ok(parsed)
+}
+
+fn decode_pbix_layout_text(raw: &[u8]) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Report/Layout is empty.".to_string());
+    }
+    // UTF-16LE BOM (0xFF 0xFE)
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s).trim_start_matches('\u{FEFF}').to_string());
+    }
+    // UTF-16BE BOM (0xFE 0xFF)
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s).trim_start_matches('\u{FEFF}').to_string());
+    }
+    // UTF-16LE without BOM (standard Power BI .pbix: `{` followed by `\0`)
+    if raw.len() >= 4 && raw[1] == 0 && (raw[0] == b'{' || raw[0] == b' ' || raw[0] == b'\r' || raw[0] == b'\n') {
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s).trim_start_matches('\u{FEFF}').to_string());
+    }
+    // UTF-8 fallback (with optional UTF-8 BOM)
+    let s = String::from_utf8(raw.to_vec())
+        .map_err(|e| format!("Report/Layout is neither UTF-16LE nor valid UTF-8: {}", e))?;
+    Ok(s.trim_start_matches('\u{FEFF}').to_string())
+}
+
+/// Parse a Power BI PBIR or classic `report.json` report from in-memory `(relative_path, json_text)` pairs
+/// (used by Microsoft Fabric `getDefinition` REST API responses!).
+pub fn parse_pbir_files_from_memory(
+    report_name: &str,
+    files: &[(String, String)],
+) -> ParsedPbipReport {
+    let mut parsed = ParsedPbipReport {
+        report_name: report_name.trim().to_string(),
+        ..Default::default()
+    };
+
+    // Normalize paths to lowercase forward-slash lookup
+    let mut page_jsons: HashMap<String, Value> = HashMap::new();
+    let mut visual_jsons: HashMap<String, Vec<(String, Value)>> = HashMap::new();
+    let mut classic_root: Option<Value> = None;
+    let mut pbir_report_root: Option<Value> = None;
+
+    for (raw_path, content) in files {
+        let norm = raw_path.replace('\\', "/").trim_start_matches('/').to_string();
+        let low = norm.to_ascii_lowercase();
+        if !low.ends_with(".json") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        if low == "definition/report.json" || low.ends_with("/definition/report.json") {
+            pbir_report_root = Some(val);
+            continue;
+        }
+        if low == "report.json" || (low.ends_with("/report.json") && !low.contains("/definition/")) {
+            classic_root = Some(val);
+            continue;
+        }
+        // Match `.../pages/<page_id>/page.json` and `.../pages/<page_id>/visuals/<visual_id>/visual.json`
+        if let Some(after_pages) = low.split("/pages/").nth(1).or_else(|| low.strip_prefix("pages/")) {
+            let orig_after = norm
+                .split_once("/pages/")
+                .or_else(|| norm.split_once("/Pages/"))
+                .map(|(_, r)| r)
+                .unwrap_or(after_pages);
+            let segs: Vec<&str> = orig_after.split('/').collect();
+            if segs.len() == 2 && segs[1].eq_ignore_ascii_case("page.json") {
+                page_jsons.insert(segs[0].to_string(), val);
+            } else if segs.len() == 4
+                && segs[1].eq_ignore_ascii_case("visuals")
+                && segs[3].eq_ignore_ascii_case("visual.json")
+            {
+                visual_jsons
+                    .entry(segs[0].to_string())
+                    .or_default()
+                    .push((segs[2].to_string(), val));
+            }
+        }
+    }
+
+    if let Some(ref rep_root) = pbir_report_root {
+        let alias_map: HashMap<String, String> = HashMap::new();
+        let mut seen_m = HashSet::new();
+        let mut seen_c = HashSet::new();
+        if let Some(fc) = rep_root.get("filterConfig") {
+            collect_visual_fields_with_role(
+                fc,
+                &alias_map,
+                "Report Filter",
+                &mut parsed.report_filter_measures,
+                &mut parsed.report_filter_columns,
+                &mut seen_m,
+                &mut seen_c,
+                0,
+            );
+        }
+    }
+
+    if !page_jsons.is_empty() || !visual_jsons.is_empty() {
+        let mut page_ids: Vec<String> = page_jsons
+            .keys()
+            .chain(visual_jsons.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        page_ids.sort();
+        for pid in page_ids {
+            let pval = page_jsons.get(&pid);
+            let page_info = extract_pbir_page_info(&pid, pval);
+            let page_name = page_info.display_name.clone();
+            parsed.pages.push(page_info);
+
+            if let Some(mut vlist) = visual_jsons.remove(&pid) {
+                vlist.sort_by(|a, b| a.0.cmp(&b.0));
+                for (fallback_vid, vval) in vlist {
+                    if let Some(binding) =
+                        parse_pbir_visual_value(&pid, &page_name, &fallback_vid, &vval)
+                    {
+                        parsed.visuals.push(binding);
+                    }
+                }
+            }
+        }
+        return parsed;
+    }
+
+    if let Some(root) = classic_root {
+        parse_classic_report_json(&root, &mut parsed);
+    }
+    parsed
 }
 
 fn resolve_report_dir(path: &Path) -> Option<PathBuf> {
@@ -1678,8 +1959,7 @@ fn parse_report_dir(report_dir: &Path) -> Result<ParsedPbipReport, String> {
 
     let mut parsed = ParsedPbipReport {
         report_name,
-        pages: Vec::new(),
-        visuals: Vec::new(),
+        ..Default::default()
     };
 
     // 1. Modern PBIR format: `<report>/definition/pages/<page_id>/page.json` + `visuals/<vid>/visual.json`
@@ -1687,6 +1967,30 @@ fn parse_report_dir(report_dir: &Path) -> Result<ParsedPbipReport, String> {
     let def_safe = std::fs::symlink_metadata(&pbir_def)
         .map(|m| !m.file_type().is_symlink() && m.is_dir())
         .unwrap_or(false);
+    if def_safe {
+        let pbir_rep_json = pbir_def.join("report.json");
+        if pbir_rep_json.is_file() {
+            if let Ok(raw) = read_json_file_bounded(&pbir_rep_json) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(fc) = v.get("filterConfig") {
+                        let alias_map = HashMap::new();
+                        let mut seen_m = HashSet::new();
+                        let mut seen_c = HashSet::new();
+                        collect_visual_fields_with_role(
+                            fc,
+                            &alias_map,
+                            "Report Filter",
+                            &mut parsed.report_filter_measures,
+                            &mut parsed.report_filter_columns,
+                            &mut seen_m,
+                            &mut seen_c,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
     let pbir_pages = pbir_def.join("pages");
     if def_safe && pbir_pages.is_dir() {
         let meta = std::fs::symlink_metadata(&pbir_pages)
@@ -1709,6 +2013,192 @@ fn parse_report_dir(report_dir: &Path) -> Result<ParsedPbipReport, String> {
     }
 
     Ok(parsed)
+}
+
+fn extract_pbir_page_info(page_id: &str, page_val: Option<&Value>) -> ReportPageInfo {
+    let mut display_name = page_id.to_string();
+    let mut visibility = "Visible".to_string();
+    let mut width = 1280.0_f64;
+    let mut height = 720.0_f64;
+    let mut page_filter_measures = Vec::new();
+    let mut page_filter_columns = Vec::new();
+
+    if let Some(v) = page_val {
+        if let Some(dn) = v.get("displayName").and_then(|x| x.as_str()) {
+            if !dn.trim().is_empty() {
+                display_name = dn.trim().to_string();
+            }
+        }
+        if let Some(w) = v.get("width").and_then(|x| x.as_f64()).filter(|w| *w > 0.0) {
+            width = w;
+        }
+        if let Some(h) = v.get("height").and_then(|x| x.as_f64()).filter(|h| *h > 0.0) {
+            height = h;
+        }
+
+        // Detect Tooltip, Drillthrough, Hidden, or Visible
+        let page_type = v
+            .get("type")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.pointer("/pageBinding/type").and_then(|x| x.as_str()))
+            .unwrap_or("");
+        let vis_str = v.get("visibility").and_then(|x| x.as_str()).unwrap_or("");
+        if page_type.eq_ignore_ascii_case("Tooltip") {
+            visibility = "Tooltip".to_string();
+        } else if page_type.eq_ignore_ascii_case("Drillthrough") {
+            visibility = "Drillthrough".to_string();
+        } else if vis_str.eq_ignore_ascii_case("HiddenInViewMode")
+            || vis_str.eq_ignore_ascii_case("Hidden")
+        {
+            visibility = "Hidden".to_string();
+        }
+
+        // Page-level filters
+        if let Some(fc) = v.get("filterConfig") {
+            let alias_map = HashMap::new();
+            let mut seen_m = HashSet::new();
+            let mut seen_c = HashSet::new();
+            collect_visual_fields_with_role(
+                fc,
+                &alias_map,
+                "Page Filter",
+                &mut page_filter_measures,
+                &mut page_filter_columns,
+                &mut seen_m,
+                &mut seen_c,
+                0,
+            );
+        }
+    }
+
+    ReportPageInfo {
+        page_id: page_id.to_string(),
+        display_name,
+        visibility,
+        width,
+        height,
+        page_filter_measures,
+        page_filter_columns,
+    }
+}
+
+fn parse_pbir_visual_value(
+    page_id: &str,
+    page_name: &str,
+    fallback_vid: &str,
+    v: &Value,
+) -> Option<ReportVisualBinding> {
+    let visual_id = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| fallback_vid.to_string());
+    let visual_type = v
+        .pointer("/visual/visualType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("visual")
+        .to_string();
+    let visual_title = extract_pbir_visual_title(v).unwrap_or_default();
+    let is_hidden = v
+        .get("isHidden")
+        .and_then(|x| x.as_bool())
+        .or_else(|| v.pointer("/visual/isHidden").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+    let pos = v.get("position");
+    let x = pos.and_then(|p| p.get("x")).and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let y = pos.and_then(|p| p.get("y")).and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let width = pos.and_then(|p| p.get("width")).and_then(|n| n.as_f64()).unwrap_or(280.0);
+    let height = pos.and_then(|p| p.get("height")).and_then(|n| n.as_f64()).unwrap_or(180.0);
+
+    let mut measures: Vec<ReportFieldBinding> = Vec::new();
+    let mut columns: Vec<ReportFieldBinding> = Vec::new();
+    let mut seen_m: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_c: HashSet<(String, String, String)> = HashSet::new();
+    let alias_map: HashMap<String, String> = HashMap::new();
+
+    // 1. Query state buckets (Values/Axis vs Tooltip)
+    if let Some(qs) = v.pointer("/visual/query/queryState").and_then(|x| x.as_object()) {
+        for (bucket, bucket_val) in qs {
+            let role = if bucket.to_ascii_lowercase().contains("tooltip") {
+                "Tooltip"
+            } else {
+                "Values/Axis"
+            };
+            collect_visual_fields_with_role(
+                bucket_val,
+                &alias_map,
+                role,
+                &mut measures,
+                &mut columns,
+                &mut seen_m,
+                &mut seen_c,
+                0,
+            );
+        }
+    }
+
+    // 2. Visual-level filters
+    if let Some(fc) = v.get("filterConfig") {
+        collect_visual_fields_with_role(
+            fc,
+            &alias_map,
+            "Visual Filter",
+            &mut measures,
+            &mut columns,
+            &mut seen_m,
+            &mut seen_c,
+            0,
+        );
+    }
+
+    // 3. Conditional formatting & dynamic titles/subtitles inside `objects` / `visualContainerObjects`
+    for ptr in ["/visual/objects", "/visual/visualContainerObjects"] {
+        if let Some(obj) = v.pointer(ptr) {
+            collect_visual_fields_with_role(
+                obj,
+                &alias_map,
+                "Conditional Formatting",
+                &mut measures,
+                &mut columns,
+                &mut seen_m,
+                &mut seen_c,
+                0,
+            );
+        }
+    }
+
+    // 4. Fallback sweep for any fields elsewhere in the visual payload
+    if measures.is_empty() && columns.is_empty() {
+        collect_visual_fields_with_role(
+            v,
+            &alias_map,
+            "Values/Axis",
+            &mut measures,
+            &mut columns,
+            &mut seen_m,
+            &mut seen_c,
+            0,
+        );
+    }
+
+    if measures.is_empty() && columns.is_empty() {
+        return None;
+    }
+
+    Some(ReportVisualBinding {
+        page_id: page_id.to_string(),
+        page_name: page_name.to_string(),
+        visual_id,
+        visual_type,
+        visual_title,
+        is_hidden,
+        x,
+        y,
+        width,
+        height,
+        measures,
+        columns,
+    })
 }
 
 fn parse_pbir_pages(pages_dir: &Path, out: &mut ParsedPbipReport) -> Result<(), String> {
@@ -1742,8 +2232,8 @@ fn parse_pbir_pages(pages_dir: &Path, out: &mut ParsedPbipReport) -> Result<(), 
             .and_then(|s| s.to_str())
             .unwrap_or("page")
             .to_string();
-        let mut page_name = page_id.clone();
 
+        let mut page_val: Option<Value> = None;
         let page_json = pdir.join("page.json");
         if page_json.is_file() {
             if let Ok(raw) = read_json_file_bounded(&page_json) {
@@ -1752,16 +2242,12 @@ fn parse_pbir_pages(pages_dir: &Path, out: &mut ParsedPbipReport) -> Result<(), 
                 if total_bytes > MAX_TOTAL_REPORT_BYTES {
                     break;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(dn) = v.get("displayName").and_then(|x| x.as_str()) {
-                        if !dn.trim().is_empty() {
-                            page_name = dn.trim().to_string();
-                        }
-                    }
-                }
+                page_val = serde_json::from_str::<Value>(&raw).ok();
             }
         }
-        out.pages.push((page_id.clone(), page_name.clone()));
+        let page_info = extract_pbir_page_info(&page_id, page_val.as_ref());
+        let page_name = page_info.display_name.clone();
+        out.pages.push(page_info);
 
         let visuals_dir = pdir.join("visuals");
         let vis_dir_safe = std::fs::symlink_metadata(&visuals_dir)
@@ -1808,47 +2294,12 @@ fn parse_pbir_pages(pages_dir: &Path, out: &mut ParsedPbipReport) -> Result<(), 
             let Ok(v) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let visual_id = v
-                .get("name")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    vdir.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("visual")
-                        .to_string()
-                });
-            let visual_type = v
-                .pointer("/visual/visualType")
-                .and_then(|x| x.as_str())
-                .unwrap_or("visual")
-                .to_string();
-            let visual_title = extract_pbir_visual_title(&v).unwrap_or_default();
-
-            let mut measures = Vec::new();
-            let mut columns = Vec::new();
-            let mut seen_m = HashSet::new();
-            let mut seen_c = HashSet::new();
-            let alias_map: HashMap<String, String> = HashMap::new();
-            collect_visual_fields_recursive(
-                &v,
-                &alias_map,
-                &mut measures,
-                &mut columns,
-                &mut seen_m,
-                &mut seen_c,
-                0,
-            );
-            if !measures.is_empty() || !columns.is_empty() {
-                out.visuals.push(ReportVisualBinding {
-                    page_id: page_id.clone(),
-                    page_name: page_name.clone(),
-                    visual_id,
-                    visual_type,
-                    visual_title,
-                    measures,
-                    columns,
-                });
+            let fallback_vid = vdir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("visual");
+            if let Some(binding) = parse_pbir_visual_value(&page_id, &page_name, fallback_vid, &v) {
+                out.visuals.push(binding);
             }
         }
     }
@@ -1856,6 +2307,23 @@ fn parse_pbir_pages(pages_dir: &Path, out: &mut ParsedPbipReport) -> Result<(), 
 }
 
 fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
+    // Report-level filters (`root.filters`)
+    if let Some(flt_val) = parse_json_or_value(root.get("filters")) {
+        let alias_map = HashMap::new();
+        let mut seen_m = HashSet::new();
+        let mut seen_c = HashSet::new();
+        collect_visual_fields_with_role(
+            &flt_val,
+            &alias_map,
+            "Report Filter",
+            &mut out.report_filter_measures,
+            &mut out.report_filter_columns,
+            &mut seen_m,
+            &mut seen_c,
+            0,
+        );
+    }
+
     let Some(sections) = root.get("sections").and_then(|s| s.as_array()) else {
         return;
     };
@@ -1871,17 +2339,86 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| page_id.clone());
-        out.pages.push((page_id.clone(), page_name.clone()));
+        let width = sec.get("width").and_then(|x| x.as_f64()).filter(|w| *w > 0.0).unwrap_or(1280.0);
+        let height = sec.get("height").and_then(|x| x.as_f64()).filter(|h| *h > 0.0).unwrap_or(720.0);
+
+        let sec_cfg = parse_json_or_value(sec.get("config")).unwrap_or(Value::Null);
+        let mut visibility = "Visible".to_string();
+        let is_tooltip = sec_cfg
+            .pointer("/objects/pageInformation/0/properties/type/expr/Literal/Value")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase().contains("tooltip"))
+            .unwrap_or(false)
+            || sec_cfg
+                .get("type")
+                .and_then(|v| v.as_i64())
+                .map(|t| t == 1)
+                .unwrap_or(false)
+            || sec_cfg
+                .get("tooltip")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let is_drillthrough = sec_cfg
+            .get("isDrillthrough")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || sec
+                .get("filters")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase().contains("drillthrough"))
+                .unwrap_or(false);
+        let is_hidden_sec = sec_cfg
+            .get("visibility")
+            .and_then(|v| v.as_i64())
+            .map(|n| n == 1)
+            .unwrap_or(false)
+            || sec_cfg
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("HiddenInViewMode") || s.eq_ignore_ascii_case("Hidden"))
+                .unwrap_or(false);
+
+        if is_tooltip {
+            visibility = "Tooltip".to_string();
+        } else if is_drillthrough {
+            visibility = "Drillthrough".to_string();
+        } else if is_hidden_sec {
+            visibility = "Hidden".to_string();
+        }
+
+        let mut page_filter_measures = Vec::new();
+        let mut page_filter_columns = Vec::new();
+        if let Some(sec_flt) = parse_json_or_value(sec.get("filters")) {
+            let alias_map = HashMap::new();
+            let mut seen_m = HashSet::new();
+            let mut seen_c = HashSet::new();
+            collect_visual_fields_with_role(
+                &sec_flt,
+                &alias_map,
+                "Page Filter",
+                &mut page_filter_measures,
+                &mut page_filter_columns,
+                &mut seen_m,
+                &mut seen_c,
+                0,
+            );
+        }
+
+        out.pages.push(ReportPageInfo {
+            page_id: page_id.clone(),
+            display_name: page_name.clone(),
+            visibility,
+            width,
+            height,
+            page_filter_measures,
+            page_filter_columns,
+        });
 
         let Some(vcs) = sec.get("visualContainers").and_then(|v| v.as_array()) else {
             continue;
         };
         for (v_idx, vc) in vcs.iter().enumerate() {
-            let cfg_val: Value = match vc.get("config") {
-                Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
-                Some(v) => v.clone(),
-                None => Value::Null,
-            };
+            let cfg_val: Value = parse_json_or_value(vc.get("config")).unwrap_or(Value::Null);
             let visual_id = cfg_val
                 .get("name")
                 .and_then(|x| x.as_str())
@@ -1893,6 +2430,34 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
                 .unwrap_or("visual")
                 .to_string();
             let visual_title = extract_classic_visual_title(&cfg_val).unwrap_or_default();
+            let is_hidden = cfg_val
+                .pointer("/singleVisual/display/mode")
+                .and_then(|x| x.as_str())
+                .map(|m| m.eq_ignore_ascii_case("hidden"))
+                .unwrap_or(false)
+                || cfg_val.get("isHidden").and_then(|x| x.as_bool()).unwrap_or(false);
+
+            let layout_pos = cfg_val.pointer("/layouts/0/position");
+            let x = vc
+                .get("x")
+                .and_then(|n| n.as_f64())
+                .or_else(|| layout_pos.and_then(|p| p.get("x")).and_then(|n| n.as_f64()))
+                .unwrap_or(0.0);
+            let y = vc
+                .get("y")
+                .and_then(|n| n.as_f64())
+                .or_else(|| layout_pos.and_then(|p| p.get("y")).and_then(|n| n.as_f64()))
+                .unwrap_or(0.0);
+            let vw = vc
+                .get("width")
+                .and_then(|n| n.as_f64())
+                .or_else(|| layout_pos.and_then(|p| p.get("width")).and_then(|n| n.as_f64()))
+                .unwrap_or(280.0);
+            let vh = vc
+                .get("height")
+                .and_then(|n| n.as_f64())
+                .or_else(|| layout_pos.and_then(|p| p.get("height")).and_then(|n| n.as_f64()))
+                .unwrap_or(180.0);
 
             // Build alias -> Entity map from `prototypeQuery.From` (`{ Name: "f", Entity: "Fact Sales" }`)
             let mut alias_map: HashMap<String, String> = HashMap::new();
@@ -1910,24 +2475,50 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
                 }
             }
 
-            let mut measures = Vec::new();
-            let mut columns = Vec::new();
-            let mut seen_m = HashSet::new();
-            let mut seen_c = HashSet::new();
-            collect_visual_fields_recursive(
-                &cfg_val,
-                &alias_map,
-                &mut measures,
-                &mut columns,
-                &mut seen_m,
-                &mut seen_c,
-                0,
-            );
-            if let Some(Value::String(flt_str)) = vc.get("filters") {
-                if let Ok(flt_val) = serde_json::from_str::<Value>(flt_str) {
-                    collect_visual_fields_recursive(
-                        &flt_val,
+            // Detect tooltip queryRefs from `singleVisual.projections.Tooltips`
+            let mut tooltip_refs: HashSet<String> = HashSet::new();
+            if let Some(projs) = cfg_val
+                .pointer("/singleVisual/projections")
+                .and_then(|p| p.as_object())
+            {
+                for (bucket, arr) in projs {
+                    if bucket.to_ascii_lowercase().contains("tooltip") {
+                        if let Some(items) = arr.as_array() {
+                            for item in items {
+                                if let Some(qr) = item.get("queryRef").and_then(|x| x.as_str()) {
+                                    tooltip_refs.insert(qr.to_ascii_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut measures: Vec<ReportFieldBinding> = Vec::new();
+            let mut columns: Vec<ReportFieldBinding> = Vec::new();
+            let mut seen_m: HashSet<(String, String, String)> = HashSet::new();
+            let mut seen_c: HashSet<(String, String, String)> = HashSet::new();
+
+            // 1. Prototype query select items (Values/Axis vs Tooltip)
+            if let Some(select_arr) = cfg_val
+                .pointer("/singleVisual/prototypeQuery/Select")
+                .and_then(|s| s.as_array())
+            {
+                for item in select_arr {
+                    let qname = item
+                        .get("Name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let role = if tooltip_refs.contains(&qname) {
+                        "Tooltip"
+                    } else {
+                        "Values/Axis"
+                    };
+                    collect_visual_fields_with_role(
+                        item,
                         &alias_map,
+                        role,
                         &mut measures,
                         &mut columns,
                         &mut seen_m,
@@ -1936,6 +2527,51 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
                     );
                 }
             }
+
+            // 2. Conditional formatting & dynamic titles inside objects / vcObjects
+            for ptr in ["/singleVisual/objects", "/singleVisual/vcObjects"] {
+                if let Some(obj) = cfg_val.pointer(ptr) {
+                    collect_visual_fields_with_role(
+                        obj,
+                        &alias_map,
+                        "Conditional Formatting",
+                        &mut measures,
+                        &mut columns,
+                        &mut seen_m,
+                        &mut seen_c,
+                        0,
+                    );
+                }
+            }
+
+            // 3. Visual-level filters (`vc.filters`)
+            if let Some(flt_val) = parse_json_or_value(vc.get("filters")) {
+                collect_visual_fields_with_role(
+                    &flt_val,
+                    &alias_map,
+                    "Visual Filter",
+                    &mut measures,
+                    &mut columns,
+                    &mut seen_m,
+                    &mut seen_c,
+                    0,
+                );
+            }
+
+            // 4. Fallback sweep if nothing matched structured buckets
+            if measures.is_empty() && columns.is_empty() {
+                collect_visual_fields_with_role(
+                    &cfg_val,
+                    &alias_map,
+                    "Values/Axis",
+                    &mut measures,
+                    &mut columns,
+                    &mut seen_m,
+                    &mut seen_c,
+                    0,
+                );
+            }
+
             if !measures.is_empty() || !columns.is_empty() {
                 out.visuals.push(ReportVisualBinding {
                     page_id: page_id.clone(),
@@ -1943,6 +2579,11 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
                     visual_id,
                     visual_type,
                     visual_title,
+                    is_hidden,
+                    x,
+                    y,
+                    width: vw,
+                    height: vh,
                     measures,
                     columns,
                 });
@@ -1951,13 +2592,23 @@ fn parse_classic_report_json(root: &Value, out: &mut ParsedPbipReport) {
     }
 }
 
-fn collect_visual_fields_recursive(
+fn parse_json_or_value(opt: Option<&Value>) -> Option<Value> {
+    match opt {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) if !v.is_null() => Some(v.clone()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_visual_fields_with_role(
     val: &Value,
     alias_map: &HashMap<String, String>,
-    measures: &mut Vec<(String, String)>,
-    columns: &mut Vec<(String, String)>,
-    seen_m: &mut HashSet<(String, String)>,
-    seen_c: &mut HashSet<(String, String)>,
+    role: &str,
+    measures: &mut Vec<ReportFieldBinding>,
+    columns: &mut Vec<ReportFieldBinding>,
+    seen_m: &mut HashSet<(String, String, String)>,
+    seen_c: &mut HashSet<(String, String, String)>,
     depth: usize,
 ) {
     if depth > 24 {
@@ -1967,42 +2618,46 @@ fn collect_visual_fields_recursive(
         Value::Object(map) => {
             if let Some(m_obj) = map.get("Measure").and_then(|v| v.as_object()) {
                 if let Some((ent, prop)) = extract_entity_property(m_obj, alias_map) {
-                    let key = (ent.to_ascii_lowercase(), prop.to_ascii_lowercase());
+                    let key = (
+                        ent.to_ascii_lowercase(),
+                        prop.to_ascii_lowercase(),
+                        role.to_ascii_lowercase(),
+                    );
                     if seen_m.insert(key) {
-                        measures.push((ent, prop));
+                        measures.push(ReportFieldBinding {
+                            entity: ent,
+                            property: prop,
+                            role: role.to_string(),
+                        });
                     }
                 }
             }
             if let Some(c_obj) = map.get("Column").and_then(|v| v.as_object()) {
                 if let Some((ent, prop)) = extract_entity_property(c_obj, alias_map) {
-                    let key = (ent.to_ascii_lowercase(), prop.to_ascii_lowercase());
+                    let key = (
+                        ent.to_ascii_lowercase(),
+                        prop.to_ascii_lowercase(),
+                        role.to_ascii_lowercase(),
+                    );
                     if seen_c.insert(key) {
-                        columns.push((ent, prop));
+                        columns.push(ReportFieldBinding {
+                            entity: ent,
+                            property: prop,
+                            role: role.to_string(),
+                        });
                     }
                 }
             }
             for child in map.values() {
-                collect_visual_fields_recursive(
-                    child,
-                    alias_map,
-                    measures,
-                    columns,
-                    seen_m,
-                    seen_c,
-                    depth + 1,
+                collect_visual_fields_with_role(
+                    child, alias_map, role, measures, columns, seen_m, seen_c, depth + 1,
                 );
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_visual_fields_recursive(
-                    item,
-                    alias_map,
-                    measures,
-                    columns,
-                    seen_m,
-                    seen_c,
-                    depth + 1,
+                collect_visual_fields_with_role(
+                    item, alias_map, role, measures, columns, seen_m, seen_c, depth + 1,
                 );
             }
         }
@@ -2151,17 +2806,82 @@ pub fn extract_qualified_sql_table_refs(sql: &str) -> Vec<(String, String, Strin
         .filter(|t| !t.is_empty())
         .collect();
 
-    for idx in 0..tokens.len().saturating_sub(1) {
-        if tokens[idx + 1].eq_ignore_ascii_case("AS")
-            && idx > 0
-            && (tokens[idx - 1].eq_ignore_ascii_case("WITH")
-                || tokens[idx - 1].eq_ignore_ascii_case("RECURSIVE"))
+    // Detect ALL CTE names including comma-separated CTEs:
+    // `WITH cte1 AS (...), cte2 AS (...), cte3 (c1, c2) AS MATERIALIZED (...)`
+    let mut raw_toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in cleaned.chars() {
+        if matches!(ch, '(' | ')' | ',' | ';') {
+            if !cur.is_empty() {
+                raw_toks.push(std::mem::take(&mut cur));
+            }
+            raw_toks.push(ch.to_string());
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                raw_toks.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        raw_toks.push(cur);
+    }
+    for idx in 0..raw_toks.len() {
+        let prev_ok = idx > 0
+            && (raw_toks[idx - 1].eq_ignore_ascii_case("WITH")
+                || raw_toks[idx - 1].eq_ignore_ascii_case("RECURSIVE")
+                || raw_toks[idx - 1] == ",");
+        if !prev_ok {
+            continue;
+        }
+        let cand = raw_toks[idx]
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
+            .to_ascii_lowercase();
+        if cand.is_empty()
+            || matches!(
+                cand.as_str(),
+                "select" | "from" | "where" | "with" | "recursive" | "(" | ")" | "," | ";"
+            )
         {
-            let name = tokens[idx]
-                .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '`'))
-                .to_ascii_lowercase();
-            if !name.is_empty() {
-                ctes.insert(name);
+            continue;
+        }
+        // Skip optional CTE column list `(col1, col2)` before `AS (`
+        let mut next_i = idx + 1;
+        if raw_toks.get(next_i).map(String::as_str) == Some("(") {
+            let mut depth = 1usize;
+            next_i += 1;
+            while next_i < raw_toks.len() && depth > 0 {
+                if raw_toks[next_i] == "(" {
+                    depth += 1;
+                } else if raw_toks[next_i] == ")" {
+                    depth -= 1;
+                }
+                next_i += 1;
+            }
+        }
+        if raw_toks
+            .get(next_i)
+            .map(|t| t.eq_ignore_ascii_case("AS"))
+            .unwrap_or(false)
+        {
+            let mut after_as = next_i + 1;
+            if raw_toks
+                .get(after_as)
+                .map(|t| t.eq_ignore_ascii_case("NOT"))
+                .unwrap_or(false)
+            {
+                after_as += 1;
+            }
+            if raw_toks
+                .get(after_as)
+                .map(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
+                .unwrap_or(false)
+            {
+                after_as += 1;
+            }
+            if raw_toks.get(after_as).map(String::as_str) == Some("(") {
+                ctes.insert(cand);
             }
         }
     }
@@ -2235,6 +2955,7 @@ pub fn build_e2e_lineage(
 
 /// Multi-Model variant of `build_e2e_lineage` supporting an entire Power BI Workspace
 /// (all Semantic Models in one unified cross-stack graph without table/measure ID collisions).
+#[allow(clippy::too_many_arguments)]
 pub fn build_e2e_lineage_multi(
     schemas: &[ModelSchema],
     workspace_label: Option<&str>,
@@ -2242,6 +2963,42 @@ pub fn build_e2e_lineage_multi(
     report: Option<&ParsedPbipReport>,
     sql_nodes: &[ExternalSqlNode],
     sql_edges: &[ExternalSqlEdge],
+    sql_engine: Option<String>,
+    sql_database: Option<String>,
+    focus_node: Option<&str>,
+) -> E2eLineageGraph {
+    let reps: Vec<ParsedPbipReport> = report.cloned().into_iter().collect();
+    build_e2e_lineage_full(
+        schemas,
+        workspace_label,
+        shared_expressions,
+        &reps,
+        sql_nodes,
+        sql_edges,
+        &[],
+        &[],
+        sql_engine,
+        sql_database,
+        focus_node,
+    )
+}
+
+/// Full v0.9.0 / v1.0.0 End-to-End Cross-Stack Lineage builder supporting:
+/// - Upstream Source Systems → Notebooks / Pipelines / Stored Procs / Tasks (Tier 1 & Tier 2 + Local Repo)
+/// - Multi-Workspace SQL Tables & Views
+/// - Multi-Model / Multi-Workspace Semantic Models (Partitions, Tables, Columns, DAX Measures)
+/// - Multi-Report Local PBIP / `.pbix` + Live Power BI / Fabric Service Reports
+///   with flipped `DAX MEASURES → REPORT PAGES → REPORT VISUALS`, Mini Report Wireframes & Unused Audit.
+#[allow(clippy::too_many_arguments)]
+pub fn build_e2e_lineage_full(
+    schemas: &[ModelSchema],
+    workspace_label: Option<&str>,
+    shared_expressions: &HashMap<String, String>,
+    reports: &[ParsedPbipReport],
+    sql_nodes: &[ExternalSqlNode],
+    sql_edges: &[ExternalSqlEdge],
+    upstream_nodes: &[ExternalUpstreamNode],
+    upstream_edges: &[ExternalUpstreamEdge],
     sql_engine: Option<String>,
     sql_database: Option<String>,
     focus_node: Option<&str>,
@@ -2284,9 +3041,12 @@ pub fn build_e2e_lineage_multi(
     // -------------------------------------------------------------------------
     let mut sql_lookup_db_schema_name: HashMap<String, String> = HashMap::new(); // db.schema.name -> node_id
     let mut sql_lookup_db_name: HashMap<String, String> = HashMap::new(); // db.name -> node_id
-    let mut sql_lookup_full: HashMap<String, String> = HashMap::new(); // schema.name -> node_id
-    let mut sql_lookup_name: HashMap<String, String> = HashMap::new(); // bare name -> node_id
-    let mut sql_lookup_norm: HashMap<String, String> = HashMap::new(); // normalized alnum -> node_id
+    let mut sql_lookup_full: HashMap<String, String> = HashMap::new(); // schema.name -> node_id (upstream-first)
+    let mut sql_lookup_name: HashMap<String, String> = HashMap::new(); // bare name -> node_id (upstream-first)
+    let mut sql_lookup_norm: HashMap<String, String> = HashMap::new(); // normalized alnum -> node_id (upstream-first)
+    let mut sql_lookup_full_last: HashMap<String, String> = HashMap::new(); // schema.name -> node_id (downstream-last)
+    let mut sql_lookup_name_last: HashMap<String, String> = HashMap::new(); // bare name -> node_id (downstream-last)
+    let mut sql_lookup_norm_last: HashMap<String, String> = HashMap::new(); // normalized alnum -> node_id (downstream-last)
 
     for sn in sql_nodes {
         let nid = format!("sql:{}", sn.id);
@@ -2317,6 +3077,7 @@ pub fn build_e2e_lineage_multi(
                 detail_code: sn.ddl.clone(),
                 description: String::new(),
                 metadata: sn.columns.clone(),
+                ..Default::default()
             },
         );
         let db_low = sn.database.to_ascii_lowercase();
@@ -2331,16 +3092,20 @@ pub fn build_e2e_lineage_multi(
                 .or_insert_with(|| nid.clone());
         }
         if !sch_low.is_empty() {
+            let fq = format!("{}.{}", sch_low, name_low);
             sql_lookup_full
-                .entry(format!("{}.{}", sch_low, name_low))
+                .entry(fq.clone())
                 .or_insert_with(|| nid.clone());
+            sql_lookup_full_last.insert(fq, nid.clone());
         }
         sql_lookup_name
-            .entry(name_low)
+            .entry(name_low.clone())
             .or_insert_with(|| nid.clone());
+        sql_lookup_name_last.insert(name_low, nid.clone());
         let norm = normalize_ident(&sn.name);
         if !norm.is_empty() {
-            sql_lookup_norm.entry(norm).or_insert_with(|| nid.clone());
+            sql_lookup_norm.entry(norm.clone()).or_insert_with(|| nid.clone());
+            sql_lookup_norm_last.insert(norm, nid.clone());
         }
     }
 
@@ -2427,13 +3192,14 @@ pub fn build_e2e_lineage_multi(
                     ),
                     description: String::new(),
                     metadata: vec![format!("External Database: {}", ref_db)],
+                    ..Default::default()
                 });
                 add_edge(ext_nid, view_nid.clone(), "sql_lineage", format!("cross-db ({})", ref_db));
             }
         }
     }
 
-    // Ordered Medallion Cross-Lakehouse Table Stitching (e.g. Bronze -> SilverLakehouse_Prod -> Gold):
+    // Ordered Medallion Cross-Lakehouse Table Stitching (e.g. Bronze -> SilverLakehouse -> Gold):
     // When multiple SQL Lakehouses/Databases are attached in upstream -> downstream order,
     // stitch matching tables from an earlier attached Lakehouse into a later attached Lakehouse!
     let mut db_order_rank: HashMap<String, usize> = HashMap::new();
@@ -2513,6 +3279,8 @@ pub fn build_e2e_lineage_multi(
     // -------------------------------------------------------------------------
     let mut global_pbi_table_lookup: HashMap<String, String> = HashMap::new();
     let mut global_measure_lookup: HashMap<String, String> = HashMap::new();
+    let mut pbi_table_lookup_by_model: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut measure_lookup_by_model: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut attached_sql_matches = 0usize;
 
     for schema in schemas {
@@ -2582,6 +3350,7 @@ pub fn build_e2e_lineage_multi(
                     detail_code: combined_part_code,
                     description: t.description.trim().to_string(),
                     metadata: cols_by_table.get(&tlow).cloned().unwrap_or_default(),
+                    ..Default::default()
                 },
             );
 
@@ -2659,6 +3428,7 @@ pub fn build_e2e_lineage_multi(
                             detail_code,
                             description: String::new(),
                             metadata: meta,
+                            ..Default::default()
                         });
                         add_edge(uid, tid.clone(), "partition_source", src.mode.clone());
                         matched_any_sql = true;
@@ -2691,6 +3461,7 @@ pub fn build_e2e_lineage_multi(
                                 format!("Workbook: {}", src.database),
                                 format!("Location: {}", src.schema),
                             ],
+                            ..Default::default()
                         });
                         if !src.table.is_empty() && !src.table.eq_ignore_ascii_case(&src.database) {
                             let sh_id = format!("excel_sheet:{}:{}", db_low, tbl_low);
@@ -2720,6 +3491,7 @@ pub fn build_e2e_lineage_multi(
                                     format!("Mode: {}", src.mode),
                                     format!("Workbook: {}", src.database),
                                 ],
+                                ..Default::default()
                             });
                             add_edge(wb_id, sh_id.clone(), "sql_lineage", "contains".to_string());
                             add_edge(sh_id, tid.clone(), "partition_source", src.mode.clone());
@@ -2793,6 +3565,7 @@ pub fn build_e2e_lineage_multi(
                                 format!("Mode: {}", src.mode),
                                 format!("Connector: {}", engine_badge),
                             ],
+                            ..Default::default()
                         });
                         add_edge(ext_id, tid.clone(), "partition_source", src.mode.clone());
                         matched_any_sql = true;
@@ -2861,6 +3634,7 @@ pub fn build_e2e_lineage_multi(
                             },
                             description: String::new(),
                             metadata: vec![format!("Mode: {}", src.mode)],
+                            ..Default::default()
                         });
                         sid
                     };
@@ -2934,6 +3708,7 @@ pub fn build_e2e_lineage_multi(
                     detail_code: m.expression.clone(),
                     description: m.description.trim().to_string(),
                     metadata: meta,
+                    ..Default::default()
                 },
             );
         }
@@ -2964,6 +3739,19 @@ pub fn build_e2e_lineage_multi(
                 add_edge(pbi_tid, mid.clone(), "table_measure", "table ref".to_string());
             }
         }
+
+        let mkey = model_name.trim().to_ascii_lowercase();
+        if !mkey.is_empty() {
+            pbi_table_lookup_by_model.insert(mkey.clone(), pbi_table_lookup.clone());
+            measure_lookup_by_model.insert(mkey.clone(), measure_lookup.clone());
+            if let Some((_, bare)) = mkey.rsplit_once(" / ") {
+                let b = bare.trim().to_string();
+                if !b.is_empty() {
+                    pbi_table_lookup_by_model.entry(b.clone()).or_insert_with(|| pbi_table_lookup.clone());
+                    measure_lookup_by_model.entry(b).or_insert_with(|| measure_lookup.clone());
+                }
+            }
+        }
     }
 
     if !sql_nodes.is_empty() && !schemas.iter().all(|s| s.tables.is_empty()) && attached_sql_matches == 0 && focus_node.map(str::trim).filter(|s| !s.is_empty()).is_none() {
@@ -2977,50 +3765,447 @@ pub fn build_e2e_lineage_multi(
     let measure_lookup = global_measure_lookup;
 
     // -------------------------------------------------------------------------
-    // Stage 5 & 6: Power BI Report Visuals & Report Pages (PBIP .Report)
+    // Stage 0: Upstream Source Systems → Notebooks / Pipelines / Stored Procs / Tasks (v1.0.0)
     // -------------------------------------------------------------------------
-    let report_name = report.map(|r| r.report_name.clone());
-    if let Some(rep) = report {
-        for (pid, pname) in &rep.pages {
-            let page_nid = format!("page:{}", pid);
+    for un in upstream_nodes {
+        let stage = if un.stage == "source_system" {
+            "source_system"
+        } else {
+            "upstream_code"
+        };
+        nodes_by_id.entry(un.id.clone()).or_insert_with(|| E2eLineageNode {
+            id: un.id.clone(),
+            stage: stage.to_string(),
+            label: un.label.clone(),
+            subtitle: un.subtitle.clone(),
+            engine: un.engine.clone(),
+            role: "model".to_string(),
+            depth: 0,
+            upstream_count: 0,
+            downstream_count: 0,
+            detail_code: un.detail_code.clone(),
+            description: un.description.clone(),
+            metadata: un.metadata.clone(),
+            ..Default::default()
+        });
+    }
+
+    // Process `code_writes_table` edges FIRST (registering any newly synthesized Bronze/Silver tables
+    // into `sql_lookup_*`), THEN `code_reads_table` and `source_to_code`/`code_calls_code`, so
+    // `Bronze Notebook -> Bronze Table -> Silver Notebook -> Silver Table` ALWAYS connects regardless
+    // of notebook ordering — even when a Bronze table was outside the SQL ER cap!
+    let mut ordered_upstream_edges: Vec<&ExternalUpstreamEdge> = Vec::with_capacity(upstream_edges.len());
+    for ue in upstream_edges {
+        if ue.edge_type == "code_writes_table" {
+            ordered_upstream_edges.push(ue);
+        }
+    }
+    for ue in upstream_edges {
+        if ue.edge_type != "code_writes_table" {
+            ordered_upstream_edges.push(ue);
+        }
+    }
+
+    for ue in ordered_upstream_edges {
+        if ue.edge_type == "code_writes_table" || ue.edge_type == "code_reads_table" {
+            let db_low = ue.target_db.trim().to_ascii_lowercase();
+            let sch_low = ue.target_schema.trim().to_ascii_lowercase();
+            let tbl_low = ue.target_table.trim().to_ascii_lowercase();
+            let norm = normalize_ident(&ue.target_table);
+
+            // When multiple Lakehouses are attached (e.g. Bronze -> Silver), notebook writes (`code_writes_table`)
+            // without an explicit DB match prefer the downstream Lakehouse (Silver/Gold), while reads (`code_reads_table`)
+            // prefer the upstream Lakehouse (Bronze) so `Bronze -> Notebook -> Silver` chains stay intact!
+            let is_write = ue.edge_type == "code_writes_table";
+            let full_map = if is_write { &sql_lookup_full_last } else { &sql_lookup_full };
+            let name_map = if is_write { &sql_lookup_name_last } else { &sql_lookup_name };
+            let norm_map = if is_write { &sql_lookup_norm_last } else { &sql_lookup_norm };
+
+            let db_and_schema_compatible = |nid: &str| -> bool {
+                let Some(rest) = nid.strip_prefix("sql:") else {
+                    return true;
+                };
+                let (node_db, obj_part) = match rest.split_once(':') {
+                    Some((d, o)) => (d.to_ascii_lowercase(), o),
+                    None => (String::new(), rest),
+                };
+                let node_sch = obj_part
+                    .rsplit_once('.')
+                    .map(|(s, _)| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !db_low.is_empty() && !node_db.is_empty() && db_low != node_db {
+                    return false;
+                }
+                let is_default_sch = |s: &str| s.is_empty() || s == "dbo" || s == "public";
+                if !is_default_sch(&sch_low) && !is_default_sch(&node_sch) && sch_low != node_sch {
+                    return false;
+                }
+                true
+            };
+
+            let matched_sql = if !tbl_low.is_empty() {
+                (!db_low.is_empty() && !sch_low.is_empty())
+                    .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
+                    .flatten()
+                    .or_else(|| {
+                        (!db_low.is_empty())
+                            .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
+                            .flatten()
+                            .filter(|nid| db_and_schema_compatible(nid))
+                    })
+                    .or_else(|| {
+                        (!sch_low.is_empty())
+                            .then(|| full_map.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
+                            .flatten()
+                            .filter(|nid| db_and_schema_compatible(nid))
+                    })
+                    .or_else(|| name_map.get(&tbl_low).cloned().filter(|nid| db_and_schema_compatible(nid)))
+                    .or_else(|| {
+                        (!norm.is_empty())
+                            .then(|| norm_map.get(&norm).cloned())
+                            .flatten()
+                            .filter(|nid| db_and_schema_compatible(nid))
+                    })
+                    .or_else(|| {
+                        // Also match synthetic sql:* nodes created from Semantic Model partitions or Bronze notebooks,
+                        // while strictly respecting explicit database & schema boundaries (deterministic tie-break by ID)!
+                        let mut cands: Vec<&String> = nodes_by_id
+                            .values()
+                            .filter(|n| {
+                                (n.stage == "sql_table" || n.stage == "sql_view")
+                                    && db_and_schema_compatible(&n.id)
+                                    && (n.label.eq_ignore_ascii_case(&ue.target_table)
+                                        || (!norm.is_empty() && normalize_ident(&n.label) == norm))
+                            })
+                            .map(|n| &n.id)
+                            .collect();
+                        cands.sort();
+                        cands.into_iter().next().cloned()
+                    })
+            } else {
+                None
+            };
+
+            if let Some(sql_nid) = matched_sql {
+                if is_write {
+                    if nodes_by_id.contains_key(&ue.from_id) {
+                        let lbl = if ue.label.is_empty() { "writes".to_string() } else { ue.label.clone() };
+                        add_edge(ue.from_id.clone(), sql_nid, "code_writes_table", lbl);
+                    }
+                } else if nodes_by_id.contains_key(&ue.to_id) {
+                    let lbl = if ue.label.is_empty() { "reads".to_string() } else { ue.label.clone() };
+                    add_edge(sql_nid, ue.to_id.clone(), "code_reads_table", lbl);
+                }
+            } else if !tbl_low.is_empty()
+                && ((is_write && nodes_by_id.contains_key(&ue.from_id))
+                    || (!is_write && nodes_by_id.contains_key(&ue.to_id)))
+            {
+                // Synthesize missing target/source SQL table node (e.g. a Bronze table outside SQL cap)
+                // and index it in `sql_lookup_*` so Bronze Notebook -> Bronze Table -> Silver Notebook links seamlessly!
+                let synth_key = match (db_low.is_empty(), sch_low.is_empty()) {
+                    (false, false) => format!("{}:{}.{}", db_low, sch_low, tbl_low),
+                    (false, true) => format!("{}:{}", db_low, tbl_low),
+                    (true, false) => format!("{}.{}", sch_low, tbl_low),
+                    (true, true) => tbl_low.clone(),
+                };
+                let sid = format!("sql:{}", synth_key);
+                let code_ref_id = if is_write { &ue.from_id } else { &ue.to_id };
+                let eng = nodes_by_id
+                    .get(code_ref_id)
+                    .map(|n| n.engine.clone())
+                    .unwrap_or_else(|| "sql".to_string());
+                nodes_by_id.entry(sid.clone()).or_insert_with(|| E2eLineageNode {
+                    id: sid.clone(),
+                    stage: "sql_table".to_string(),
+                    label: ue.target_table.clone(),
+                    subtitle: format!(
+                        "{}{}{}",
+                        eng.to_uppercase(),
+                        if !ue.target_db.is_empty() {
+                            format!(" · {}", ue.target_db)
+                        } else {
+                            String::new()
+                        },
+                        if !ue.target_schema.is_empty() {
+                            format!(".{}", ue.target_schema)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    engine: eng,
+                    role: "model".to_string(),
+                    metadata: vec![if is_write {
+                        "Materialized by upstream job/notebook".to_string()
+                    } else {
+                        "Referenced by upstream job/notebook".to_string()
+                    }],
+                    ..Default::default()
+                });
+                // Index the synthesized table so subsequent `code_reads_table` edges link to it!
+                if !db_low.is_empty() && !sch_low.is_empty() {
+                    sql_lookup_db_schema_name
+                        .entry(format!("{}.{}.{}", db_low, sch_low, tbl_low))
+                        .or_insert_with(|| sid.clone());
+                }
+                if !db_low.is_empty() {
+                    sql_lookup_db_name
+                        .entry(format!("{}.{}", db_low, tbl_low))
+                        .or_insert_with(|| sid.clone());
+                }
+                if !sch_low.is_empty() {
+                    sql_lookup_full
+                        .entry(format!("{}.{}", sch_low, tbl_low))
+                        .or_insert_with(|| sid.clone());
+                }
+                sql_lookup_name.entry(tbl_low.clone()).or_insert_with(|| sid.clone());
+                if !norm.is_empty() {
+                    sql_lookup_norm.entry(norm.clone()).or_insert_with(|| sid.clone());
+                }
+
+                if is_write {
+                    let lbl = if ue.label.is_empty() { "writes".to_string() } else { ue.label.clone() };
+                    add_edge(ue.from_id.clone(), sid, "code_writes_table", lbl);
+                } else {
+                    let lbl = if ue.label.is_empty() { "reads".to_string() } else { ue.label.clone() };
+                    add_edge(sid, ue.to_id.clone(), "code_reads_table", lbl);
+                }
+            }
+        } else if nodes_by_id.contains_key(&ue.from_id) && nodes_by_id.contains_key(&ue.to_id) {
+            let lbl = if ue.label.is_empty() {
+                if ue.edge_type == "source_to_code" { "ingests".to_string() } else { "calls".to_string() }
+            } else {
+                ue.label.clone()
+            };
+            add_edge(ue.from_id.clone(), ue.to_id.clone(), &ue.edge_type, lbl);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 7 & 8 (v0.9.0 Flipped Order):
+    //   DAX MEASURES → REPORT PAGES (Visible / Hidden / Tooltip / Drillthrough) → REPORT VISUALS (Exact Chart + Binding Role)
+    // -------------------------------------------------------------------------
+    let multi_report = reports.len() > 1;
+    let report_name = if reports.is_empty() {
+        None
+    } else if reports.len() == 1 {
+        Some(reports[0].report_name.clone())
+    } else {
+        Some(format!("{} Reports", reports.len()))
+    };
+
+    let mut report_page_layouts: Vec<ReportPageLayout> = Vec::new();
+    // Track which measures & columns are bound anywhere across all scanned reports (for Unused Audit)
+    let mut report_used_measures: HashSet<String> = HashSet::new();
+    let mut report_used_columns: HashSet<(String, String)> = HashSet::new();
+    // Track direct measure/table -> visual bindings for exact-chart BFS blast-radius!
+    let mut direct_visual_targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut direct_visual_sources: HashMap<String, Vec<String>> = HashMap::new();
+    let mut visual_parent_page: HashMap<String, String> = HashMap::new();
+
+    for (r_idx, rep) in reports.iter().enumerate() {
+        let rep_prefix = if multi_report {
+            format!("r{}:", r_idx)
+        } else {
+            String::new()
+        };
+
+        // Strictly scope this report's measure & table lookups to its OWN Semantic Model so two models
+        // that share a common measure name (like `[Revenue]` in both `Finance` and `Sales Analytics`)
+        // NEVER cross-contaminate each other's report visuals!
+        let matched_model_key: Option<String> = rep
+            .model_name
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|k| measure_lookup_by_model.contains_key(k) || pbi_table_lookup_by_model.contains_key(k))
+            .or_else(|| {
+                rep.model_name
+                    .as_deref()
+                    .and_then(|s| s.rsplit_once(" / ").map(|(_, b)| b.trim().to_ascii_lowercase()))
+                    .filter(|k| measure_lookup_by_model.contains_key(k) || pbi_table_lookup_by_model.contains_key(k))
+            })
+            .or_else(|| {
+                if schemas.len() <= 1 {
+                    return None;
+                }
+                // Local PBIP/PBIX without explicit dataset_id: infer best-matching model by overlap score
+                let mut best_k: Option<String> = None;
+                let mut best_score = 0usize;
+                for schema in schemas {
+                    let mk = schema.database_name.trim().to_ascii_lowercase();
+                    let m_map = measure_lookup_by_model.get(&mk);
+                    let t_map = pbi_table_lookup_by_model.get(&mk);
+                    let mut score = 0usize;
+                    for v in &rep.visuals {
+                        for mb in &v.measures {
+                            if m_map.map(|m| m.contains_key(&mb.property.to_ascii_lowercase())).unwrap_or(false) {
+                                score += 3;
+                            }
+                            if t_map.map(|t| t.contains_key(&mb.entity.to_ascii_lowercase())).unwrap_or(false) {
+                                score += 1;
+                            }
+                        }
+                        for cb in &v.columns {
+                            if t_map.map(|t| t.contains_key(&cb.entity.to_ascii_lowercase())).unwrap_or(false) {
+                                score += 2;
+                            }
+                        }
+                    }
+                    if score > best_score {
+                        best_score = score;
+                        best_k = Some(mk);
+                    }
+                }
+                best_k
+            });
+        let rep_measure_lookup: &HashMap<String, String> = matched_model_key
+            .as_deref()
+            .and_then(|k| measure_lookup_by_model.get(k))
+            .unwrap_or(&measure_lookup);
+        let rep_table_lookup: &HashMap<String, String> = matched_model_key
+            .as_deref()
+            .and_then(|k| pbi_table_lookup_by_model.get(k))
+            .unwrap_or(&pbi_table_lookup);
+
+        // Report-level filters count as used fields across all pages
+        for m in &rep.report_filter_measures {
+            report_used_measures.insert(m.property.to_ascii_lowercase());
+        }
+        for c in &rep.report_filter_columns {
+            report_used_columns.insert((c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
+        }
+
+        let mut page_dims: HashMap<String, (f64, f64, String)> = HashMap::new();
+        let mut page_wireframe_visuals: HashMap<String, Vec<ReportVisualWireframeItem>> = HashMap::new();
+
+        for page in &rep.pages {
+            let page_nid = format!("page:{}{}", rep_prefix, page.page_id);
+            page_dims.insert(
+                page.page_id.clone(),
+                (page.width, page.height, page.visibility.clone()),
+            );
+
+            let mut page_roles: Vec<String> = Vec::new();
+            let mut page_detail_lines: Vec<String> = Vec::new();
+            for m in &page.page_filter_measures {
+                report_used_measures.insert(m.property.to_ascii_lowercase());
+                if !page_roles.iter().any(|r| r == "Page Filter") {
+                    page_roles.push("Page Filter".to_string());
+                }
+                page_detail_lines.push(format!("[Page Filter] Measure: '{}'[{}]", m.entity, m.property));
+                if let Some(mid) = rep_measure_lookup.get(&m.property.to_ascii_lowercase()) {
+                    add_edge(mid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                } else if let Some(tid) = rep_table_lookup.get(&m.entity.to_ascii_lowercase()) {
+                    add_edge(tid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                }
+            }
+            for c in &page.page_filter_columns {
+                report_used_columns.insert((c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
+                if !page_roles.iter().any(|r| r == "Page Filter") {
+                    page_roles.push("Page Filter".to_string());
+                }
+                page_detail_lines.push(format!("[Page Filter] Column: '{}'[{}]", c.entity, c.property));
+                if let Some(tid) = rep_table_lookup.get(&c.entity.to_ascii_lowercase()) {
+                    add_edge(tid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                }
+            }
+            for m in &rep.report_filter_measures {
+                if !page_roles.iter().any(|r| r == "Report Filter") {
+                    page_roles.push("Report Filter".to_string());
+                }
+                if let Some(mid) = rep_measure_lookup.get(&m.property.to_ascii_lowercase()) {
+                    add_edge(mid.clone(), page_nid.clone(), "page_uses", "Report Filter".to_string());
+                }
+            }
+            for c in &rep.report_filter_columns {
+                if !page_roles.iter().any(|r| r == "Report Filter") {
+                    page_roles.push("Report Filter".to_string());
+                }
+                if let Some(tid) = rep_table_lookup.get(&c.entity.to_ascii_lowercase()) {
+                    add_edge(tid.clone(), page_nid.clone(), "page_uses", "Report Filter".to_string());
+                }
+            }
+
+            let vis_is_hidden = page.visibility != "Visible";
             nodes_by_id.insert(
                 page_nid.clone(),
                 E2eLineageNode {
                     id: page_nid,
                     stage: "report_page".to_string(),
-                    label: pname.clone(),
-                    subtitle: format!("Report Page · {}", rep.report_name),
+                    label: page.display_name.clone(),
+                    subtitle: format!("{} · {}", page.visibility, rep.report_name),
                     engine: "pbip_report".to_string(),
                     role: "model".to_string(),
                     depth: 0,
                     upstream_count: 0,
                     downstream_count: 0,
-                    detail_code: String::new(),
+                    detail_code: page_detail_lines.join("\n"),
                     description: String::new(),
-                    metadata: vec![format!("Page ID: {}", pid)],
+                    metadata: vec![
+                        format!("Report: {}", rep.report_name),
+                        format!("Visibility: {}", page.visibility),
+                        format!("Canvas: {}×{}", page.width.round() as i64, page.height.round() as i64),
+                        format!("Page ID: {}", page.page_id),
+                    ],
+                    page_visibility: Some(page.visibility.clone()),
+                    is_hidden: Some(vis_is_hidden),
+                    binding_roles: page_roles,
+                    visual_rect: None,
                 },
             );
         }
 
         for vis in &rep.visuals {
-            let vis_nid = format!("visual:{}:{}", vis.page_id, vis.visual_id);
-            let page_nid = format!("page:{}", vis.page_id);
+            let vis_nid = format!("visual:{}{}:{}", rep_prefix, vis.page_id, vis.visual_id);
+            let page_nid = format!("page:{}{}", rep_prefix, vis.page_id);
+            let (pw, ph, _pvis) = page_dims
+                .get(&vis.page_id)
+                .cloned()
+                .unwrap_or((1280.0, 720.0, "Visible".to_string()));
+
             let display_title = if !vis.visual_title.is_empty() {
                 vis.visual_title.clone()
-            } else if let Some((_, first_m)) = vis.measures.first() {
-                format!("{} · {}", pretty_visual_type(&vis.visual_type), first_m)
-            } else if let Some((t, c)) = vis.columns.first() {
-                format!("{} · {}[{}]", pretty_visual_type(&vis.visual_type), t, c)
+            } else if let Some(first_m) = vis.measures.first() {
+                format!("{} · {}", pretty_visual_type(&vis.visual_type), first_m.property)
+            } else if let Some(first_c) = vis.columns.first() {
+                format!("{} · {}[{}]", pretty_visual_type(&vis.visual_type), first_c.entity, first_c.property)
             } else {
                 pretty_visual_type(&vis.visual_type)
             };
 
             let mut binding_lines = Vec::new();
-            for (ent, mname) in &vis.measures {
-                binding_lines.push(format!("Measure: '{}'[{}]", ent, mname));
+            let mut binding_roles: Vec<String> = Vec::new();
+            let mut wf_measures: Vec<(String, String)> = Vec::new();
+            let mut wf_columns: Vec<(String, String)> = Vec::new();
+
+            for mb in &vis.measures {
+                report_used_measures.insert(mb.property.to_ascii_lowercase());
+                if !binding_roles.contains(&mb.role) {
+                    binding_roles.push(mb.role.clone());
+                }
+                wf_measures.push((mb.property.clone(), mb.role.clone()));
+                binding_lines.push(format!("[{}] Measure: '{}'[{}]", mb.role, mb.entity, mb.property));
             }
-            for (ent, cname) in &vis.columns {
-                binding_lines.push(format!("Column:  '{}'[{}]", ent, cname));
+            for cb in &vis.columns {
+                report_used_columns.insert((cb.entity.to_ascii_lowercase(), cb.property.to_ascii_lowercase()));
+                if !binding_roles.contains(&cb.role) {
+                    binding_roles.push(cb.role.clone());
+                }
+                wf_columns.push((format!("{}.{}", cb.entity, cb.property), cb.role.clone()));
+                binding_lines.push(format!("[{}] Column:  '{}'[{}]", cb.role, cb.entity, cb.property));
+            }
+
+            let hidden_tag = if vis.is_hidden { " · Hidden" } else { "" };
+            let mut meta = vec![
+                format!("Visual Type: {}", pretty_visual_type(&vis.visual_type)),
+                format!("Page: {}", vis.page_name),
+                format!("Report: {}", rep.report_name),
+                format!("Visibility: {}", if vis.is_hidden { "Hidden Visual" } else { "Visible" }),
+                format!("Position: ({:.0}, {:.0}) {:.0}×{:.0}", vis.x, vis.y, vis.width, vis.height),
+                format!("Measures: {}", vis.measures.len()),
+                format!("Columns: {}", vis.columns.len()),
+            ];
+            if !binding_roles.is_empty() {
+                meta.push(format!("Roles: {}", binding_roles.join(", ")));
             }
 
             nodes_by_id.insert(
@@ -3028,8 +4213,13 @@ pub fn build_e2e_lineage_multi(
                 E2eLineageNode {
                     id: vis_nid.clone(),
                     stage: "report_visual".to_string(),
-                    label: display_title,
-                    subtitle: format!("{} · {}", pretty_visual_type(&vis.visual_type), vis.page_name),
+                    label: display_title.clone(),
+                    subtitle: format!(
+                        "{} · {}{}",
+                        pretty_visual_type(&vis.visual_type),
+                        vis.page_name,
+                        hidden_tag
+                    ),
                     engine: "pbip_report".to_string(),
                     role: "model".to_string(),
                     depth: 0,
@@ -3037,35 +4227,117 @@ pub fn build_e2e_lineage_multi(
                     downstream_count: 0,
                     detail_code: binding_lines.join("\n"),
                     description: String::new(),
-                    metadata: vec![
-                        format!("Visual Type: {}", vis.visual_type),
-                        format!("Page: {}", vis.page_name),
-                        format!("Measures: {}", vis.measures.len()),
-                        format!("Columns: {}", vis.columns.len()),
-                    ],
+                    metadata: meta,
+                    page_visibility: None,
+                    is_hidden: Some(vis.is_hidden),
+                    binding_roles: binding_roles.clone(),
+                    visual_rect: Some(ReportVisualRect {
+                        x: vis.x,
+                        y: vis.y,
+                        width: vis.width,
+                        height: vis.height,
+                        page_width: pw,
+                        page_height: ph,
+                        page_id: format!("{}{}", rep_prefix, vis.page_id),
+                        visual_type: vis.visual_type.clone(),
+                        is_hidden: vis.is_hidden,
+                        title: display_title.clone(),
+                    }),
                 },
             );
 
-            for (ent, mname) in &vis.measures {
-                if let Some(mid) = measure_lookup.get(&mname.to_ascii_lowercase()) {
-                    add_edge(mid.clone(), vis_nid.clone(), "visual_binding", "displays".to_string());
-                } else if let Some(tid) = pbi_table_lookup.get(&ent.to_ascii_lowercase()) {
-                    add_edge(tid.clone(), vis_nid.clone(), "visual_binding", mname.clone());
-                }
-            }
-            for (ent, cname) in &vis.columns {
-                if let Some(tid) = pbi_table_lookup.get(&ent.to_ascii_lowercase()) {
-                    add_edge(tid.clone(), vis_nid.clone(), "visual_binding", cname.clone());
-                }
+            page_wireframe_visuals
+                .entry(vis.page_id.clone())
+                .or_default()
+                .push(ReportVisualWireframeItem {
+                    node_id: vis_nid.clone(),
+                    visual_id: vis.visual_id.clone(),
+                    title: display_title,
+                    visual_type: vis.visual_type.clone(),
+                    x: vis.x,
+                    y: vis.y,
+                    width: vis.width,
+                    height: vis.height,
+                    is_hidden: vis.is_hidden,
+                    measure_bindings: wf_measures,
+                    column_bindings: wf_columns,
+                });
+
+            // Connect DAX Measures / Model Tables → Report Page → Report Visual (clean left-to-right!)
+            // AND record exact `visual_binding` edges for precise chart-level blast radius!
+            let has_page = nodes_by_id.contains_key(&page_nid);
+            if has_page {
+                visual_parent_page.insert(vis_nid.clone(), page_nid.clone());
+                let role_lbl = if binding_roles.is_empty() {
+                    "contains".to_string()
+                } else {
+                    binding_roles.join(", ")
+                };
+                add_edge(page_nid.clone(), vis_nid.clone(), "page_contains", role_lbl);
             }
 
-            if nodes_by_id.contains_key(&page_nid) {
-                add_edge(vis_nid, page_nid, "page_contains", "on page".to_string());
+            for mb in &vis.measures {
+                let src_nid = rep_measure_lookup
+                    .get(&mb.property.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| rep_table_lookup.get(&mb.entity.to_ascii_lowercase()).cloned());
+                if let Some(sid) = src_nid {
+                    direct_visual_targets.entry(sid.clone()).or_default().push(vis_nid.clone());
+                    direct_visual_sources.entry(vis_nid.clone()).or_default().push(sid.clone());
+                    add_edge(sid.clone(), vis_nid.clone(), "visual_binding", mb.role.clone());
+                    if has_page {
+                        add_edge(sid, page_nid.clone(), "page_uses", mb.role.clone());
+                    }
+                }
             }
+            for cb in &vis.columns {
+                if let Some(tid) = rep_table_lookup.get(&cb.entity.to_ascii_lowercase()) {
+                    direct_visual_targets.entry(tid.clone()).or_default().push(vis_nid.clone());
+                    direct_visual_sources.entry(vis_nid.clone()).or_default().push(tid.clone());
+                    add_edge(tid.clone(), vis_nid.clone(), "visual_binding", cb.role.clone());
+                    if has_page {
+                        add_edge(tid.clone(), page_nid.clone(), "page_uses", cb.role.clone());
+                    }
+                }
+            }
+        }
+
+        for page in &rep.pages {
+            let page_nid = format!("page:{}{}", rep_prefix, page.page_id);
+            report_page_layouts.push(ReportPageLayout {
+                node_id: page_nid,
+                report_name: rep.report_name.clone(),
+                page_id: format!("{}{}", rep_prefix, page.page_id),
+                page_name: page.display_name.clone(),
+                visibility: page.visibility.clone(),
+                width: page.width,
+                height: page.height,
+                page_filter_measures: page
+                    .page_filter_measures
+                    .iter()
+                    .map(|m| m.property.clone())
+                    .collect(),
+                page_filter_columns: page
+                    .page_filter_columns
+                    .iter()
+                    .map(|c| format!("{}.{}", c.entity, c.property))
+                    .collect(),
+                visuals: page_wireframe_visuals.remove(&page.page_id).unwrap_or_default(),
+            });
         }
     }
 
-    // Compute upstream/downstream adjacency for counts and focus blast-radius
+    // -------------------------------------------------------------------------
+    // Unused Measures & Orphan Columns Audit (v0.9.0 — Measure Killer style)
+    // -------------------------------------------------------------------------
+    let unused_audit = compute_unused_model_audit(
+        schemas,
+        reports.len(),
+        &report_used_measures,
+        &report_used_columns,
+    );
+
+    // Compute upstream/downstream adjacency for counts and exact-chart focus blast-radius
     let mut adj_out: HashMap<String, Vec<String>> = HashMap::new();
     let mut adj_in: HashMap<String, Vec<String>> = HashMap::new();
     for e in &edges {
@@ -3111,16 +4383,37 @@ pub fn build_e2e_lineage_multi(
         }
     }
 
-    let (final_nodes, final_edges): (Vec<E2eLineageNode>, Vec<E2eLineageEdge>) =
+    let (mut final_nodes, final_edges): (Vec<E2eLineageNode>, Vec<E2eLineageEdge>) =
         if let Some(ref fid) = resolved_focus {
-            // Bidirectional BFS from focus across ALL 6 layers!
+            let focus_stage = nodes_by_id
+                .get(fid)
+                .map(|n| n.stage.as_str())
+                .unwrap_or("");
             let mut up_depth: HashMap<String, i32> = HashMap::new();
             let mut down_depth: HashMap<String, i32> = HashMap::new();
 
+            // Upstream BFS: from a `report_visual`, follow ONLY its exact `visual_binding` sources
+            // (and include its parent `report_page` without fanning out to unrelated measures on that page!)
             let mut q: VecDeque<(String, i32)> = VecDeque::new();
             q.push_back((fid.clone(), 0));
             while let Some((cur, d)) = q.pop_front() {
-                if d >= 12 {
+                if d >= 14 {
+                    continue;
+                }
+                let cur_stage = nodes_by_id.get(&cur).map(|n| n.stage.as_str()).unwrap_or("");
+                if cur_stage == "report_visual" {
+                    if let Some(parent_pg) = visual_parent_page.get(&cur) {
+                        if parent_pg != fid && !up_depth.contains_key(parent_pg) {
+                            up_depth.insert(parent_pg.clone(), d + 1);
+                            // Do NOT push parent_pg into upstream queue when coming from a specific visual!
+                        }
+                    }
+                    for prev in direct_visual_sources.get(&cur).into_iter().flatten() {
+                        if prev != fid && !up_depth.contains_key(prev) {
+                            up_depth.insert(prev.clone(), d + 1);
+                            q.push_back((prev.clone(), d + 1));
+                        }
+                    }
                     continue;
                 }
                 for prev in adj_in.get(&cur).into_iter().flatten() {
@@ -3134,9 +4427,16 @@ pub fn build_e2e_lineage_multi(
                 }
             }
 
+            // Downstream BFS: when traversing through a `report_page` from an upstream node (e.g. a Measure),
+            // do NOT fan out through `page_contains` to unrelated charts on that page — exact bound charts
+            // are reached directly via `visual_binding`! Only follow `page_contains` if focus IS that page.
             q.push_back((fid.clone(), 0));
             while let Some((cur, d)) = q.pop_front() {
-                if d >= 12 {
+                if d >= 14 {
+                    continue;
+                }
+                let cur_stage = nodes_by_id.get(&cur).map(|n| n.stage.as_str()).unwrap_or("");
+                if cur_stage == "report_page" && focus_stage != "report_page" {
                     continue;
                 }
                 for nxt in adj_out.get(&cur).into_iter().flatten() {
@@ -3148,6 +4448,27 @@ pub fn build_e2e_lineage_multi(
                         q.push_back((nxt.clone(), d + 1));
                     }
                 }
+                // Ensure parent page of any reached bound visual is also included in downstream
+                // (except when focusing a leaf report_visual directly — its parent page belongs in upstream only!)
+                if cur_stage == "report_visual" && focus_stage != "report_visual" {
+                    if let Some(pg) = visual_parent_page.get(&cur) {
+                        if pg != fid && !down_depth.contains_key(pg) {
+                            down_depth.insert(pg.clone(), d);
+                        }
+                    }
+                }
+            }
+            // Also make sure direct_visual_targets from any downstream/focus node pulls in parent page
+            let mut extra_pages: Vec<(String, i32)> = Vec::new();
+            for (nid, &dd) in &down_depth {
+                if let Some(pg) = visual_parent_page.get(nid) {
+                    if pg != fid && !down_depth.contains_key(pg) {
+                        extra_pages.push((pg.clone(), dd.saturating_sub(1).max(1)));
+                    }
+                }
+            }
+            for (pg, dd) in extra_pages {
+                down_depth.entry(pg).or_insert(dd);
             }
 
             let mut keep: HashSet<String> = HashSet::new();
@@ -3184,7 +4505,7 @@ pub fn build_e2e_lineage_multi(
                 .collect();
             (out_nodes, out_edges)
         } else {
-            // Unfocused full cross-stack overview: prioritize connected cross-layer nodes (capped to 180)
+            // Unfocused full cross-stack overview: allow up to 600 nodes (supported at 60fps by viewport culling & stage collapsing!)
             let mut all: Vec<E2eLineageNode> = nodes_by_id.into_values().collect();
             all.sort_by(|a, b| {
                 let da = a.upstream_count + a.downstream_count;
@@ -3193,8 +4514,8 @@ pub fn build_e2e_lineage_multi(
                     .then_with(|| stage_order(&a.stage).cmp(&stage_order(&b.stage)))
                     .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
             });
-            if all.len() > 180 {
-                all.truncate(180);
+            if all.len() > 600 {
+                all.truncate(600);
             }
             let keep: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
             let out_edges: Vec<E2eLineageEdge> = edges
@@ -3232,10 +4553,40 @@ pub fn build_e2e_lineage_multi(
                 "No downstream DAX measures or Report visuals in '{}' reference '{}'.",
                 primary_model_name, focus_lbl
             ));
-        } else if !has_model_attached && report.is_none() && focus_is_sql {
+        } else if !has_model_attached && reports.is_empty() && focus_is_sql {
             warnings.push(
                 "SQL-only trace (no Semantic Model or PBIP .Report attached).".to_string(),
             );
+        }
+    }
+
+    // Disambiguate any SQL table/view nodes that share the exact same bare label across different
+    // schemas (e.g. `sf.dim_product` vs `dim.dim_product`) so all 4 surfaces show exact schema names.
+    {
+        let mut sql_label_counts: HashMap<String, usize> = HashMap::new();
+        for n in &final_nodes {
+            if n.stage == "sql_table" || n.stage == "sql_view" {
+                *sql_label_counts.entry(n.label.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        for n in &mut final_nodes {
+            if (n.stage == "sql_table" || n.stage == "sql_view")
+                && !n.label.contains('.')
+                && sql_label_counts
+                    .get(&n.label.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                if let Some(rest) = n.id.strip_prefix("sql:") {
+                    let obj_part = rest.split_once(':').map(|(_, o)| o).unwrap_or(rest);
+                    if let Some((sch, _)) = obj_part.rsplit_once('.') {
+                        if !sch.is_empty() {
+                            n.label = format!("{}.{}", sch, n.label);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3265,19 +4616,243 @@ pub fn build_e2e_lineage_multi(
         stage_counts,
         warnings,
         mermaid,
+        report_pages: report_page_layouts,
+        unused_audit,
     }
+}
+
+/// Measure Killer-style audit across all traced Semantic Models + Reports.
+/// Propagates measure-to-measure dependencies transitively so helper measures referenced by
+/// a report-bound KPI are accurately marked USED, while completely unreferenced measures &
+/// orphan columns (not in visuals, filters, measures, relationships, or keys) are flagged.
+fn compute_unused_model_audit(
+    schemas: &[ModelSchema],
+    reports_scanned: usize,
+    report_used_measures: &HashSet<String>,
+    report_used_columns: &HashSet<(String, String)>,
+) -> Option<UnusedModelAudit> {
+    if schemas.is_empty() || schemas.iter().all(|s| s.measures.is_empty() && s.columns.is_empty()) {
+        return None;
+    }
+
+    let mut total_measures = 0usize;
+    let mut used_measures_count = 0usize;
+    let mut unused_measures: Vec<UnusedObjectItem> = Vec::new();
+    let mut total_columns = 0usize;
+    let mut used_columns_count = 0usize;
+    let mut unused_columns: Vec<UnusedObjectItem> = Vec::new();
+
+    for schema in schemas {
+        let model_name = schema.database_name.clone();
+        // Build reverse measure dependency graph: measure_low -> referenced measure_lows & (table_low, col_low)
+        let mut measure_deps: HashMap<String, Vec<String>> = HashMap::new();
+        let mut measure_col_refs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut all_measure_lows: HashSet<String> = HashSet::new();
+        for m in &schema.measures {
+            all_measure_lows.insert(m.name.to_ascii_lowercase());
+        }
+        let mut all_col_keys: HashSet<(String, String)> = HashSet::new();
+        for c in &schema.columns {
+            all_col_keys.insert((c.table_name.to_ascii_lowercase(), c.name.to_ascii_lowercase()));
+        }
+        for m in &schema.measures {
+            let mlow = m.name.to_ascii_lowercase();
+            let refs = extract_dax_references_detailed(&m.expression);
+            for (tbl_opt, ref_name) in refs {
+                let rlow = ref_name.to_ascii_lowercase();
+                if let Some(ref tbl) = tbl_opt {
+                    let tlow = tbl.to_ascii_lowercase();
+                    if all_col_keys.contains(&(tlow.clone(), rlow.clone())) {
+                        measure_col_refs
+                            .entry(mlow.clone())
+                            .or_default()
+                            .push((tlow, rlow.clone()));
+                        continue;
+                    }
+                }
+                if all_measure_lows.contains(&rlow) && rlow != mlow {
+                    measure_deps.entry(mlow.clone()).or_default().push(rlow);
+                } else if let Some(tbl) = tbl_opt {
+                    measure_col_refs
+                        .entry(mlow.clone())
+                        .or_default()
+                        .push((tbl.to_ascii_lowercase(), rlow));
+                }
+            }
+        }
+
+        // Seed used measures:
+        // - When reports were scanned: seed from report-bound measures and propagate backwards through dependencies.
+        // - When 0 reports were scanned: mark measures that are referenced by other measures as "used internally"
+        //   while flagging unreferenced leaf measures clearly as "(no report attached — leaf measure)".
+        let mut used_m: HashSet<String> = HashSet::new();
+        let mut mq: VecDeque<String> = VecDeque::new();
+        if reports_scanned > 0 {
+            for m in &schema.measures {
+                let mlow = m.name.to_ascii_lowercase();
+                if report_used_measures.contains(&mlow) && used_m.insert(mlow.clone()) {
+                    mq.push_back(mlow);
+                }
+            }
+            while let Some(cur) = mq.pop_front() {
+                if let Some(deps) = measure_deps.get(&cur) {
+                    for dep in deps {
+                        if used_m.insert(dep.clone()) {
+                            mq.push_back(dep.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            // Model-only fallback: any measure referenced by another measure is used internally
+            for deps in measure_deps.values() {
+                for dep in deps {
+                    used_m.insert(dep.clone());
+                }
+            }
+        }
+
+        for m in &schema.measures {
+            total_measures += 1;
+            let mlow = m.name.to_ascii_lowercase();
+            if used_m.contains(&mlow) {
+                used_measures_count += 1;
+            } else {
+                unused_measures.push(UnusedObjectItem {
+                    model_name: model_name.clone(),
+                    table_name: m.table_name.clone(),
+                    name: m.name.clone(),
+                    object_type: "measure".to_string(),
+                    data_type: "Measure".to_string(),
+                    is_hidden: m.is_hidden,
+                    reason: if reports_scanned > 0 {
+                        format!(
+                            "Not bound in any visual, tooltip, filter, or conditional format across {} scanned report(s), and not referenced by any used measure.",
+                            reports_scanned
+                        )
+                    } else {
+                        "Not referenced by any other DAX measure (attach PBIP/.pbix or enable Live Reports to verify visual bindings).".to_string()
+                    },
+                });
+            }
+        }
+
+        // Collect used columns:
+        // 1. Report-bound columns
+        // 2. Relationship key columns (from_table.from_column & to_table.to_column)
+        // 3. Key columns / Sort-by columns
+        // 4. Columns referenced by used measures (or all measures if reports_scanned == 0)
+        // 5. Columns referenced by calculated columns
+        let mut used_c: HashSet<(String, String)> = HashSet::new();
+        for (ent, col) in report_used_columns {
+            used_c.insert((ent.clone(), col.clone()));
+        }
+        for rel in &schema.relationships {
+            used_c.insert((rel.from_table.to_ascii_lowercase(), rel.from_column.to_ascii_lowercase()));
+            used_c.insert((rel.to_table.to_ascii_lowercase(), rel.to_column.to_ascii_lowercase()));
+        }
+        for (mlow, cols) in &measure_col_refs {
+            if reports_scanned == 0 || used_m.contains(mlow) {
+                for pair in cols {
+                    used_c.insert(pair.clone());
+                }
+            }
+        }
+        for c in &schema.columns {
+            if !c.expression.trim().is_empty() {
+                for (tbl_opt, ref_name) in extract_dax_references_detailed(&c.expression) {
+                    let tbl = tbl_opt.unwrap_or_else(|| c.table_name.clone());
+                    used_c.insert((tbl.to_ascii_lowercase(), ref_name.to_ascii_lowercase()));
+                }
+            }
+            if c.is_key {
+                used_c.insert((c.table_name.to_ascii_lowercase(), c.name.to_ascii_lowercase()));
+            }
+        }
+
+        let private_tables: HashSet<String> = schema
+            .tables
+            .iter()
+            .filter(|t| t.is_private || t.name.starts_with("LocalDateTable_") || t.name.starts_with("DateTableTemplate_"))
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
+
+        for c in &schema.columns {
+            let tlow = c.table_name.to_ascii_lowercase();
+            if private_tables.contains(&tlow) || c.name.starts_with("RowNumber-") {
+                continue;
+            }
+            total_columns += 1;
+            let key = (tlow, c.name.to_ascii_lowercase());
+            if used_c.contains(&key) {
+                used_columns_count += 1;
+            } else {
+                unused_columns.push(UnusedObjectItem {
+                    model_name: model_name.clone(),
+                    table_name: c.table_name.clone(),
+                    name: c.name.clone(),
+                    object_type: "column".to_string(),
+                    data_type: c.data_type.clone(),
+                    is_hidden: c.is_hidden,
+                    reason: if reports_scanned > 0 {
+                        "Not used in any relationship, DAX measure, calculated column, or scanned report visual/filter.".to_string()
+                    } else {
+                        "Not used in any relationship, DAX measure, or calculated column (attach reports to confirm visual usage).".to_string()
+                    },
+                });
+            }
+        }
+    }
+
+    unused_measures.sort_by(|a, b| {
+        a.model_name
+            .cmp(&b.model_name)
+            .then_with(|| a.table_name.cmp(&b.table_name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    unused_columns.sort_by(|a, b| {
+        a.model_name
+            .cmp(&b.model_name)
+            .then_with(|| a.table_name.cmp(&b.table_name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let note = if reports_scanned > 0 {
+        format!(
+            "Audited {} measure(s) & {} column(s) across {} scanned report(s). Removing confirmed orphan columns reduces VertiPaq RAM & refresh duration.",
+            total_measures, total_columns, reports_scanned
+        )
+    } else {
+        format!(
+            "Model-internal audit across {} measure(s) & {} column(s) (0 reports attached). Attach a PBIP/.pbix report or enable Live Reports to confirm unused visual bindings.",
+            total_measures, total_columns
+        )
+    };
+
+    Some(UnusedModelAudit {
+        reports_scanned,
+        total_measures,
+        used_measures: used_measures_count,
+        unused_measures,
+        total_columns,
+        used_columns: used_columns_count,
+        unused_columns,
+        note,
+    })
 }
 
 fn stage_order(stage: &str) -> u8 {
     match stage {
-        "sql_table" => 0,
-        "sql_view" => 1,
-        "upstream_model" => 2,
-        "pbi_table" => 3,
-        "dax_measure" => 4,
-        "report_visual" => 5,
-        "report_page" => 6,
-        _ => 7,
+        "source_system" => 0,
+        "upstream_code" => 1,
+        "sql_table" => 2,
+        "sql_view" => 3,
+        "upstream_model" => 4,
+        "pbi_table" => 5,
+        "dax_measure" => 6,
+        "report_page" => 7,
+        "report_visual" => 8,
+        _ => 9,
     }
 }
 
@@ -3290,13 +4865,15 @@ fn build_e2e_mermaid(nodes: &[E2eLineageNode], edges: &[E2eLineageEdge]) -> Stri
     }
 
     let stages = [
-        ("sql_table", "SQL_Sources", "External Sources & Tables"),
+        ("source_system", "Source_Systems", "Source Systems"),
+        ("upstream_code", "Notebooks_Pipelines", "Notebooks, Pipelines & Procs"),
+        ("sql_table", "SQL_Sources", "Tables & Lakehouses"),
         ("sql_view", "SQL_Views", "SQL Views"),
         ("upstream_model", "Upstream_Models", "Upstream Models, Dataflows & Sheets"),
         ("pbi_table", "Semantic_Tables", "Semantic Model Tables"),
         ("dax_measure", "DAX_Measures", "DAX Measures"),
-        ("report_visual", "Report_Visuals", "Power BI Visuals"),
         ("report_page", "Report_Pages", "Report Pages"),
+        ("report_visual", "Report_Visuals", "Report Visuals"),
     ];
     for (stage_key, sg_id, sg_title) in stages {
         let stage_nodes: Vec<&E2eLineageNode> = nodes.iter().filter(|n| n.stage == stage_key).collect();
@@ -3313,6 +4890,11 @@ fn build_e2e_mermaid(nodes: &[E2eLineageNode], edges: &[E2eLineageEdge]) -> Stri
     }
 
     for e in edges {
+        // Keep Mermaid diagram clean: prefer `page_uses` + `page_contains` for Page→Visual flow
+        // (skip duplicate direct `visual_binding` shortcut when both page_uses & page_contains exist)
+        if e.edge_type == "visual_binding" {
+            continue;
+        }
         if let (Some(a), Some(b)) = (id_map.get(&e.from_id), id_map.get(&e.to_id)) {
             if e.edge_type == "sql_fk" {
                 out.push_str(&format!("  {} -.-> {}\n", a, b));
@@ -3498,21 +5080,21 @@ mod tests {
         shared.insert(
             "DatabaseQuery".to_string(),
             r#"let
-                database = Sql.Database("xyz.datawarehouse.fabric.microsoft.com", "SilverLakehouse_Prod")
+                database = Sql.Database("xyz.datawarehouse.fabric.microsoft.com", "ContosoSilverLakehouse")
             in database"#
                 .to_string(),
         );
 
         let dl = extract_partition_sources(
-            "entityName: fact_board_bs\nschemaName: dbo\nexpressionSource: DatabaseQuery",
+            "entityName: fact_finance_gl\nschemaName: dbo\nexpressionSource: DatabaseQuery",
             "DirectLake",
             &shared,
         );
         assert_eq!(dl.len(), 1);
         assert_eq!(dl[0].engine, "fabric");
-        assert_eq!(dl[0].database, "SilverLakehouse_Prod");
+        assert_eq!(dl[0].database, "ContosoSilverLakehouse");
         assert_eq!(dl[0].schema, "dbo");
-        assert_eq!(dl[0].table, "fact_board_bs");
+        assert_eq!(dl[0].table, "fact_finance_gl");
 
         let dbx = extract_partition_sources(
             r#"let
@@ -3566,15 +5148,15 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            tables_dir.join("fact_board_bs.tmdl"),
-            r#"table fact_board_bs
+            tables_dir.join("fact_finance_gl.tmdl"),
+            r#"table fact_finance_gl
 	column signed_amount
 		dataType: double
 
-	measure 'Closing Balance' = SUM('fact_board_bs'[signed_amount])
+	measure 'Closing Balance' = SUM('fact_finance_gl'[signed_amount])
 	measure 'Assets to Equity' = DIVIDE([Closing Balance], 100)
 
-	partition fact_board_bs = entity
+	partition fact_finance_gl = entity
 		mode: directLake
 		source
 			entityName: vw_balance_sheet
@@ -3602,7 +5184,7 @@ mod tests {
                   "queryState": {
                     "Data": {
                       "projections": [
-                        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "fact_board_bs"}}, "Property": "Assets to Equity"}}}
+                        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "fact_finance_gl"}}, "Property": "Assets to Equity"}}}
                       ]
                     }
                   }
@@ -3662,7 +5244,7 @@ mod tests {
         assert_eq!(graph.focus_node.as_deref(), Some("sql:bronze.gl_entries"));
         assert!(graph.nodes.iter().any(|n| n.stage == "sql_table" && n.label == "gl_entries"));
         assert!(graph.nodes.iter().any(|n| n.stage == "sql_view" && n.label == "vw_balance_sheet"));
-        assert!(graph.nodes.iter().any(|n| n.stage == "pbi_table" && n.label == "fact_board_bs"));
+        assert!(graph.nodes.iter().any(|n| n.stage == "pbi_table" && n.label == "fact_finance_gl"));
         assert!(graph.nodes.iter().any(|n| n.stage == "dax_measure" && n.label == "[Closing Balance]"));
         assert!(graph.nodes.iter().any(|n| n.stage == "dax_measure" && n.label == "[Assets to Equity]"));
         assert!(graph.nodes.iter().any(|n| n.stage == "report_visual" && n.label == "Assets to Equity KPI"));
@@ -4204,5 +5786,242 @@ mod tests {
             "expected explicit no-downstream-model warning, got: {:?}",
             no_match.warnings
         );
+    }
+
+    #[test]
+    fn parses_pbix_utf16le_visibility_roles_wireframe_exact_blast_radius_and_unused_audit() {
+        use std::io::Write;
+        // Build a realistic UTF-16LE Report/Layout JSON inside a synthetic .pbix ZIP archive
+        let layout_json = serde_json::json!({
+            "sections": [
+                {
+                    "name": "ReportSectionExec",
+                    "displayName": "Executive Summary",
+                    "width": 1280,
+                    "height": 720,
+                    "config": "{}",
+                    "visualContainers": [
+                        {
+                            "x": 40.0, "y": 60.0, "width": 560.0, "height": 300.0,
+                            "config": serde_json::json!({
+                                "name": "vis_margin_trend",
+                                "singleVisual": {
+                                    "visualType": "lineClusteredColumnComboChart",
+                                    "vcObjects": {
+                                        "title": [{"properties": {"text": {"expr": {"Literal": {"Value": "'Revenue & Margin Trend'"}}}}}]
+                                    },
+                                    "projections": {
+                                        "Y": [{"queryRef": "FactSales.Gross Margin %"}],
+                                        "Tooltips": [{"queryRef": "FactSales.Net Revenue"}]
+                                    },
+                                    "prototypeQuery": {
+                                        "From": [{"Name": "f", "Entity": "FactSales"}],
+                                        "Select": [
+                                            {"Name": "FactSales.Gross Margin %", "Measure": {"Expression": {"SourceRef": {"Source": "f"}}, "Property": "Gross Margin %"}},
+                                            {"Name": "FactSales.Net Revenue", "Measure": {"Expression": {"SourceRef": {"Source": "f"}}, "Property": "Net Revenue"}}
+                                        ]
+                                    }
+                                }
+                            }).to_string()
+                        },
+                        {
+                            "x": 640.0, "y": 60.0, "width": 560.0, "height": 300.0,
+                            "config": serde_json::json!({
+                                "name": "vis_unrelated_orders",
+                                "singleVisual": {
+                                    "visualType": "cardVisual",
+                                    "display": {"mode": "hidden"},
+                                    "vcObjects": {
+                                        "title": [{"properties": {"text": {"expr": {"Literal": {"Value": "'Hidden Order Count Card'"}}}}}]
+                                    },
+                                    "prototypeQuery": {
+                                        "From": [{"Name": "f", "Entity": "FactSales"}],
+                                        "Select": [
+                                            {"Name": "FactSales.Order Count", "Measure": {"Expression": {"SourceRef": {"Source": "f"}}, "Property": "Order Count"}}
+                                        ]
+                                    }
+                                }
+                            }).to_string()
+                        }
+                    ]
+                },
+                {
+                    "name": "ReportSectionHiddenTooltip",
+                    "displayName": "Margin Tooltip",
+                    "width": 320,
+                    "height": 240,
+                    "config": "{\"visibility\":1,\"type\":1}",
+                    "visualContainers": []
+                }
+            ]
+        })
+        .to_string();
+
+        // Encode JSON as UTF-16LE (standard Power BI .pbix Report/Layout format)
+        let mut utf16_bytes = Vec::with_capacity(layout_json.len() * 2);
+        for u in layout_json.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("Report/Layout", opts).unwrap();
+            zw.write_all(&utf16_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let rep = parse_pbix_bytes(&zip_buf.into_inner(), "Contoso_Board_Pack").unwrap();
+        assert_eq!(rep.pages.len(), 2);
+        assert_eq!(rep.pages[0].visibility, "Visible");
+        assert_eq!(rep.pages[1].visibility, "Tooltip");
+        assert_eq!(rep.visuals.len(), 2);
+        assert!(!rep.visuals[0].is_hidden);
+        assert!(rep.visuals[1].is_hidden);
+        assert!(rep.visuals[0].measures.iter().any(|m| m.property == "Gross Margin %" && m.role == "Values/Axis"));
+        assert!(rep.visuals[0].measures.iter().any(|m| m.property == "Net Revenue" && m.role == "Tooltip"));
+
+        // Build schema with a used measure, a transitive helper measure, an unused measure, and an orphan column
+        let schema = ModelSchema {
+            database_name: "Contoso_Finance".into(),
+            tables: vec![crate::models::ModelTable {
+                id: "t1".into(),
+                name: "FactSales".into(),
+                description: String::new(),
+                is_hidden: false,
+                data_category: String::new(),
+                is_private: false,
+            }],
+            columns: vec![
+                crate::models::ModelColumn {
+                    id: "c1".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Amount".into(),
+                    data_type: "Double".into(),
+                    is_hidden: false,
+                    is_key: false,
+                    is_available_in_mdx: true,
+                    column_type: "Data".into(),
+                    summarize_by: "Sum".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    expression: String::new(),
+                },
+                crate::models::ModelColumn {
+                    id: "c2".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Legacy_Orphan_Code".into(),
+                    data_type: "String".into(),
+                    is_hidden: false,
+                    is_key: false,
+                    is_available_in_mdx: true,
+                    column_type: "Data".into(),
+                    summarize_by: "None".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    expression: String::new(),
+                },
+            ],
+            measures: vec![
+                crate::models::ModelMeasure {
+                    id: "m1".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Base Revenue".into(),
+                    expression: "SUM('FactSales'[Amount])".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: true,
+                },
+                crate::models::ModelMeasure {
+                    id: "m2".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Net Revenue".into(),
+                    expression: "[Base Revenue] * 0.95".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: false,
+                },
+                crate::models::ModelMeasure {
+                    id: "m3".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Gross Margin %".into(),
+                    expression: "DIVIDE([Net Revenue], [Base Revenue])".into(),
+                    format_string: "0.0%".into(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: false,
+                },
+                crate::models::ModelMeasure {
+                    id: "m4".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Order Count".into(),
+                    expression: "COUNTROWS('FactSales')".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: false,
+                },
+                crate::models::ModelMeasure {
+                    id: "m5".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Unused Legacy KPI".into(),
+                    expression: "SUM('FactSales'[Amount]) * 2".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: false,
+                },
+            ],
+            relationships: vec![],
+            partitions: vec![],
+            calculation_groups: vec![],
+        };
+
+        // Focus strictly on [Gross Margin %] -> must highlight Executive Summary + Revenue & Margin Trend ONLY
+        // and MUST NOT pull in the unrelated Hidden Order Count Card on the same page!
+        let g = build_e2e_lineage_full(
+            &[schema],
+            None,
+            &HashMap::new(),
+            &[rep],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some("Gross Margin %"),
+        );
+
+        assert!(stage_order("dax_measure") < stage_order("report_page"));
+        assert!(stage_order("report_page") < stage_order("report_visual"));
+        assert!(g.nodes.iter().any(|n| n.stage == "report_page" && n.label == "Executive Summary"));
+        assert!(g.nodes.iter().any(|n| n.stage == "report_visual" && n.label == "Revenue & Margin Trend"));
+        assert!(
+            !g.nodes.iter().any(|n| n.label == "Hidden Order Count Card"),
+            "Focusing Gross Margin % must not leak unrelated sibling visuals on the same page!"
+        );
+        assert_eq!(g.report_pages.len(), 2);
+        assert_eq!(g.report_pages[0].visuals.len(), 2);
+
+        let audit = g.unused_audit.expect("unused audit should be computed");
+        assert_eq!(audit.reports_scanned, 1);
+        assert_eq!(audit.total_measures, 5);
+        assert_eq!(audit.used_measures, 4); // Gross Margin %, Net Revenue, Base Revenue (transitive!), Order Count
+        assert_eq!(audit.unused_measures.len(), 1);
+        assert_eq!(audit.unused_measures[0].name, "Unused Legacy KPI");
+        assert_eq!(audit.unused_columns.len(), 1);
+        assert_eq!(audit.unused_columns[0].name, "Legacy_Orphan_Code");
     }
 }

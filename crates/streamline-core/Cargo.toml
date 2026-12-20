@@ -1,6 +1,6 @@
 [package]
 name = "streamline-core"
-version = "0.8.0"
+version = "1.0.0"
 edition = "2021"
 description = "Pure-Rust 13-engine SQL & DAX core, Power BI VertiPaq/XMLA, native Browser SSO, Execution Plan parser, Export/Import & BYOK AI Copilot for Streamline Studio"
 license = "MS-PL"
@@ -24,7 +24,7 @@ native-tls = "0.2"
 once_cell = "1"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-rust_backend"] }
 postgres-native-tls = "0.5"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 russh = "0.66"

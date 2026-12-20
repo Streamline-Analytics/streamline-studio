@@ -8,7 +8,9 @@
 //!
 //! Every untrusted string is strictly HTML-escaped (`&`, `<`, `>`, `"`, `'`) to eliminate XSS.
 
-use crate::models::{AuditHtmlReportInput, BpaReport, VertiPaqReport, VpaxDiffReport};
+use crate::models::{
+    AuditHtmlReportInput, BpaReport, E2eLineageGraph, VertiPaqReport, VpaxDiffReport,
+};
 use crate::safety::validate_html_output_path;
 use std::path::Path;
 
@@ -628,6 +630,482 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     } else {
         prefix
     }
+}
+
+// ---------------- v0.9.0: Shareable Offline Interactive HTML Lineage & Audit Pack ----------------
+
+/// Escape a serialized JSON string for safe embedding inside an HTML `<script type="application/json">`
+/// tag (prevents `</script>` breakout, HTML comment injection, and JS line-separator hazards).
+fn safe_json_for_html_script<T: serde::Serialize>(val: &T) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
+    raw.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Write a Shareable Offline Interactive HTML Lineage & Audit Pack safely to disk.
+pub fn write_e2e_lineage_html_pack(graph: &E2eLineageGraph, path: &Path) -> Result<u64, String> {
+    validate_html_output_path(path)?;
+    let html = generate_e2e_lineage_html_pack(graph);
+    std::fs::write(path, html.as_bytes())
+        .map_err(|e| format!("Failed writing HTML lineage pack '{}': {}", path.display(), e))?;
+    Ok(html.len() as u64)
+}
+
+/// Generate a 100% offline, zero-CDN, single-file Interactive HTML End-to-End Lineage & Audit Pack.
+/// Light-theme executive layout with live search, stage filter, click-to-spotlight blast radius,
+/// interactive Mini Report Page Wireframe viewer, Unused Measures/Orphan Columns table, and Mermaid copy.
+/// Uses strictly DOM `textContent` / `createElement` for all untrusted node fields (zero `innerHTML` XSS!).
+pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
+    let title = escape_html(if graph.title.trim().is_empty() {
+        "End-to-End Data Lineage & Audit Pack"
+    } else {
+        graph.title.trim()
+    });
+    let model_name = escape_html(&graph.model_name);
+    let generated = escape_html(&chrono::Utc::now().to_rfc3339());
+    let json_blob = safe_json_for_html_script(graph);
+
+    let unused_m = graph
+        .unused_audit
+        .as_ref()
+        .map(|a| a.unused_measures.len())
+        .unwrap_or(0);
+    let unused_c = graph
+        .unused_audit
+        .as_ref()
+        .map(|a| a.unused_columns.len())
+        .unwrap_or(0);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; form-action 'none'; base-uri 'none';" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{title} — Streamline Studio Lineage Pack</title>
+<style>
+  :root {{
+    --bg: #f8fafc; --surface: #ffffff; --border: #e2e8f0;
+    --text: #0f172a; --muted: #64748b; --accent: #2563eb;
+    --green: #16a34a; --amber: #d97706; --red: #dc2626; --purple: #7c3aed; --pink: #db2777;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; background: var(--bg); color: var(--text); }}
+  header {{ background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }}
+  .brand {{ font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); text-transform: uppercase; }}
+  h1 {{ margin: 4px 0 2px; font-size: 20px; }}
+  .meta {{ font-size: 12px; color: var(--muted); }}
+  .kpis {{ display: flex; gap: 10px; flex-wrap: wrap; }}
+  .kpi {{ background: #f1f5f9; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 110px; }}
+  .kpi b {{ display: block; font-size: 18px; color: var(--text); }}
+  .kpi span {{ font-size: 11px; color: var(--muted); }}
+  .toolbar {{ display: flex; gap: 10px; padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; }}
+  input[type="search"] {{ padding: 7px 11px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; min-width: 260px; }}
+  button {{ padding: 7px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #f1f5f9; }}
+  button.primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
+  .layout {{ display: grid; grid-template-columns: 1fr 370px; gap: 16px; padding: 16px 24px; align-items: start; }}
+  @media (max-width: 1024px) {{ .layout {{ grid-template-columns: 1fr; }} }}
+  .stages {{ display: flex; gap: 12px; overflow-x: auto; padding-bottom: 12px; align-items: flex-start; }}
+  .stage-col {{ min-width: 230px; max-width: 260px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; flex-shrink: 0; }}
+  .stage-hdr {{ display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 8px; cursor: pointer; }}
+  .node-card {{ border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 7px; background: #fff; cursor: pointer; transition: opacity 0.15s, border-color 0.15s; }}
+  .node-card:hover {{ border-color: var(--accent); }}
+  .node-card.selected {{ border: 2px solid var(--accent); background: #eff6ff; }}
+  .node-card.upstream {{ border-color: var(--green); background: #f0fdf4; }}
+  .node-card.downstream {{ border-color: var(--red); background: #fef2f2; }}
+  .node-card.dim {{ opacity: 0.22; }}
+  .node-title {{ font-size: 12.5px; font-weight: 600; word-break: break-word; }}
+  .node-sub {{ font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-word; }}
+  .badges {{ display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }}
+  .badge {{ font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 99px; background: #e2e8f0; color: #334155; }}
+  .badge.vis {{ background: #dcfce7; color: #166534; }}
+  .badge.hid {{ background: #fef3c7; color: #92400e; }}
+  .badge.tip {{ background: #f3e8ff; color: #6b21a8; }}
+  .badge.dt {{ background: #fce7f3; color: #9d174d; }}
+  .inspector {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }}
+  .inspector h3 {{ margin: 0 0 6px; font-size: 15px; }}
+  pre {{ background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }}
+  .wf-canvas {{ position: relative; width: 100%; aspect-ratio: 16 / 9; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-top: 8px; }}
+  .wf-box {{ position: absolute; border: 1px solid #cbd5e1; background: rgba(255,255,255,0.92); border-radius: 4px; padding: 2px 4px; font-size: 9px; overflow: hidden; cursor: pointer; }}
+  .wf-box.hit {{ border: 2px solid #2563eb; background: rgba(37,99,235,0.14); color: #1e3a8a; font-weight: 700; z-index: 3; }}
+  .wf-box.hidden-vis {{ border-style: dashed; opacity: 0.72; }}
+  .audit-sec {{ margin: 0 24px 28px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }}
+  th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }}
+  th {{ font-size: 11px; color: var(--muted); text-transform: uppercase; }}
+  footer {{ text-align: center; padding: 16px; font-size: 11.5px; color: var(--muted); }}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="brand">STREAMLINE STUDIO &middot; OFFLINE INTERACTIVE LINEAGE &amp; AUDIT PACK</div>
+    <h1>{title}</h1>
+    <div class="meta">Model: <strong>{model_name}</strong> &bull; Generated: {generated}</div>
+  </div>
+  <div class="kpis">
+    <div class="kpi"><b>{total_nodes}</b><span>Total Objects</span></div>
+    <div class="kpi"><b>{edge_count}</b><span>Lineage Links</span></div>
+    <div class="kpi"><b>{page_count}</b><span>Report Pages</span></div>
+    <div class="kpi"><b>{unused_m} / {unused_c}</b><span>Unused M / Cols</span></div>
+  </div>
+</header>
+<div class="toolbar">
+  <input id="q" type="search" placeholder="Search tables, views, notebooks, measures, pages, charts..." />
+  <button id="clearBtn">Clear Spotlight</button>
+  <button id="copyMermaidBtn" class="primary">Copy Mermaid</button>
+  <span id="statusTxt" class="meta"></span>
+</div>
+<div class="layout">
+  <div id="stages" class="stages"></div>
+  <aside id="inspector" class="inspector">
+    <h3>Object Inspector</h3>
+    <div class="meta">Click any object card to spotlight its full upstream &amp; downstream blast radius and preview bound report pages.</div>
+  </aside>
+</div>
+<section id="auditSec" class="audit-sec" style="display:none;"></section>
+<footer>100% Offline &amp; Self-Contained &middot; Zero External CDN &middot; Generated by Streamline Studio</footer>
+<script id="lineage-data" type="application/json">{json_blob}</script>
+<script>
+(function() {{
+  const data = JSON.parse(document.getElementById('lineage-data').textContent || '{{}}');
+  const STAGES = [
+    ['source_system', 'Source Systems'],
+    ['upstream_code', 'Notebooks / Pipelines / Procs'],
+    ['sql_table', 'Tables & Lakehouses'],
+    ['sql_view', 'SQL Views'],
+    ['upstream_model', 'Models / Dataflows / Sheets'],
+    ['pbi_table', 'Model Tables'],
+    ['dax_measure', 'DAX Measures'],
+    ['report_page', 'Report Pages'],
+    ['report_visual', 'Report Visuals']
+  ];
+  const nodes = data.nodes || [];
+  const edges = data.edges || [];
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
+  const adjOut = new Map(), adjIn = new Map(), directVisSrc = new Map(), visParentPage = new Map();
+  edges.forEach(e => {{
+    if (e.edge_type === 'sql_fk') return;
+    if (!adjOut.has(e.from_id)) adjOut.set(e.from_id, []);
+    if (!adjIn.has(e.to_id)) adjIn.set(e.to_id, []);
+    adjOut.get(e.from_id).push(e.to_id);
+    adjIn.get(e.to_id).push(e.from_id);
+    if (e.edge_type === 'visual_binding') {{
+      if (!directVisSrc.has(e.to_id)) directVisSrc.set(e.to_id, []);
+      directVisSrc.get(e.to_id).push(e.from_id);
+    }}
+    if (e.edge_type === 'page_contains') visParentPage.set(e.to_id, e.from_id);
+  }});
+
+  let selectedId = data.focus_node || null;
+  let search = '';
+  const collapsed = new Set();
+
+  function computeSpotlight(focusId) {{
+    if (!focusId || !nodeById.has(focusId)) return null;
+    const focusStage = nodeById.get(focusId).stage;
+    const up = new Set(), down = new Set();
+    let q = [focusId];
+    while (q.length) {{
+      const cur = q.shift();
+      const cs = (nodeById.get(cur) || {{}}).stage;
+      if (cs === 'report_visual') {{
+        const pg = visParentPage.get(cur);
+        if (pg && pg !== focusId) up.add(pg);
+        (directVisSrc.get(cur) || []).forEach(p => {{ if (p !== focusId && !up.has(p)) {{ up.add(p); q.push(p); }} }});
+        continue;
+      }}
+      (adjIn.get(cur) || []).forEach(p => {{ if (p !== focusId && !up.has(p)) {{ up.add(p); q.push(p); }} }});
+    }}
+    q = [focusId];
+    while (q.length) {{
+      const cur = q.shift();
+      const cs = (nodeById.get(cur) || {{}}).stage;
+      if (cs === 'report_page' && focusStage !== 'report_page') continue;
+      (adjOut.get(cur) || []).forEach(n => {{ if (n !== focusId && !down.has(n)) {{ down.add(n); q.push(n); }} }});
+      if (cs === 'report_visual' && focusStage !== 'report_visual') {{
+        const pg = visParentPage.get(cur);
+        if (pg && pg !== focusId) down.add(pg);
+      }}
+    }}
+    return {{ focusId, up, down }};
+  }}
+
+  function el(tag, cls, text) {{
+    const d = document.createElement(tag);
+    if (cls) d.className = cls;
+    if (text !== undefined) d.textContent = text;
+    return d;
+  }}
+
+  function buildOrderedStageLanes(filteredNodes) {{
+    const lanes = [];
+    const srcNodes = filteredNodes.filter(n => n.stage === 'source_system');
+    if (srcNodes.length) lanes.push(['source_system', 'Source Systems', srcNodes]);
+    const medNodes = filteredNodes.filter(n => n.stage === 'upstream_code' || n.stage === 'sql_table');
+    if (medNodes.length) {{
+      const medIds = new Set(medNodes.map(n => n.id));
+      const medPreds = new Map(), medSuccs = new Map(), medHasOut = new Set(), pairSet = new Set();
+      edges.forEach(e => {{
+        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) return;
+        if (e.edge_type === 'sql_fk' || e.edge_type === 'visual_binding') return;
+        pairSet.add(e.from_id + '->' + e.to_id);
+      }});
+      edges.forEach(e => {{
+        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) return;
+        if (e.edge_type === 'sql_fk' || e.edge_type === 'visual_binding') return;
+        if (pairSet.has(e.to_id + '->' + e.from_id)) return;
+        if (!medPreds.has(e.to_id)) medPreds.set(e.to_id, []);
+        medPreds.get(e.to_id).push(e.from_id);
+        if (!medSuccs.has(e.from_id)) medSuccs.set(e.from_id, []);
+        medSuccs.get(e.from_id).push(e.to_id);
+        medHasOut.add(e.from_id);
+      }});
+      const hop = new Map();
+      medNodes.forEach(n => hop.set(n.id, 0));
+      const maxP = Math.min(medNodes.length, 14);
+      for (let p = 0; p < maxP; p++) {{
+        let ch = false;
+        medNodes.forEach(n => {{
+          const ps = medPreds.get(n.id) || [];
+          let best = hop.get(n.id) || 0;
+          ps.forEach(pid => {{ const pr = hop.get(pid) || 0; if (pr + 1 > best) best = Math.min(13, pr + 1); }});
+          if (best !== (hop.get(n.id) || 0)) {{ hop.set(n.id, best); ch = true; }}
+        }});
+        if (!ch) break;
+      }}
+      let maxTblHop = 0, maxCodeHop = -1;
+      medNodes.forEach(n => {{ if (n.stage === 'sql_table') maxTblHop = Math.max(maxTblHop, hop.get(n.id) || 0); else if (n.stage === 'upstream_code') maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) || 0); }});
+      const termTblHop = Math.max(maxTblHop, maxCodeHop + 1);
+      medNodes.forEach(n => {{
+        if (n.stage === 'sql_table' && !medHasOut.has(n.id)) hop.set(n.id, termTblHop);
+        else if (n.stage === 'upstream_code' && !medHasOut.has(n.id)) hop.set(n.id, Math.max(hop.get(n.id) || 0, termTblHop - 1));
+      }});
+      for (let p = 0; p < maxP; p++) {{
+        let ch = false;
+        medNodes.forEach(n => {{
+          const ss = medSuccs.get(n.id) || [];
+          if (!ss.length) return;
+          let minS = Infinity;
+          ss.forEach(sid => {{ const sr = hop.get(sid) || 0; if (sr < minS) minS = sr; }});
+          const tgt = minS - 1;
+          if (tgt > (hop.get(n.id) || 0) && Number.isFinite(tgt)) {{ hop.set(n.id, tgt); ch = true; }}
+        }});
+        if (!ch) break;
+      }}
+      const hops = Array.from(new Set(medNodes.map(n => hop.get(n.id) || 0))).sort((a, b) => a - b);
+      const rawLanes = [];
+      hops.forEach(h => {{
+        const cs = medNodes.filter(n => n.stage === 'upstream_code' && (hop.get(n.id) || 0) === h);
+        const ts = medNodes.filter(n => n.stage === 'sql_table' && (hop.get(n.id) || 0) === h);
+        if (cs.length) rawLanes.push(['upstream_code', cs]);
+        if (ts.length) rawLanes.push(['sql_table', ts]);
+      }});
+      const merged = [];
+      rawLanes.forEach(([st, list]) => {{
+        const prev = merged[merged.length - 1];
+        if (prev && prev[0] === st) {{
+          const pIds = new Set(prev[1].map(n => n.id));
+          const hasE = list.some(n => (medPreds.get(n.id) || []).some(pid => pIds.has(pid)));
+          if (!hasE) {{ prev[1].push(...list); return; }}
+        }}
+        merged.push([st, list.slice()]);
+      }});
+      const inferDb = (list) => {{
+        const counts = new Map();
+        list.forEach(n => {{
+          const m = (n.id || '').match(/^sql:([^:]+):/i);
+          let db = m ? m[1] : '';
+          if (!db && n.subtitle) {{
+            const parts = n.subtitle.split('·').map(s => s.trim());
+            if (parts.length >= 2) db = parts[1].split('.')[0];
+          }}
+          if (db) counts.set(db, (counts.get(db) || 0) + 1);
+        }});
+        let best = null, bestCnt = 0;
+        counts.forEach((c, k) => {{ if (c > bestCnt) {{ best = k; bestCnt = c; }} }});
+        if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) return best;
+        if (Array.from(counts.keys()).some(k => /bronze|raw|landing/i.test(k))) return 'Bronze / Source';
+        return null;
+      }};
+      const codeCnt = merged.filter(([st]) => st === 'upstream_code').length;
+      const tblCnt = merged.filter(([st]) => st === 'sql_table').length;
+      let cIdx = 0, tIdx = 0;
+      merged.forEach(([st, list]) => {{
+        if (st === 'upstream_code') {{
+          cIdx++;
+          lanes.push(['upstream_code:' + cIdx, codeCnt > 1 ? 'Notebooks / Procs · Hop ' + cIdx : 'Notebooks / Pipelines / Procs', list]);
+        }} else {{
+          tIdx++;
+          const dbLbl = inferDb(list);
+          const isLast = tIdx === tblCnt;
+          const lbl = tblCnt > 1
+            ? (dbLbl ? dbLbl + (isLast || dbLbl === 'Bronze / Source' ? ' · Tables' : ' · Inputs') : (isLast ? 'Output Tables' : 'Upstream Tables · Hop ' + tIdx))
+            : (dbLbl && codeCnt > 0 ? dbLbl + ' · Tables' : 'Tables & Lakehouses');
+          lanes.push(['sql_table:' + tIdx, lbl, list]);
+        }}
+      }});
+    }}
+    STAGES.forEach(([key, label]) => {{
+      if (key === 'source_system' || key === 'upstream_code' || key === 'sql_table') return;
+      const list = filteredNodes.filter(n => n.stage === key);
+      if (list.length) lanes.push([key, label, list]);
+    }});
+    return lanes;
+  }}
+
+  function render() {{
+    const spot = computeSpotlight(selectedId);
+    const stagesEl = document.getElementById('stages');
+    stagesEl.textContent = '';
+    const qLow = search.trim().toLowerCase();
+    const filteredNodes = qLow ? nodes.filter(n => (n.label + ' ' + n.subtitle + ' ' + (n.detail_code || '')).toLowerCase().includes(qLow)) : nodes;
+    buildOrderedStageLanes(filteredNodes).forEach(([key, label, list]) => {{
+      const col = el('div', 'stage-col');
+      const hdr = el('div', 'stage-hdr');
+      hdr.appendChild(el('span', '', label));
+      hdr.appendChild(el('span', '', (collapsed.has(key) ? '+ ' : '- ') + list.length));
+      hdr.onclick = () => {{ if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key); render(); }};
+      col.appendChild(hdr);
+      if (!collapsed.has(key)) {{
+        list.forEach(n => {{
+          let cls = 'node-card';
+          if (spot) {{
+            if (n.id === spot.focusId) cls += ' selected';
+            else if (spot.up.has(n.id)) cls += ' upstream';
+            else if (spot.down.has(n.id)) cls += ' downstream';
+            else cls += ' dim';
+          }}
+          const card = el('div', cls);
+          card.appendChild(el('div', 'node-title', n.label));
+          card.appendChild(el('div', 'node-sub', n.subtitle));
+          const badges = el('div', 'badges');
+          if (n.page_visibility) {{
+            const bCls = n.page_visibility === 'Visible' ? 'vis' : n.page_visibility === 'Tooltip' ? 'tip' : n.page_visibility === 'Drillthrough' ? 'dt' : 'hid';
+            badges.appendChild(el('span', 'badge ' + bCls, n.page_visibility));
+          }}
+          if (n.stage === 'report_visual' && n.is_hidden) badges.appendChild(el('span', 'badge hid', 'Hidden'));
+          (n.binding_roles || []).forEach(r => badges.appendChild(el('span', 'badge', r)));
+          if (badges.childNodes.length) card.appendChild(badges);
+          card.onclick = () => {{ selectedId = selectedId === n.id ? null : n.id; render(); }};
+          col.appendChild(card);
+        }});
+      }}
+      stagesEl.appendChild(col);
+    }});
+
+    const status = document.getElementById('statusTxt');
+    status.textContent = spot
+      ? 'Spotlight: ' + nodeById.get(spot.focusId).label + ' (' + spot.up.size + ' upstream, ' + spot.down.size + ' downstream)'
+      : 'Showing ' + nodes.length + ' objects across ' + (data.report_pages || []).length + ' report page(s).';
+
+    renderInspector(spot);
+  }}
+
+  function renderInspector(spot) {{
+    const ins = document.getElementById('inspector');
+    ins.textContent = '';
+    const n = selectedId ? nodeById.get(selectedId) : null;
+    if (!n) {{
+      ins.appendChild(el('h3', '', 'Object Inspector'));
+      ins.appendChild(el('div', 'meta', 'Click any object to spotlight its end-to-end blast radius and inspect its DAX/SQL/Notebook code & Report Page Wireframe.'));
+      return;
+    }}
+    ins.appendChild(el('h3', '', n.label));
+    ins.appendChild(el('div', 'meta', n.subtitle));
+    if (n.description) ins.appendChild(el('p', 'meta', n.description));
+    if (n.metadata && n.metadata.length) {{
+      const ul = el('div', 'badges');
+      n.metadata.slice(0, 12).forEach(m => ul.appendChild(el('span', 'badge', m)));
+      ins.appendChild(ul);
+    }}
+    if (n.detail_code) {{
+      ins.appendChild(el('pre', '', n.detail_code));
+    }}
+    // Mini Report Page Wireframe if related pages exist
+    const pages = data.report_pages || [];
+    const hitVisualIds = new Set();
+    if (spot) {{
+      if (n.stage === 'report_visual') hitVisualIds.add(n.id);
+      spot.down.forEach(id => {{ if ((nodeById.get(id) || {{}}).stage === 'report_visual') hitVisualIds.add(id); }});
+    }}
+    const relevantPages = pages.filter(p =>
+      p.node_id === n.id ||
+      (spot && (spot.down.has(p.node_id) || spot.up.has(p.node_id))) ||
+      p.visuals.some(v => hitVisualIds.has(v.node_id))
+    );
+    relevantPages.slice(0, 3).forEach(pg => {{
+      ins.appendChild(el('div', 'meta', 'Page Wireframe: ' + pg.page_name + ' (' + pg.visibility + ')'));
+      const wf = el('div', 'wf-canvas');
+      const pw = pg.width || 1280, ph = pg.height || 720;
+      wf.style.aspectRatio = pw + ' / ' + ph;
+      (pg.visuals || []).forEach(v => {{
+        const isHit = hitVisualIds.has(v.node_id) || n.id === pg.node_id;
+        const box = el('div', 'wf-box' + (isHit ? ' hit' : '') + (v.is_hidden ? ' hidden-vis' : ''), v.title || v.visual_type);
+        const lPct = Math.max(0, Math.min(97, (v.x / pw) * 100));
+        const tPct = Math.max(0, Math.min(96, (v.y / ph) * 100));
+        const wPct = Math.max(2.5, Math.min(100 - lPct, (v.width / pw) * 100));
+        const hPct = Math.max(3, Math.min(100 - tPct, (v.height / ph) * 100));
+        box.style.left = lPct.toFixed(2) + '%';
+        box.style.top = tPct.toFixed(2) + '%';
+        box.style.width = wPct.toFixed(2) + '%';
+        box.style.height = hPct.toFixed(2) + '%';
+        if (hPct < 10.5) {{ box.style.fontSize = '7.5px'; box.style.padding = '1px 3px'; }}
+        box.onclick = () => {{ if (nodeById.has(v.node_id)) {{ selectedId = v.node_id; render(); }} }};
+        wf.appendChild(box);
+      }});
+      ins.appendChild(wf);
+    }});
+  }}
+
+  function renderAudit() {{
+    const audit = data.unused_audit;
+    if (!audit) return;
+    const sec = document.getElementById('auditSec');
+    sec.style.display = 'block';
+    sec.appendChild(el('h3', '', 'Unused Measures & Orphan Columns Audit'));
+    sec.appendChild(el('div', 'meta', audit.note || ''));
+    const rows = (audit.unused_measures || []).concat((audit.unused_columns || []).slice(0, 60));
+    if (rows.length) {{
+      const tbl = el('table');
+      const trH = el('tr');
+      ['Type', 'Model', 'Table', 'Name', 'Reason'].forEach(h => trH.appendChild(el('th', '', h)));
+      tbl.appendChild(trH);
+      rows.forEach(item => {{
+        const tr = el('tr');
+        [item.object_type, item.model_name, item.table_name, item.name, item.reason].forEach(val => tr.appendChild(el('td', '', val || '')));
+        tbl.appendChild(tr);
+      }});
+      sec.appendChild(tbl);
+    }}
+  }}
+
+  document.getElementById('q').addEventListener('input', e => {{ search = e.target.value; render(); }});
+  document.getElementById('clearBtn').addEventListener('click', () => {{ selectedId = null; render(); }});
+  document.getElementById('copyMermaidBtn').addEventListener('click', () => {{
+    if (navigator.clipboard) navigator.clipboard.writeText(data.mermaid || '');
+  }});
+  renderAudit();
+  render();
+}})();
+</script>
+</body>
+</html>"#,
+        title = title,
+        model_name = model_name,
+        generated = generated,
+        total_nodes = graph.total_nodes,
+        edge_count = graph.edges.len(),
+        page_count = graph.report_pages.len(),
+        unused_m = unused_m,
+        unused_c = unused_c,
+        json_blob = json_blob,
+    )
 }
 
 #[cfg(test)]

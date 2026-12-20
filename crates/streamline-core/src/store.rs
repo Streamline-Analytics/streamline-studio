@@ -129,6 +129,7 @@ pub fn delete_secrets(id: &str) {
         "entra_refresh_databricks",
         "entra_refresh_powerbi",
         "entra_refresh_powerbi_v2",
+        "entra_refresh_fabric",
         "aws_sso_access_token",
         "ssh_password",
         "ssh_passphrase",
@@ -336,6 +337,7 @@ pub fn remove_connection(id: &str) -> Result<Vec<ConnectionProfile>, String> {
                     crate::entra_sso::TAG_SQL,
                     crate::entra_sso::TAG_DATABRICKS,
                     crate::entra_sso::TAG_POWERBI,
+                    crate::entra_sso::TAG_FABRIC,
                 ] {
                     delete_secret_field(&rem_key, tag);
                 }

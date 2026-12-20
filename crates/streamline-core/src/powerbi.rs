@@ -17,9 +17,122 @@ use streamline_dax::models::{
 use streamline_dax::DaxEngine;
 
 static PBI_AZ_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-type SchemaCacheKey = (String, String, String, String, String);
+static FABRIC_AZ_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+type SchemaCacheKey = (String, String, String, String, String, String);
 type SchemaCacheMap = HashMap<SchemaCacheKey, (ModelSchema, Instant)>;
 static SCHEMA_CACHE: Lazy<Mutex<SchemaCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
+type LiveReportCacheKey = (String, String, String); // (identity_key, workspace_id, report_id)
+type LiveReportCacheMap = HashMap<LiveReportCacheKey, (streamline_dax::e2e_lineage::ParsedPbipReport, Instant)>;
+static LIVE_REPORT_CACHE: Lazy<Mutex<LiveReportCacheMap>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Invalidate cached schema for a connection/model (used after Live XMLA measure edits).
+pub fn clear_schema_cache() {
+    if let Ok(mut guard) = SCHEMA_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+/// Invalidate cached live Power BI / Fabric reports (triggered by Refresh button).
+pub fn clear_live_report_cache() {
+    if let Ok(mut guard) = LIVE_REPORT_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+/// Fetch a Microsoft Fabric REST API (`https://api.fabric.microsoft.com`) access token via `az` CLI.
+pub fn fetch_fabric_azure_cli_token() -> Result<String, String> {
+    if let Ok(guard) = FABRIC_AZ_TOKEN_CACHE.lock() {
+        if let Some((ref tok, fetched)) = *guard {
+            if fetched.elapsed() < Duration::from_secs(40 * 60)
+                && !crate::mssql::jwt_expires_within(tok, 180)
+            {
+                return Ok(tok.clone());
+            }
+        }
+    }
+    let az_candidates = crate::platform::cli_candidates("az");
+    let mut last_err = String::new();
+    for bin in &az_candidates {
+        match crate::platform::run_cli_output(
+            bin,
+            &[
+                "account",
+                "get-access-token",
+                "--resource",
+                "https://api.fabric.microsoft.com",
+                "--query",
+                "accessToken",
+                "-o",
+                "tsv",
+            ],
+        ) {
+            Ok(out) if out.status.success() => {
+                let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if tok.is_empty() {
+                    return Err("Azure CLI returned an empty Fabric token. Run `az login`.".to_string());
+                }
+                if let Ok(mut guard) = FABRIC_AZ_TOKEN_CACHE.lock() {
+                    *guard = Some((tok.clone(), Instant::now()));
+                }
+                return Ok(tok);
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(format!(
+        "Failed to get Microsoft Fabric API token via `az` CLI: {}",
+        last_err
+    ))
+}
+
+/// Resolve a Microsoft Fabric REST API Bearer token (`https://api.fabric.microsoft.com/.default`)
+/// for a Power BI or Fabric connection profile (used for Fabric Report `getDefinition`, Notebooks, Pipelines).
+pub async fn resolve_fabric_token(profile: &ConnectionProfile) -> Result<Option<String>, String> {
+    if !matches!(
+        profile.engine,
+        crate::models::EngineKind::PowerBi | crate::models::EngineKind::Fabric
+    ) {
+        return Ok(None);
+    }
+    if profile.engine == crate::models::EngineKind::PowerBi && is_local_desktop(profile) {
+        return Ok(None);
+    }
+    match profile.auth_mode {
+        AuthMode::EntraSso => {
+            let tok = crate::entra_sso::get_access_token_for_group(
+                &profile.id,
+                &profile.group,
+                &profile.tenant_id,
+                &profile.username,
+                crate::entra_sso::SCOPE_FABRIC,
+                crate::entra_sso::TAG_FABRIC,
+            )
+            .await?;
+            Ok(Some(tok))
+        }
+        AuthMode::AzureCli => {
+            let tok = tokio::task::spawn_blocking(fetch_fabric_azure_cli_token)
+                .await
+                .map_err(|e| format!("Fabric Azure CLI token task failed: {}", e))??;
+            Ok(Some(tok))
+        }
+        AuthMode::AccessToken | AuthMode::Pat => {
+            let tok = profile.access_token.trim().to_string();
+            if tok.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(tok))
+            }
+        }
+        _ => Ok(None),
+    }
+}
 
 /// Fetch a Power BI / Analysis Services Entra ID access token via `az` / `az.cmd`,
 /// cached in memory for 40 minutes.
@@ -78,6 +191,9 @@ pub fn fetch_powerbi_azure_cli_token() -> Result<String, String> {
 
 pub fn clear_powerbi_az_token_cache() {
     if let Ok(mut guard) = PBI_AZ_TOKEN_CACHE.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = FABRIC_AZ_TOKEN_CACHE.lock() {
         *guard = None;
     }
 }
@@ -330,7 +446,14 @@ pub async fn load_schema(
     } else {
         database.trim()
     };
+    let id_key = crate::entra_sso::shared_identity_key(
+        &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+    );
     let cache_key: SchemaCacheKey = (
+        id_key,
         profile.id.trim().to_string(),
         profile.host.trim().to_ascii_lowercase(),
         profile.warehouse.trim().to_ascii_lowercase(),
@@ -1378,6 +1501,121 @@ pub fn write_audit_html_report(
     DaxEngine::write_audit_html_report(input, Path::new(path))
 }
 
+pub fn generate_e2e_lineage_html_pack(
+    graph: &streamline_dax::models::E2eLineageGraph,
+) -> String {
+    DaxEngine::generate_e2e_lineage_html_pack(graph)
+}
+
+pub fn write_e2e_lineage_html_pack(
+    graph: &streamline_dax::models::E2eLineageGraph,
+    path: &str,
+) -> Result<u64, String> {
+    DaxEngine::write_e2e_lineage_html_pack(graph, Path::new(path))
+}
+
+// ---------------- v1.0.0: Cross-Platform TMDL & Live XMLA Authoring Lite ----------------
+
+pub async fn preview_measure_edit(
+    profile: Option<&ConnectionProfile>,
+    database: Option<&str>,
+    tmdl_path: Option<&str>,
+    spec: &streamline_dax::models::MeasureEditSpec,
+) -> Result<streamline_dax::models::MeasureEditPreview, String> {
+    if let Some(tp) = tmdl_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let tp_owned = tp.to_string();
+        let spec_owned = spec.clone();
+        return tokio::task::spawn_blocking(move || {
+            streamline_dax::authoring::preview_tmdl_measure_edit(Path::new(&tp_owned), &spec_owned)
+        })
+        .await
+        .map_err(|e| format!("TMDL preview task failed: {}", e))?;
+    }
+    let prof = profile.ok_or_else(|| "Provide a Power BI connection or a local TMDL folder.".to_string())?;
+    let db = database.unwrap_or("");
+    let schema = load_schema(prof, db).await?;
+    streamline_dax::authoring::preview_xmla_measure_edit(&schema, spec)
+}
+
+pub async fn apply_measure_edit(
+    profile: Option<&ConnectionProfile>,
+    database: Option<&str>,
+    tmdl_path: Option<&str>,
+    spec: &streamline_dax::models::MeasureEditSpec,
+) -> Result<streamline_dax::models::MeasureEditApplyResult, String> {
+    if let Some(tp) = tmdl_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let tp_owned = tp.to_string();
+        let spec_owned = spec.clone();
+        return tokio::task::spawn_blocking(move || {
+            streamline_dax::authoring::apply_tmdl_measure_edit(Path::new(&tp_owned), &spec_owned)
+        })
+        .await
+        .map_err(|e| format!("TMDL apply task failed: {}", e))?;
+    }
+    let prof = profile.ok_or_else(|| "Provide a Power BI XMLA connection or a local TMDL folder.".to_string())?;
+    if is_local_desktop(prof) {
+        return Err("Live TMSL deployment is only supported on Power BI / Fabric / Azure AS XMLA endpoints (use PBIP/TMDL for Desktop files).".to_string());
+    }
+    let tok = resolve_token(prof)
+        .await?
+        .ok_or_else(|| "Power BI token required for XMLA measure deployment.".to_string())?;
+    let model = database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prof.database.trim());
+    let ws_id = Some(prof.warehouse.trim()).filter(|s| !s.is_empty());
+    let ds_id = Some(prof.catalog.trim()).filter(|s| !s.is_empty());
+    let res = DaxEngine::deploy_measure_xmla(prof.host.trim(), ws_id, model, ds_id, &tok, spec).await?;
+    clear_schema_cache();
+    Ok(res)
+}
+
+// ---------------- v1.0.0: Model Memory & Schema Drift Snapshots ----------------
+
+pub async fn capture_and_save_snapshot(
+    profile: Option<&ConnectionProfile>,
+    database: Option<&str>,
+    tmdl_path: Option<&str>,
+) -> Result<crate::snapshots::ModelDriftSnapshot, String> {
+    if let Some(tp) = tmdl_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let tp_owned = tp.to_string();
+        return tokio::task::spawn_blocking(move || {
+            let (schema, vp) = DaxEngine::load_tmdl_folder(Path::new(&tp_owned))?;
+            let bpa = DaxEngine::run_bpa(Some(&schema), Some(&vp), "tmdl", None);
+            let snap = crate::snapshots::build_snapshot(
+                &schema.database_name,
+                "PBIP / TMDL",
+                Some(&schema),
+                Some(&vp),
+                Some(&bpa),
+            );
+            crate::snapshots::save_snapshot(&snap)?;
+            Ok::<_, String>(snap)
+        })
+        .await
+        .map_err(|e| format!("Snapshot task failed: {}", e))?;
+    }
+    let prof = profile.ok_or_else(|| "Provide a Power BI connection or a local TMDL path.".to_string())?;
+    let db = database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prof.database.trim());
+    let schema = load_schema(prof, db).await?;
+    let vp = analyze_vertipaq(prof, Some(db), &VertiPaqOptions::default(), None)
+        .await
+        .ok();
+    let bpa = DaxEngine::run_bpa(Some(&schema), vp.as_ref(), "live", None);
+    let snap = crate::snapshots::build_snapshot(
+        &schema.database_name,
+        &prof.name,
+        Some(&schema),
+        vp.as_ref(),
+        Some(&bpa),
+    );
+    crate::snapshots::save_snapshot(&snap)?;
+    Ok(snap)
+}
+
 pub fn now_utc_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -1432,6 +1670,36 @@ pub async fn build_e2e_lineage_multi_pbi(
     sql_max_objects: usize,
     focus_node: Option<&str>,
 ) -> Result<streamline_dax::models::E2eLineageGraph, String> {
+    build_e2e_lineage_with_options(
+        pbi_sources,
+        tmdl_path,
+        report_path,
+        sql_sources,
+        sql_max_objects,
+        focus_node,
+        &crate::models::E2eTraceOptions::default(),
+    )
+    .await
+}
+
+/// Full v0.9.0 / v1.0.0 End-to-End Cross-Stack Lineage orchestrator with opt-in:
+/// - Live Power BI / Fabric Service report discovery (targeted by traced `datasetId`,
+///   Fabric `getDefinition` PBIR + in-memory `.pbix` Export fallback, 10-min TTL cache)
+/// - Upstream Source Systems → Notebooks / Pipelines / Procs across all 13 engines + Local Repo folder.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_e2e_lineage_with_options(
+    pbi_sources: &[crate::models::SqlLineageSource],
+    tmdl_path: Option<&str>,
+    report_path: Option<&str>,
+    sql_sources: &[crate::models::SqlLineageSource],
+    sql_max_objects: usize,
+    focus_node: Option<&str>,
+    options: &crate::models::E2eTraceOptions,
+) -> Result<streamline_dax::models::E2eLineageGraph, String> {
+    if options.force_refresh_cache {
+        clear_live_report_cache();
+        crate::upstream_lineage::clear_upstream_cache();
+    }
     // 1. Load Semantic Model schema(s) + shared expressions (single model, ALL models in 1..24 workspaces, PBIP/TMDL, or SQL-only)
     let mut extra_warnings: Vec<String> = Vec::new();
     let mut workspace_label: Option<String> = None;
@@ -1663,29 +1931,59 @@ pub async fn build_e2e_lineage_multi_pbi(
             }
             (sch_list, std::collections::HashMap::new(), None)
         }
-    } else if !sql_sources.is_empty() {
+    } else if !sql_sources.is_empty()
+        || options
+            .repo_path
+            .as_deref()
+            .map(str::trim)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    {
         (Vec::new(), std::collections::HashMap::new(), None)
     } else {
         return Err(
-            "Provide a Power BI Semantic Model, a local PBIP / .SemanticModel TMDL path, or at least one SQL workspace."
+            "Provide a Power BI Semantic Model, a local PBIP / .SemanticModel TMDL path, a local repo folder, or at least one SQL workspace."
                 .to_string(),
         );
     };
 
-    // 2. Discover & parse PBIP Power BI .Report visuals & pages (offloaded to blocking pool)
+    // 2. Discover & parse PBIP / .pbix local Power BI Reports + opt-in Live Power BI / Fabric Service Reports
+    let mut all_reports: Vec<streamline_dax::e2e_lineage::ParsedPbipReport> = Vec::new();
     let report_source = report_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(auto_report_root.as_deref())
         .map(String::from);
-    let parsed_report = match report_source {
-        Some(rp) => tokio::task::spawn_blocking(move || {
+    if let Some(rp) = report_source {
+        let local_rep = tokio::task::spawn_blocking(move || {
             streamline_dax::e2e_lineage::discover_and_parse_pbip_report(Path::new(&rp))
         })
         .await
-        .map_err(|e| format!("PBIP report parse task failed: {}", e))??,
-        None => None,
-    };
+        .map_err(|e| format!("PBIP/.pbix report parse task failed: {}", e))??;
+        if let Some(rep) = local_rep {
+            all_reports.push(rep);
+        }
+    }
+
+    // 2b. Opt-in Live Power BI / Fabric Service Report discovery (targeted strictly by traced models' datasetIds)
+    if options.include_live_reports && !pbi_sources.is_empty() {
+        let traced_model_names: std::collections::HashSet<String> = schemas
+            .iter()
+            .map(|s| {
+                s.database_name
+                    .rsplit_once(" / ")
+                    .map(|(_, m)| m)
+                    .unwrap_or(&s.database_name)
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (live_reps, live_warns) =
+            discover_live_service_reports(pbi_sources, &traced_model_names).await;
+        all_reports.extend(live_reps);
+        extra_warnings.extend(live_warns);
+    }
 
     // 3. Optionally expand 1..=16 upstream Tier 1 / Tier 2 SQL Workspaces / Lakehouses / Databases
     let mut sql_nodes: Vec<streamline_dax::models::ExternalSqlNode> = Vec::new();
@@ -1722,39 +2020,136 @@ pub async fn build_e2e_lineage_multi_pbi(
         })
         .collect();
 
-    let sql_focus_for_source: Option<String> = focus_node
+    // Check whether `focus_node` matches a Power BI visual, page, measure, or model table —
+    // AND identify the exact Semantic Model(s) that own that focus so across 10+ workspaces (25+ models)
+    // we surgically expand ONLY the SQL views & base tables feeding the focused model(s) instead of
+    // blowing the SQL object cap on 20 unrelated models!
+    let mut focus_model_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let focus_is_pbi_or_report = focus_node
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|raw| {
+        .map(|raw| {
             let low = raw.to_ascii_lowercase();
-            if low.starts_with("measure:")
-                || low.starts_with("pbi_table:")
-                || low.starts_with("visual:")
+            let bare_m = low.trim_start_matches('[').trim_end_matches(']');
+            let mut matched = low.starts_with("visual:")
                 || low.starts_with("page:")
-                || low.starts_with("pbi_model:")
-                || low.starts_with("dataflow:")
-                || low.starts_with("excel_")
-                || low.starts_with("ext:")
+                || low.starts_with("measure:")
+                || low.starts_with("pbi_table:");
+            if let Some(rest) = raw
+                .strip_prefix("measure:")
+                .or_else(|| raw.strip_prefix("pbi_table:"))
             {
-                return None;
+                if let Some((mname, _)) = rest.split_once(':') {
+                    focus_model_names.insert(mname.trim().to_ascii_lowercase());
+                }
             }
-            let stripped = if low.starts_with("sql:") { &raw[4..] } else { raw };
-            let obj = if let Some(pos) = stripped.rfind(':') {
-                &stripped[pos + 1..]
-            } else {
-                stripped
-            };
-            let trimmed = obj.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
+            for r in &all_reports {
+                let hit = r.pages.iter().any(|pg| {
+                    pg.display_name.eq_ignore_ascii_case(raw)
+                        || pg.page_id.eq_ignore_ascii_case(raw)
+                        || low.ends_with(&format!(":{}", pg.page_id.to_ascii_lowercase()))
+                }) || r.visuals.iter().any(|v| {
+                    v.visual_title.eq_ignore_ascii_case(raw)
+                        || v.visual_id.eq_ignore_ascii_case(raw)
+                        || low.ends_with(&format!(":{}", v.visual_id.to_ascii_lowercase()))
+                });
+                if hit {
+                    matched = true;
+                    if let Some(mn) = r.model_name.as_deref() {
+                        let mlow = mn.trim().to_ascii_lowercase();
+                        focus_model_names.insert(mlow.clone());
+                        if let Some((_, bare)) = mlow.rsplit_once(" / ") {
+                            focus_model_names.insert(bare.trim().to_string());
+                        }
+                    }
+                }
             }
-        });
+            for s in &schemas {
+                let hit = s.measures.iter().any(|m| m.name.eq_ignore_ascii_case(bare_m))
+                    || s.tables.iter().any(|t| t.name.eq_ignore_ascii_case(raw));
+                if hit {
+                    matched = true;
+                    let mlow = s.database_name.trim().to_ascii_lowercase();
+                    if !mlow.is_empty() {
+                        focus_model_names.insert(mlow.clone());
+                        if let Some((_, bare)) = mlow.rsplit_once(" / ") {
+                            focus_model_names.insert(bare.trim().to_string());
+                        }
+                    }
+                }
+            }
+            matched
+        })
+        .unwrap_or(false);
+
+    // Pre-extract SQL table/view names referenced by the Semantic Model partitions (scoped to the
+    // focused model(s) when focusing on a Report Visual/Page/Measure/Table so we NEVER hit the SQL cap!).
+    let mut pbi_partition_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for schema in &schemas {
+        if focus_is_pbi_or_report && !focus_model_names.is_empty() {
+            let full_low = schema.database_name.trim().to_ascii_lowercase();
+            let bare_low = full_low
+                .rsplit_once(" / ")
+                .map(|(_, b)| b.trim().to_string())
+                .unwrap_or_else(|| full_low.clone());
+            if !focus_model_names.contains(&full_low) && !focus_model_names.contains(&bare_low) {
+                continue;
+            }
+        }
+        for p in &schema.partitions {
+            for r in streamline_dax::e2e_lineage::extract_partition_sources(
+                &p.query_definition,
+                &p.mode,
+                &shared_exprs,
+            ) {
+                let tlow = r.table.trim().to_ascii_lowercase();
+                if !tlow.is_empty() {
+                    if !r.schema.trim().is_empty() {
+                        pbi_partition_targets
+                            .insert(format!("{}.{}", r.schema.trim().to_ascii_lowercase(), tlow));
+                    }
+                    pbi_partition_targets.insert(tlow);
+                }
+            }
+        }
+    }
+
+    let sql_focus_for_source: Option<String> = if focus_is_pbi_or_report {
+        None
+    } else {
+        focus_node
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                let low = raw.to_ascii_lowercase();
+                if low.starts_with("measure:")
+                    || low.starts_with("pbi_table:")
+                    || low.starts_with("visual:")
+                    || low.starts_with("page:")
+                    || low.starts_with("pbi_model:")
+                    || low.starts_with("dataflow:")
+                    || low.starts_with("excel_")
+                    || low.starts_with("ext:")
+                {
+                    return None;
+                }
+                let stripped = if low.starts_with("sql:") { &raw[4..] } else { raw };
+                let obj = if let Some(pos) = stripped.rfind(':') {
+                    &stripped[pos + 1..]
+                } else {
+                    stripped
+                };
+                let trimmed = obj.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+    };
 
     // Expand SQL sources from downstream -> upstream (e.g. Silver first, then Bronze) when focused
-    // so upstream Lakehouses (Bronze) can surgically match ALL discovered Silver tables across 500+
-    // objects, while still emitting `sql_nodes` in the user's exact upstream -> downstream chain order!
+    // OR when Power BI partition targets exist so upstream Lakehouses (Bronze) match discovered Silver tables!
     let mut per_source_nodes: Vec<Vec<streamline_dax::models::ExternalSqlNode>> =
         vec![Vec::new(); capped_sources.len()];
     let mut per_source_edges: Vec<Vec<streamline_dax::models::ExternalSqlEdge>> =
@@ -1762,11 +2157,12 @@ pub async fn build_e2e_lineage_multi_pbi(
     let mut downstream_target_stems: std::collections::HashSet<String> =
         std::collections::HashSet::new();
 
-    let eval_indices: Vec<usize> = if multi_source && sql_focus_for_source.is_some() {
-        (0..capped_sources.len()).rev().collect()
-    } else {
-        (0..capped_sources.len()).collect()
-    };
+    let eval_indices: Vec<usize> =
+        if multi_source && (sql_focus_for_source.is_some() || !pbi_partition_targets.is_empty()) {
+            (0..capped_sources.len()).rev().collect()
+        } else {
+            (0..capped_sources.len()).collect()
+        };
 
     let mut failed_sql_identities: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -1838,14 +2234,26 @@ pub async fn build_e2e_lineage_multi_pbi(
             String::new()
         };
 
-        // If we already found focused downstream Silver/Gold tables and are now expanding an upstream
-        // Lakehouse (e.g. Bronze), check target-matched Bronze objects directly across the full DB!
-        let er_res = if !downstream_target_stems.is_empty() && sql_focus_for_source.is_some() {
+        // Expand SQL surgically:
+        // 1) If we already discovered downstream Silver/Gold tables (`downstream_target_stems`), expand upstream Bronze against them;
+        // 2) Else if focusing on a Report Visual / Page / DAX Measure / Model Table (or unfocused with PBI partitions),
+        //    expand the exact SQL views & tables referenced by the Power BI partitions (plus their transitive upstream tables!)
+        //    so `vw_*` views beyond the alphabetical cap ALWAYS trace all the way back to tables & notebooks!
+        let target_set_for_src: Option<&std::collections::HashSet<String>> =
+            if !downstream_target_stems.is_empty() {
+                Some(&downstream_target_stems)
+            } else if sql_focus_for_source.is_none() && !pbi_partition_targets.is_empty() {
+                Some(&pbi_partition_targets)
+            } else {
+                None
+            };
+
+        let er_res = if let Some(targets) = target_set_for_src {
             match crate::power_tools::build_er_lineage_for_targets(
                 sprof,
                 sdb,
-                &downstream_target_stems,
-                cap_per_source,
+                targets,
+                cap_per_source.max(300),
             )
             .await
             {
@@ -1957,9 +2365,9 @@ pub async fn build_e2e_lineage_multi_pbi(
     }
 
     // Emit nodes & DB labels strictly in the user's upstream -> downstream SQL CHAIN order (e.g. Bronze -> Silver -> Gold)
-    for (idx, lbl) in effective_db_labels.into_iter().enumerate() {
-        if !sql_dbs_seen.contains(&lbl) {
-            sql_dbs_seen.push(lbl);
+    for (idx, lbl) in effective_db_labels.iter().enumerate() {
+        if !sql_dbs_seen.contains(lbl) {
+            sql_dbs_seen.push(lbl.clone());
         }
         sql_nodes.append(&mut per_source_nodes[idx]);
         sql_edges.append(&mut per_source_edges[idx]);
@@ -1976,17 +2384,356 @@ pub async fn build_e2e_lineage_multi_pbi(
         Some(sql_dbs_seen.join(" → "))
     };
 
-    let mut graph = streamline_dax::e2e_lineage::build_e2e_lineage_multi(
+    let mut upstream_nodes: Vec<streamline_dax::models::ExternalUpstreamNode> = Vec::new();
+    let mut upstream_edges: Vec<streamline_dax::models::ExternalUpstreamEdge> = Vec::new();
+
+    // 4a. Universal Local Repo Folder attach (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)
+    if let Some(rp) = options.repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let rp_owned = rp.to_string();
+        match tokio::task::spawn_blocking(move || {
+            streamline_dax::upstream_parser::scan_local_repo_upstream(Path::new(&rp_owned))
+        })
+        .await
+        {
+            Ok(Ok((ns, es))) => {
+                upstream_nodes.extend(ns);
+                upstream_edges.extend(es);
+            }
+            Ok(Err(e)) => extra_warnings.push(format!("Local repo scan failed: {}", e)),
+            Err(e) => extra_warnings.push(format!("Local repo scan task failed: {}", e)),
+        }
+    }
+
+    // 4b. Opt-in Live Upstream Collectors across ALL 13 Engines (Tier 1 & Tier 2)
+    if options.include_upstream_code {
+        // When a focus target is specified (e.g. `sales.vw_order_margin`), prioritize notebooks matching
+        // ONLY the focused SQL object + its directly connected upstream/downstream SQL tables instead of
+        // diluting priority across all 300+ tables in a large Lakehouse.
+        let focused_sql_ids: std::collections::HashSet<String> = if let Some(fq) =
+            focus_node.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let fq_low = fq.to_ascii_lowercase();
+            let mut seeds: Vec<String> = sql_nodes
+                .iter()
+                .filter(|sn| {
+                    let full = format!("{}.{}", sn.schema, sn.name).to_ascii_lowercase();
+                    let name = sn.name.to_ascii_lowercase();
+                    let id_low = sn.id.to_ascii_lowercase();
+                    full == fq_low || name == fq_low || id_low.ends_with(&fq_low) || full.contains(&fq_low)
+                })
+                .map(|sn| sn.id.clone())
+                .collect();
+            let mut visited: std::collections::HashSet<String> = seeds.iter().cloned().collect();
+            let mut queue: std::collections::VecDeque<String> = seeds.drain(..).collect();
+            while let Some(cur) = queue.pop_front() {
+                for e in &sql_edges {
+                    if e.to_id == cur && visited.insert(e.from_id.clone()) {
+                        queue.push_back(e.from_id.clone());
+                    }
+                    if e.from_id == cur && visited.insert(e.to_id.clone()) {
+                        queue.push_back(e.to_id.clone());
+                    }
+                }
+            }
+            visited
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let mut table_hints: Vec<String> = Vec::new();
+        let mut seen_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let hint_nodes: Vec<&streamline_dax::models::ExternalSqlNode> = if !focused_sql_ids.is_empty() {
+            sql_nodes
+                .iter()
+                .filter(|sn| focused_sql_ids.contains(&sn.id))
+                .collect()
+        } else {
+            sql_nodes.iter().collect()
+        };
+        for sn in &hint_nodes {
+            for raw_tok in [sn.name.as_str(), sn.schema.as_str()] {
+                let low = raw_tok.trim().to_ascii_lowercase();
+                if low.len() >= 3
+                    && !matches!(low.as_str(), "dbo" | "public" | "main" | "sys")
+                    && seen_hints.insert(low.clone())
+                {
+                    table_hints.push(low.clone());
+                }
+                for part in raw_tok.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    let pl = part.to_ascii_lowercase();
+                    if pl.len() >= 4
+                        && !matches!(
+                            pl.as_str(),
+                            "fact" | "dim" | "view" | "table" | "daily" | "day" | "prod" | "silver" | "bronze" | "gold"
+                        )
+                        && seen_hints.insert(pl.clone())
+                    {
+                        table_hints.push(pl);
+                    }
+                }
+            }
+        }
+        // Iterate downstream-first (e.g. SilverLakehouse before Bronze) and deduplicate Fabric REST
+        // workspace scans per (identity, host) so attaching Bronze + Silver in the same Fabric workspace
+        // scans workspace Notebooks/Pipelines ONCE using the downstream Lakehouse as anchor (preventing
+        // duplicate LRO bursts / 429 throttling and keeping `Bronze -> Notebook -> Silver` intact!).
+        let mut seen_fabric_rest: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for (src_idx, src) in capped_sources.iter().enumerate().rev() {
+            let db_lbl = &effective_db_labels[src_idx];
+            let skip_fabric_rest = if src.profile.engine == crate::models::EngineKind::Fabric {
+                let id_key = crate::entra_sso::shared_identity_key(
+                    &src.profile.id,
+                    &src.profile.group,
+                    &src.profile.tenant_id,
+                    &src.profile.username,
+                );
+                let host_low = src.profile.host.trim().to_ascii_lowercase();
+                !seen_fabric_rest.insert((id_key, host_low))
+            } else {
+                false
+            };
+            let (ns, es, ws) = crate::upstream_lineage::collect_upstream_for_profile_opts(
+                &src.profile,
+                db_lbl,
+                &table_hints,
+                skip_fabric_rest,
+            )
+            .await;
+            upstream_nodes.extend(ns);
+            upstream_edges.extend(es);
+            extra_warnings.extend(ws);
+        }
+        for psrc in pbi_sources.iter().take(16) {
+            let (ns, es, ws) = crate::upstream_lineage::collect_upstream_for_profile_with_hints(
+                &psrc.profile,
+                &psrc.database,
+                &table_hints,
+            )
+            .await;
+            upstream_nodes.extend(ns);
+            upstream_edges.extend(es);
+            extra_warnings.extend(ws);
+        }
+    }
+
+    let mut graph = streamline_dax::e2e_lineage::build_e2e_lineage_full(
         &schemas,
         workspace_label.as_deref(),
         &shared_exprs,
-        parsed_report.as_ref(),
+        &all_reports,
         &sql_nodes,
         &sql_edges,
+        &upstream_nodes,
+        &upstream_edges,
         sql_engine_out,
         sql_db_out,
         focus_node,
     );
     graph.warnings.extend(extra_warnings);
     Ok(graph)
+}
+
+/// Targeted live Power BI / Fabric Service report discovery for traced semantic models.
+/// 1. Lists reports per traced workspace (`GET /groups/{id}/reports`) and filters strictly to
+///    `datasetId` matching traced semantic models.
+/// 2. Checks in-memory `LIVE_REPORT_CACHE` (10-min TTL).
+/// 3. Fetches PBIR definition via Fabric `getDefinition` (when Fabric token succeeds) OR falls
+///    back cleanly to Power BI REST `Export` (`.pbix` parsed strictly in memory!).
+async fn discover_live_service_reports(
+    pbi_sources: &[crate::models::SqlLineageSource],
+    traced_model_names: &std::collections::HashSet<String>,
+) -> (Vec<streamline_dax::e2e_lineage::ParsedPbipReport>, Vec<String>) {
+    const MAX_LIVE_REPORTS: usize = 12;
+    let mut reports_out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen_report_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fabric_token_by_id: HashMap<String, Option<String>> = HashMap::new();
+
+    for psrc in pbi_sources.iter().take(12) {
+        if reports_out.len() >= MAX_LIVE_REPORTS {
+            break;
+        }
+        let prof = &psrc.profile;
+        if is_local_desktop(prof) || prof.host.trim().to_ascii_lowercase().starts_with("asazure://") {
+            continue;
+        }
+        let Ok(Some(pbi_tok)) = resolve_token(prof).await else {
+            continue;
+        };
+
+        // Resolve workspace ID & list semantic models so we only fetch reports bound to traced datasetIds
+        let ws_info = if !prof.warehouse.trim().is_empty() {
+            Ok(streamline_dax::rest_fallback::WorkspaceInfo {
+                id: prof.warehouse.trim().to_string(),
+                name: prof.name.clone(),
+                is_on_dedicated_capacity: true,
+                tenant_id: None,
+                user_principal_name: None,
+            })
+        } else {
+            streamline_dax::rest_fallback::resolve_workspace(&pbi_tok, prof.host.trim()).await
+        };
+        let Ok(ws) = ws_info else {
+            continue;
+        };
+
+        let models = match streamline_dax::rest_fallback::list_semantic_models(&pbi_tok, &ws.id, &ws.name).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let dataset_id_to_model: std::collections::HashMap<String, String> = models
+            .iter()
+            .filter(|m| {
+                traced_model_names.is_empty()
+                    || traced_model_names.contains(&m.name.trim().to_ascii_lowercase())
+            })
+            .map(|m| {
+                let full_lbl = if ws.name.trim().is_empty() {
+                    m.name.trim().to_string()
+                } else {
+                    format!("{} / {}", ws.name.trim(), m.name.trim())
+                };
+                (m.id.to_ascii_lowercase(), full_lbl)
+            })
+            .collect();
+        if dataset_id_to_model.is_empty() {
+            continue;
+        }
+
+        let ws_reports = match streamline_dax::rest_fallback::list_workspace_reports(&pbi_tok, &ws.id).await {
+            Ok(r) => r,
+            Err(e) => {
+                warnings.push(format!("Live report list skipped for '{}': {}", ws.name, e));
+                continue;
+            }
+        };
+
+        // Resolve Fabric API token once per unique Entra identity (non-fatal if Fabric scope unavailable)
+        let id_key = crate::entra_sso::shared_identity_key(
+            &prof.id,
+            &prof.group,
+            &prof.tenant_id,
+            &prof.username,
+        );
+        let fabric_tok = if let Some(cached) = fabric_token_by_id.get(&id_key) {
+            cached.clone()
+        } else {
+            let resolved = resolve_fabric_token(prof).await.ok().flatten();
+            fabric_token_by_id.insert(id_key.clone(), resolved.clone());
+            resolved
+        };
+
+        for rep_info in ws_reports {
+            if reports_out.len() >= MAX_LIVE_REPORTS {
+                warnings.push(format!(
+                    "Capped live report inspection to first {} matching reports.",
+                    MAX_LIVE_REPORTS
+                ));
+                break;
+            }
+            let Some(bound_model_name) = dataset_id_to_model.get(&rep_info.dataset_id.to_ascii_lowercase()) else {
+                continue;
+            };
+            if !seen_report_ids.insert(rep_info.id.clone()) {
+                continue;
+            }
+
+            let cache_key = (id_key.clone(), ws.id.clone(), rep_info.id.clone());
+            if let Ok(guard) = LIVE_REPORT_CACHE.lock() {
+                if let Some((cached_rep, fetched)) = guard.get(&cache_key) {
+                    if fetched.elapsed() < Duration::from_secs(10 * 60) {
+                        let mut cr = cached_rep.clone();
+                        if cr.model_name.is_none() {
+                            cr.model_name = Some(bound_model_name.clone());
+                        }
+                        reports_out.push(cr);
+                        continue;
+                    }
+                }
+            }
+
+            // Strategy 1: Microsoft Fabric `getDefinition` (PBIR — fastest, zero full .pbix download!)
+            let mut fetched_rep: Option<streamline_dax::e2e_lineage::ParsedPbipReport> = None;
+            let mut fabric_err = String::new();
+            if let Some(ref ftok) = fabric_tok {
+                match streamline_dax::rest_fallback::fetch_fabric_report_definition(
+                    ftok,
+                    &ws.id,
+                    &rep_info.id,
+                    &rep_info.name,
+                )
+                .await
+                {
+                    Ok(parsed) if !parsed.pages.is_empty() || !parsed.visuals.is_empty() => {
+                        fetched_rep = Some(parsed);
+                    }
+                    Ok(_) => {
+                        fabric_err = "Fabric getDefinition returned no PBIR pages".to_string();
+                    }
+                    Err(e) => {
+                        fabric_err = e;
+                    }
+                }
+            }
+
+            // Strategy 2: Power BI REST `Export` (.pbix parsed strictly in memory!)
+            if fetched_rep.is_none() {
+                match streamline_dax::rest_fallback::export_pbi_report_pbix_bytes(
+                    &pbi_tok,
+                    &ws.id,
+                    &rep_info.id,
+                )
+                .await
+                {
+                    Ok(pbix_bytes) => {
+                        let rname = rep_info.name.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            streamline_dax::e2e_lineage::parse_pbix_bytes(&pbix_bytes, &rname)
+                        })
+                        .await
+                        {
+                            Ok(Ok(parsed)) => {
+                                fetched_rep = Some(parsed);
+                            }
+                            Ok(Err(e)) => {
+                                warnings.push(format!(
+                                    "Live report '{}' .pbix layout parse failed: {}",
+                                    rep_info.name, e
+                                ));
+                            }
+                            Err(e) => {
+                                warnings.push(format!("Live report parse task failed: {}", e));
+                            }
+                        }
+                    }
+                    Err(exp_err) => {
+                        let reason = if !fabric_err.is_empty() {
+                            format!("Fabric getDefinition ({}); Export fallback ({})", fabric_err, exp_err)
+                        } else {
+                            exp_err
+                        };
+                        warnings.push(format!(
+                            "Could not download visual layout for live report '{}': {}",
+                            rep_info.name, reason
+                        ));
+                    }
+                }
+            }
+
+            if let Some(mut parsed) = fetched_rep {
+                parsed.model_name = Some(bound_model_name.clone());
+                if let Ok(mut guard) = LIVE_REPORT_CACHE.lock() {
+                    guard.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(10 * 60));
+                    if guard.len() >= 64 {
+                        guard.clear();
+                    }
+                    guard.insert(cache_key, (parsed.clone(), Instant::now()));
+                }
+                reports_out.push(parsed);
+            }
+        }
+    }
+
+    (reports_out, warnings)
 }

@@ -369,7 +369,11 @@ fn build_system_prompt(req: &AiSqlRequest) -> String {
 
     if !req.schema_context.trim().is_empty() {
         let truncated = if req.schema_context.len() > 14_000 {
-            &req.schema_context[..14_000]
+            let mut end = 14_000;
+            while end > 0 && !req.schema_context.is_char_boundary(end) {
+                end -= 1;
+            }
+            &req.schema_context[..end]
         } else {
             &req.schema_context
         };
@@ -404,7 +408,10 @@ fn build_user_prompt(req: &AiSqlRequest) -> String {
         msg.push_str(req.error_feedback.trim());
     }
     if !req.plan_summary.trim().is_empty() {
-        let cap = req.plan_summary.len().min(8000);
+        let mut cap = req.plan_summary.len().min(8000);
+        while cap > 0 && !req.plan_summary.is_char_boundary(cap) {
+            cap -= 1;
+        }
         msg.push_str(if is_dax {
             "\n\nDAX Server Timings & Query Plan Telemetry:\n"
         } else {
@@ -597,6 +604,18 @@ async fn invoke_provider(
                 base, deployment
             );
             let auth = if cfg.use_entra_sso {
+                let parsed_az = url::Url::parse(&base)
+                    .map_err(|e| format!("Invalid Azure OpenAI endpoint: {}", e))?;
+                let az_host = parsed_az.host_str().unwrap_or("").to_ascii_lowercase();
+                let az_trusted = az_host.ends_with(".openai.azure.com")
+                    || az_host.ends_with(".cognitiveservices.azure.com")
+                    || az_host.ends_with(".services.ai.azure.com");
+                if !az_trusted {
+                    return Err(format!(
+                        "Refused sending Azure Entra ID token to non-Azure host '{}'. Allowed: *.openai.azure.com, *.cognitiveservices.azure.com, *.services.ai.azure.com.",
+                        az_host
+                    ));
+                }
                 let tok = entra_sso::get_access_token(
                     AI_KEYCHAIN_ID,
                     &cfg.tenant_id,

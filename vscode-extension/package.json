@@ -1,8 +1,8 @@
 {
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
-  "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — End-to-End Data Lineage, Interactive ERD & ER Diagrams, 36-Rule BPA, Power BI XMLA/VertiPaq (.vpax)/Server Timings, zero ODBC/AdomdClient, Browser SSO & AI tools.",
-  "version": "0.8.0",
+  "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — End-to-End Lineage (Sources -> Notebooks/Pipelines -> SQL -> DAX -> Live Reports & Exact Chart Wireframe), Cross-Platform TMDL/XMLA Measure Authoring, 36-Rule BPA, Drift Snapshots & CI Gate.",
+  "version": "1.0.0",
   "publisher": "streamline-analytics",
   "license": "MS-PL",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
@@ -312,6 +312,21 @@
         "command": "streamline.daxBulkConnectWorkspaces",
         "title": "Streamline: Discover & Bulk-Connect Power BI Workspaces",
         "icon": "$(cloud)"
+      },
+      {
+        "command": "streamline.daxEditMeasure",
+        "title": "Streamline DAX: Edit Measure (Cross-Platform TMDL & Live XMLA Authoring Lite)",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "streamline.daxSnapshots",
+        "title": "Streamline DAX: Model Memory & Schema Drift Snapshots",
+        "icon": "$(history)"
+      },
+      {
+        "command": "streamline.ciGate",
+        "title": "Streamline: Run PR Impact & Quality Gate (BPA + E2E + Unused Audit)",
+        "icon": "$(shield)"
       }
     ],
     "menus": {
@@ -480,7 +495,7 @@
         },
         {
           "command": "streamline.daxE2eLineage",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == measure)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure)",
           "group": "2_inspect@4"
         },
         {
@@ -764,9 +779,25 @@
         }
       },
       {
+        "name": "streamline_er_lineage",
+        "displayName": "Streamline: ER & SQL View Lineage Diagram",
+        "modelDescription": "Build an interactive Entity-Relationship (ER) and SQL View Dependency Lineage graph across any of the 13 SQL engines (Fabric, Databricks, Snowflake, SQL Server, Athena, BigQuery, Postgres, MySQL, ClickHouse, Trino, DuckDB, SQLite). Supports focus_object to isolate a single table/view's upstream & downstream blast radius.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "connection": { "type": "string", "description": "Saved SQL connection name or ID" },
+            "database": { "type": "string", "description": "Database / Lakehouse / Catalog name" },
+            "focus_object": { "type": "string", "description": "Optional schema.table or view name to isolate its upstream & downstream lineage" },
+            "schema_filter": { "type": "string", "description": "Optional schema name filter" },
+            "max_objects": { "type": "number", "description": "Maximum tables/views to include (default 40)" }
+          },
+          "required": ["connection"]
+        }
+      },
+      {
         "name": "streamline_dax_e2e_lineage",
-        "displayName": "Streamline: End-to-End Cross-Stack Lineage (SQL → Model → DAX → Report)",
-        "modelDescription": "Trace full end-to-end lineage across Tier 1 & Tier 2 SQL tables/views (Fabric, Databricks, Snowflake, SQL Server, Athena, Postgres, BigQuery, DuckDB, etc.) -> Power Query M / DirectLake partitions -> Semantic Model tables -> DAX measures -> PBIP Power BI Report visuals & pages.",
+        "displayName": "Streamline: End-to-End Cross-Stack Lineage (Sources → Notebooks → SQL → DAX → Live Reports)",
+        "modelDescription": "Trace full end-to-end lineage across Source Systems -> Notebooks/Pipelines/Procs (all 13 Tier 1 & Tier 2 engines + local Git repos) -> SQL tables/views -> Semantic Model tables -> DAX measures -> Report Pages (Visible/Hidden/Tooltip/Drillthrough) -> Exact Report Visuals (with binding roles & wireframe coords) + Unused Measures & Orphan Columns Audit.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -785,7 +816,7 @@
               }
             },
             "tmdl_path": { "type": "string", "description": "Optional local PBIP / .SemanticModel folder path" },
-            "report_path": { "type": "string", "description": "Optional explicit .Report folder path" },
+            "report_path": { "type": "string", "description": "Optional explicit .Report folder or .pbix file path" },
             "sql_connection": { "type": "string", "description": "Optional saved SQL Warehouse/Lakehouse connection to expand upstream SQL views" },
             "sql_database": { "type": "string" },
             "sql_sources": {
@@ -800,8 +831,34 @@
                 "required": ["connection"]
               }
             },
-            "focus": { "type": "string", "description": "Optional focus node (SQL table/view, model table, measure, or visual/page) for full blast radius" }
+            "focus": { "type": "string", "description": "Optional focus node (source, notebook, SQL table/view, model table, measure, report page, or chart) for exact blast radius" },
+            "include_live_reports": { "type": "boolean", "description": "Discover live Power BI / Fabric Service reports bound to traced models (default false)" },
+            "include_upstream_code": { "type": "boolean", "description": "Collect live upstream Notebooks, Pipelines, Jobs, Tasks, MatViews & Procs across all 13 engines (default false)" },
+            "force_refresh_cache": { "type": "boolean", "description": "Bypass 10-minute in-memory report & upstream cache (default false)" },
+            "repo_path": { "type": "string", "description": "Optional local Git repo folder to scan .ipynb, .py (PySpark/DLT), and .sql (dbt) files" }
           }
+        }
+      },
+      {
+        "name": "streamline_ci_gate",
+        "displayName": "Streamline: PR Impact & Quality Gate (CI)",
+        "modelDescription": "Run Streamline Studio's PR Quality Gate combining 36-rule Best Practice Analyzer, End-to-End Lineage blast radius, Unused Measures & Orphan Columns Audit, and optional before/after .vpax diff, returning pass/fail violations and a ready-to-post Markdown PR summary.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tmdl_path": { "type": "string", "description": "Path to PBIP / .SemanticModel TMDL folder" },
+            "report_path": { "type": "string", "description": "Optional .Report folder or .pbix path" },
+            "repo_path": { "type": "string", "description": "Optional upstream notebooks/dbt repo folder" },
+            "before_vpax": { "type": "string", "description": "Optional baseline .vpax file path" },
+            "after_vpax": { "type": "string", "description": "Optional target .vpax file path" },
+            "focus": { "type": "string", "description": "Optional focus object for PR blast radius" },
+            "max_bpa_errors": { "type": "number", "description": "Max allowed BPA errors (default 0)" },
+            "max_bpa_warnings": { "type": "number", "description": "Optional max BPA warnings" },
+            "min_health_score": { "type": "number", "description": "Min required BPA health score 0-100 (default 70)" },
+            "fail_on_unused_measures": { "type": "boolean", "description": "Fail the CI gate if any unused DAX measures are detected (default false)" },
+            "max_size_growth_pct": { "type": "number", "description": "Optional max .vpax memory growth %" }
+          },
+          "required": ["tmdl_path"]
         }
       }
     ],

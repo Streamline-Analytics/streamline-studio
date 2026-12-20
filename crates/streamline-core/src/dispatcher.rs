@@ -87,6 +87,16 @@ pub async fn list_objects(
     }
 }
 
+pub async fn list_fabric_workspace_items(
+    profile: &ConnectionProfile,
+    databases: &[String],
+) -> Vec<ObjectItem> {
+    if !matches!(profile.engine, EngineKind::Fabric | EngineKind::PowerBi) {
+        return Vec::new();
+    }
+    crate::upstream_lineage::list_fabric_workspace_code_objects(profile, databases).await
+}
+
 pub async fn list_columns(
     profile: &ConnectionProfile,
     database: &str,
@@ -138,9 +148,14 @@ pub async fn script_object(
     let nm = name.to_string();
     let kd = kind.to_string();
     match p.engine {
-        EngineKind::Fabric | EngineKind::SqlServer => {
-            mssql::script_object(&p, &db, &sch, &nm, &kd).await
+        EngineKind::Fabric => {
+            if kd.eq_ignore_ascii_case("NOTEBOOK") || kd.eq_ignore_ascii_case("PIPELINE") {
+                crate::upstream_lineage::fetch_fabric_code_definition(&p, &db, &nm, &kd).await
+            } else {
+                mssql::script_object(&p, &db, &sch, &nm, &kd).await
+            }
         }
+        EngineKind::SqlServer => mssql::script_object(&p, &db, &sch, &nm, &kd).await,
         EngineKind::Athena => {
             tokio::task::spawn_blocking(move || athena::script_object(&p, &db, &nm, &kd))
                 .await
@@ -161,7 +176,13 @@ pub async fn script_object(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::script_object(&p, &nm))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
-        EngineKind::PowerBi => powerbi::script_object(&p, &db, &sch, &nm, &kd).await,
+        EngineKind::PowerBi => {
+            if kd.eq_ignore_ascii_case("NOTEBOOK") || kd.eq_ignore_ascii_case("PIPELINE") {
+                crate::upstream_lineage::fetch_fabric_code_definition(&p, &db, &nm, &kd).await
+            } else {
+                powerbi::script_object(&p, &db, &sch, &nm, &kd).await
+            }
+        }
     }
 }
 

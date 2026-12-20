@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const AZURE_DATABRICKS_RESOURCE_ID: &str = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d";
 
-fn normalize_base_url(host: &str) -> Result<String, String> {
+pub(crate) fn normalize_base_url(host: &str) -> Result<String, String> {
     let h = host.trim().trim_end_matches('/');
     if h.is_empty() {
         return Err("Databricks workspace host is empty (e.g. adb-123456.azuredatabricks.net)".into());
@@ -105,9 +105,28 @@ fn fetch_azure_databricks_token() -> Result<String, String> {
     ))
 }
 
-async fn resolve_bearer_token(profile: &ConnectionProfile, base_url: &str) -> Result<String, String> {
+fn is_trusted_databricks_entra_host(base_url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(base_url)
+        .map_err(|e| format!("Invalid Databricks workspace URL: {}", e))?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let ok = host.ends_with(".azuredatabricks.net")
+        || host.ends_with(".databricks.com")
+        || host.ends_with(".gcp.databricks.com")
+        || host.ends_with(".databricks.azure.us")
+        || host.ends_with(".databricks.azure.cn");
+    if !ok {
+        return Err(format!(
+            "Refused sending Azure Entra ID token to non-Databricks host '{}'. Expected *.azuredatabricks.net or *.databricks.com.",
+            host
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_bearer_token(profile: &ConnectionProfile, base_url: &str) -> Result<String, String> {
     match profile.auth_mode {
         AuthMode::EntraSso => {
+            is_trusted_databricks_entra_host(base_url)?;
             crate::entra_sso::get_access_token_for_group(
                 &profile.id,
                 &profile.group,
@@ -132,9 +151,12 @@ async fn resolve_bearer_token(profile: &ConnectionProfile, base_url: &str) -> Re
                 .await
                 .map_err(|e| format!("Databricks CLI task panicked: {}", e))?
         }
-        AuthMode::AzureCli => tokio::task::spawn_blocking(fetch_azure_databricks_token)
-            .await
-            .map_err(|e| format!("Azure CLI task panicked: {}", e))?,
+        AuthMode::AzureCli => {
+            is_trusted_databricks_entra_host(base_url)?;
+            tokio::task::spawn_blocking(fetch_azure_databricks_token)
+                .await
+                .map_err(|e| format!("Azure CLI task panicked: {}", e))?
+        }
         _ => {
             let tok = profile.access_token.trim();
             if !tok.is_empty() {

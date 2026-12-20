@@ -177,9 +177,16 @@ async fn connect_tds(profile: &ConnectionProfile, db_override: Option<&str>) -> 
             } else {
                 config.encryption(EncryptionLevel::Required);
             }
-            // Only bypass cert hostname match for post-routing Fabric `host\instance` redirects;
+            // Only bypass cert hostname match for post-routing Fabric/Azure `host\instance` redirects;
             // initial connection always strictly verifies TLS unless explicitly opted in.
-            if profile.trust_server_certificate || (attempt > 0 && cur_host.contains('\\')) {
+            let host_low = tcp_host.to_ascii_lowercase();
+            let is_ms_fabric_or_azure = host_low.ends_with(".fabric.microsoft.com")
+                || host_low.ends_with(".database.windows.net")
+                || host_low.ends_with(".sql.azuresynapse.net")
+                || host_low.ends_with(".pbidedicated.windows.net");
+            if profile.trust_server_certificate
+                || (attempt > 0 && cur_host.contains('\\') && is_ms_fabric_or_azure)
+            {
                 config.trust_cert();
             }
             config.authentication(auth.clone());
@@ -453,6 +460,49 @@ pub async fn list_all_view_definitions(
     Ok(map)
 }
 
+/// Bulk-fetch all table & view columns for a Fabric / SQL Server database in ONE TDS round-trip
+/// (instead of N+1 sequential `list_columns` calls during ER Diagram & E2E Lineage expansion!).
+pub async fn list_all_columns(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> Result<std::collections::HashMap<String, Vec<ColumnItem>>, String> {
+    let mut client = connect_tds(profile, Some(database)).await?;
+    let mut map: std::collections::HashMap<String, Vec<ColumnItem>> = std::collections::HashMap::new();
+    let sql = "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE \
+               FROM INFORMATION_SCHEMA.COLUMNS c \
+               ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION";
+    let stream = client
+        .simple_query(sql)
+        .await
+        .map_err(|e| format!("Bulk column query failed: {}", e))?;
+    let rows = stream
+        .into_first_result()
+        .await
+        .map_err(|e| format!("Bulk column read failed: {}", e))?;
+    for r in rows {
+        let sch = r.try_get::<&str, _>(0).ok().flatten().unwrap_or("").trim();
+        let tbl = r.try_get::<&str, _>(1).ok().flatten().unwrap_or("").trim();
+        let col = r.try_get::<&str, _>(2).ok().flatten().unwrap_or("").trim();
+        let dt = r.try_get::<&str, _>(3).ok().flatten().unwrap_or("").trim();
+        let null_str = r.try_get::<&str, _>(4).ok().flatten().unwrap_or("YES");
+        if tbl.is_empty() || col.is_empty() {
+            continue;
+        }
+        let key = if sch.is_empty() {
+            tbl.to_ascii_lowercase()
+        } else {
+            format!("{}.{}", sch, tbl).to_ascii_lowercase()
+        };
+        map.entry(key).or_default().push(ColumnItem {
+            name: col.to_string(),
+            data_type: dt.to_string(),
+            nullable: null_str.eq_ignore_ascii_case("YES"),
+            is_primary_key: false,
+        });
+    }
+    Ok(map)
+}
+
 pub async fn script_object(
     profile: &ConnectionProfile,
     database: &str,
@@ -461,7 +511,8 @@ pub async fn script_object(
     kind: &str,
 ) -> Result<String, String> {
     let mut client = connect_tds(profile, Some(database)).await?;
-    let full = format!("[{}].[{}]", schema, name);
+    let q_ident = |s: &str| format!("[{}]", s.replace(']', "]]"));
+    let full = format!("{}.{}", q_ident(schema), q_ident(name));
 
     if kind != "TABLE" {
         let queries = [
@@ -507,9 +558,9 @@ pub async fn script_object(
     let mut pks = Vec::new();
     for c in &cols {
         let null_str = if c.nullable { "NULL" } else { "NOT NULL" };
-        lines.push(format!("    [{}] {} {}", c.name, c.data_type, null_str));
+        lines.push(format!("    {} {} {}", q_ident(&c.name), c.data_type, null_str));
         if c.is_primary_key {
-            pks.push(format!("[{}]", c.name));
+            pks.push(q_ident(&c.name));
         }
     }
     if !pks.is_empty() {
@@ -1058,26 +1109,31 @@ fn format_col_data(data: Option<&ColumnData<'_>>) -> Option<String> {
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap();
-            let ms = (dt.seconds_fragments() as i64 * 1000) / 300;
-            let ts = base + chrono::Duration::days(dt.days() as i64) + chrono::Duration::milliseconds(ms);
-            ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+            let ms = (dt.seconds_fragments() as i64).saturating_mul(1000) / 300;
+            base.checked_add_signed(chrono::Duration::days(dt.days() as i64))
+                .and_then(|d| d.checked_add_signed(chrono::Duration::milliseconds(ms)))
+                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+                .unwrap_or_else(|| "(invalid datetime)".to_string())
         }),
         ColumnData::SmallDateTime(v) => v.map(|dt| {
             let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap();
-            let ts = base + chrono::Duration::days(dt.days() as i64) + chrono::Duration::minutes(dt.seconds_fragments() as i64);
-            ts.format("%Y-%m-%d %H:%M:%S").to_string()
+            base.checked_add_signed(chrono::Duration::days(dt.days() as i64))
+                .and_then(|d| d.checked_add_signed(chrono::Duration::minutes(dt.seconds_fragments() as i64)))
+                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "(invalid smalldatetime)".to_string())
         }),
         ColumnData::Date(v) => v.map(|d| {
             let base = chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            (base + chrono::Duration::days(d.days() as i64))
-                .format("%Y-%m-%d")
-                .to_string()
+            base.checked_add_signed(chrono::Duration::days(d.days() as i64))
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "(invalid date)".to_string())
         }),
         ColumnData::Time(v) => v.map(|t| {
-            let nanos = t.increments() * 10u64.pow(9 - t.scale() as u32);
+            let exp = 9u32.saturating_sub(t.scale() as u32);
+            let nanos = t.increments().saturating_mul(10u64.pow(exp));
             let secs = nanos / 1_000_000_000;
             let rem_ns = nanos % 1_000_000_000;
             let h = secs / 3600;
@@ -1091,36 +1147,44 @@ fn format_col_data(data: Option<&ColumnData<'_>>) -> Option<String> {
         }),
         ColumnData::DateTime2(v) => v.map(|dt2| {
             let base = chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let date = base + chrono::Duration::days(dt2.date().days() as i64);
+            let date_str = base
+                .checked_add_signed(chrono::Duration::days(dt2.date().days() as i64))
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "0001-01-01".to_string());
             let t = dt2.time();
-            let nanos = t.increments() * 10u64.pow(9 - t.scale() as u32);
+            let exp = 9u32.saturating_sub(t.scale() as u32);
+            let nanos = t.increments().saturating_mul(10u64.pow(exp));
             let secs = nanos / 1_000_000_000;
             let rem_ns = nanos % 1_000_000_000;
             let h = secs / 3600;
             let m = (secs % 3600) / 60;
             let s = secs % 60;
             if rem_ns > 0 {
-                format!("{} {:02}:{:02}:{:02}.{:03}", date.format("%Y-%m-%d"), h, m, s, rem_ns / 1_000_000)
+                format!("{} {:02}:{:02}:{:02}.{:03}", date_str, h, m, s, rem_ns / 1_000_000)
             } else {
-                format!("{} {:02}:{:02}:{:02}", date.format("%Y-%m-%d"), h, m, s)
+                format!("{} {:02}:{:02}:{:02}", date_str, h, m, s)
             }
         }),
         ColumnData::DateTimeOffset(v) => v.map(|dto| {
             let dt2 = dto.datetime2();
             let base = chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let date = base + chrono::Duration::days(dt2.date().days() as i64);
+            let date_str = base
+                .checked_add_signed(chrono::Duration::days(dt2.date().days() as i64))
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "0001-01-01".to_string());
             let t = dt2.time();
-            let nanos = t.increments() * 10u64.pow(9 - t.scale() as u32);
+            let exp = 9u32.saturating_sub(t.scale() as u32);
+            let nanos = t.increments().saturating_mul(10u64.pow(exp));
             let secs = nanos / 1_000_000_000;
             let h = secs / 3600;
             let m = (secs % 3600) / 60;
             let s = secs % 60;
             let off_m = dto.offset();
             let sign = if off_m >= 0 { '+' } else { '-' };
-            let abs_m = off_m.abs();
+            let abs_m = off_m.unsigned_abs();
             format!(
                 "{} {:02}:{:02}:{:02} {}{:02}:{:02}",
-                date.format("%Y-%m-%d"),
+                date_str,
                 h,
                 m,
                 s,
@@ -1217,10 +1281,12 @@ pub fn split_tsql_go_batches(sql: &str) -> Vec<String> {
     batches
 }
 
+const MAX_PLAN_DEPTH: usize = 64;
+
 /// Lightweight parser for SQL Server & Microsoft Fabric `SHOWPLAN_XML` `<RelOp>` operator trees.
 pub fn parse_showplan_xml(xml: &str) -> Option<PlanOperator> {
     let mut idx = 0;
-    let mut root = parse_next_relop(xml, &mut idx)?;
+    let mut root = parse_next_relop(xml, &mut idx, 0)?;
     let stmt_cost = extract_xml_attr(xml, "StatementSubTreeCost")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|&c| c > 0.0);
@@ -1250,7 +1316,10 @@ fn assign_cost_pct(op: &mut PlanOperator, total_cost: f64) {
     }
 }
 
-fn parse_next_relop(xml: &str, pos: &mut usize) -> Option<PlanOperator> {
+fn parse_next_relop(xml: &str, pos: &mut usize, depth: usize) -> Option<PlanOperator> {
+    if depth >= MAX_PLAN_DEPTH {
+        return None;
+    }
     let rel_start = xml[*pos..].find("<RelOp ")? + *pos;
     let tag_end = xml[rel_start..].find('>')? + rel_start;
     let header = &xml[rel_start..=tag_end];
@@ -1273,19 +1342,19 @@ fn parse_next_relop(xml: &str, pos: &mut usize) -> Option<PlanOperator> {
 
     // Find matching </RelOp> tracking nesting depth
     let mut cursor = tag_end + 1;
-    let mut depth = 1usize;
+    let mut tag_depth = 1usize;
     let mut end_pos = xml.len();
-    while cursor < xml.len() && depth > 0 {
+    while cursor < xml.len() && tag_depth > 0 {
         let next_open = xml[cursor..].find("<RelOp ").map(|o| cursor + o);
         let next_close = xml[cursor..].find("</RelOp>").map(|c| cursor + c);
         match (next_open, next_close) {
             (Some(o), Some(c)) if o < c => {
-                depth += 1;
+                tag_depth += 1;
                 cursor = o + 7;
             }
             (_, Some(c)) => {
-                depth -= 1;
-                if depth == 0 {
+                tag_depth -= 1;
+                if tag_depth == 0 {
                     end_pos = c;
                 }
                 cursor = c + 8;
@@ -1341,7 +1410,7 @@ fn parse_next_relop(xml: &str, pos: &mut usize) -> Option<PlanOperator> {
     let mut children = Vec::new();
     let mut child_pos = tag_end + 1;
     while child_pos < end_pos {
-        if let Some(child) = parse_next_relop(&xml[..end_pos], &mut child_pos) {
+        if let Some(child) = parse_next_relop(&xml[..end_pos], &mut child_pos, depth + 1) {
             children.push(child);
         } else {
             break;
@@ -1419,17 +1488,31 @@ pub fn parse_missing_indexes(xml: &str) -> Vec<MissingIndexHint> {
             let mut key_cols = equality_cols.clone();
             key_cols.extend(inequality_cols.clone());
             if !table.is_empty() && !key_cols.is_empty() {
-                let clean_tbl = table.trim_matches(|c| c == '[' || c == ']');
-                let idx_name = format!("IX_{}_Missing_{}", clean_tbl, out.len() + 1);
+                let q_br = |s: &str| {
+                    let inner = s.trim().trim_matches(|c| c == '[' || c == ']');
+                    format!("[{}]", inner.replace(']', "]]"))
+                };
+                let clean_tbl: String = table
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let idx_name = format!(
+                    "IX_{}_Missing_{}",
+                    if clean_tbl.is_empty() { "Table" } else { &clean_tbl },
+                    out.len() + 1
+                );
+                let safe_keys: Vec<String> = key_cols.iter().map(|c| q_br(c)).collect();
+                let safe_inc: Vec<String> = include_cols.iter().map(|c| q_br(c)).collect();
                 let mut ddl = format!(
                     "CREATE NONCLUSTERED INDEX [{}]\nON {}.{} ({})",
                     idx_name,
-                    schema,
-                    table,
-                    key_cols.join(", ")
+                    q_br(&schema),
+                    q_br(&table),
+                    safe_keys.join(", ")
                 );
-                if !include_cols.is_empty() {
-                    ddl.push_str(&format!("\nINCLUDE ({})", include_cols.join(", ")));
+                if !safe_inc.is_empty() {
+                    ddl.push_str(&format!("\nINCLUDE ({})", safe_inc.join(", ")));
                 }
                 ddl.push(';');
 

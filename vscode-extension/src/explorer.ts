@@ -9,7 +9,7 @@ export type ExplorerNode =
       kind: "folder";
       conn: ConnectionProfile;
       db: string;
-      folderKind: "TABLE" | "VIEW" | "ROUTINE" | "CALC_GROUP";
+      folderKind: "TABLE" | "VIEW" | "ROUTINE" | "CALC_GROUP" | "NOTEBOOK" | "PIPELINE";
       items: ObjectItem[];
       totalCount: number;
     }
@@ -135,6 +135,10 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             ? "Views"
             : node.folderKind === "CALC_GROUP"
             ? "Calculation Groups"
+            : node.folderKind === "NOTEBOOK"
+            ? "Notebooks"
+            : node.folderKind === "PIPELINE"
+            ? "Data Pipelines"
             : node.conn.engine === "power_bi"
             ? "Measures"
             : "Programmability";
@@ -155,7 +159,12 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         const isPowerBi = node.conn.engine === "power_bi";
         const isRoutine = node.obj.kind === "PROCEDURE" || node.obj.kind === "FUNCTION";
         const isCalcGroup = node.obj.kind === "CALC_GROUP";
-        const label = isPowerBi
+        const isNotebook = node.obj.kind === "NOTEBOOK";
+        const isPipeline = node.obj.kind === "PIPELINE";
+        const isFabricCode = isNotebook || isPipeline;
+        const label = isFabricCode
+          ? node.obj.name
+          : isPowerBi
           ? isRoutine
             ? `[${node.obj.name}]`
             : node.obj.name
@@ -164,25 +173,27 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
           : node.obj.name;
         const item = new vscode.TreeItem(
           label,
-          isRoutine || isCalcGroup
+          isRoutine || isCalcGroup || isFabricCode
             ? vscode.TreeItemCollapsibleState.None
             : vscode.TreeItemCollapsibleState.Collapsed
         );
-        if (isPowerBi && (isRoutine || isCalcGroup) && node.obj.schema) {
+        if ((isPowerBi && (isRoutine || isCalcGroup) && node.obj.schema) || (isFabricCode && node.obj.schema)) {
           item.description = node.obj.schema;
         }
         item.contextValue =
           isPowerBi && isRoutine
             ? "measure"
-            : isCalcGroup
-            ? "routine"
-            : isRoutine
+            : isCalcGroup || isRoutine || isFabricCode
             ? "routine"
             : node.obj.kind.toLowerCase();
         item.tooltip = `${isPowerBi && isRoutine ? "MEASURE" : node.obj.kind}: ${label} (${node.conn.name} / ${node.db})`;
         item.iconPath = new vscode.ThemeIcon(
           node.obj.kind === "VIEW"
             ? "eye"
+            : isNotebook
+            ? "notebook"
+            : isPipeline
+            ? "symbol-event"
             : isCalcGroup
             ? "layers"
             : isRoutine
@@ -236,7 +247,58 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
       }
       if (node.kind === "connection") {
         const dbs = await this.rpc.call<string[]>("list_databases", { profile: node.conn });
-        return dbs.map((db) => ({ kind: "database", conn: node.conn, db }));
+        const out: ExplorerNode[] = [];
+        if (node.conn.engine === "fabric" || node.conn.engine === "power_bi") {
+          try {
+            const wsItems = await this.rpc.call<ObjectItem[]>("list_fabric_workspace_items", {
+              profile: node.conn,
+              databases: dbs,
+            });
+            const matchesFilter = (o: ObjectItem) => {
+              if (!this.filterText) return true;
+              const fq = `${o.schema}.${o.name}`.toLowerCase();
+              return fq.includes(this.filterText) || o.name.toLowerCase().includes(this.filterText);
+            };
+            const primaryDb =
+              (node.conn.database &&
+              dbs.includes(node.conn.database) &&
+              !/^(master|tempdb|model|msdb)$/i.test(node.conn.database)
+                ? node.conn.database
+                : dbs.find((d) => !/^(master|tempdb|model|msdb)$/i.test(d))) ||
+              dbs[0] ||
+              "";
+            const allNotebooks = wsItems.filter((o) => o.kind === "NOTEBOOK");
+            const allPipelines = wsItems.filter((o) => o.kind === "PIPELINE");
+            const notebooks = allNotebooks.filter(matchesFilter);
+            const pipelines = allPipelines.filter(matchesFilter);
+            if (notebooks.length > 0) {
+              out.push({
+                kind: "folder",
+                conn: node.conn,
+                db: primaryDb,
+                folderKind: "NOTEBOOK",
+                items: notebooks,
+                totalCount: allNotebooks.length,
+              });
+            }
+            if (pipelines.length > 0) {
+              out.push({
+                kind: "folder",
+                conn: node.conn,
+                db: primaryDb,
+                folderKind: "PIPELINE",
+                items: pipelines,
+                totalCount: allPipelines.length,
+              });
+            }
+          } catch {
+            // best-effort Fabric workspace notebooks & pipelines
+          }
+        }
+        for (const db of dbs) {
+          out.push({ kind: "database", conn: node.conn, db });
+        }
+        return out;
       }
       if (node.kind === "database") {
         const objs = await this.loadObjectsCached(node.conn, node.db);
@@ -249,10 +311,14 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         const allViews = objs.filter((o) => o.kind === "VIEW");
         const allRoutines = objs.filter((o) => o.kind === "PROCEDURE" || o.kind === "FUNCTION");
         const allCalcGroups = objs.filter((o) => o.kind === "CALC_GROUP");
+        const allNotebooks = objs.filter((o) => o.kind === "NOTEBOOK");
+        const allPipelines = objs.filter((o) => o.kind === "PIPELINE");
         const tables = allTables.filter(matchesFilter);
         const views = allViews.filter(matchesFilter);
         const routines = allRoutines.filter(matchesFilter);
         const calcGroups = allCalcGroups.filter(matchesFilter);
+        const notebooks = allNotebooks.filter(matchesFilter);
+        const pipelines = allPipelines.filter(matchesFilter);
 
         const folders: ExplorerNode[] = [];
         if (tables.length > 0) {
@@ -273,6 +339,26 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             folderKind: "VIEW",
             items: views,
             totalCount: allViews.length,
+          });
+        }
+        if (notebooks.length > 0) {
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "NOTEBOOK",
+            items: notebooks,
+            totalCount: allNotebooks.length,
+          });
+        }
+        if (pipelines.length > 0) {
+          folders.push({
+            kind: "folder",
+            conn: node.conn,
+            db: node.db,
+            folderKind: "PIPELINE",
+            items: pipelines,
+            totalCount: allPipelines.length,
           });
         }
         if (routines.length > 0) {

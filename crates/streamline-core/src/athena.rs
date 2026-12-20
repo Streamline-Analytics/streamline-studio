@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn build_config(profile: &ConnectionProfile, db_override: Option<&str>) -> Result<ConnectionConfig, String> {
+pub(crate) fn build_config(profile: &ConnectionProfile, db_override: Option<&str>) -> Result<ConnectionConfig, String> {
     let mut cfg = ConnectionConfig::default();
     cfg.region = if profile.aws_region.trim().is_empty() {
         "ap-southeast-2".to_string()
