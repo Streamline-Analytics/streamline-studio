@@ -1,6 +1,6 @@
 # Streamline Studio
 
-Native cross-platform SQL & DAX Management Studio, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **13 cloud & local SQL + DAX engines** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, `.NET`, `AdomdClient`, JVM, or Electron bloat.
+Native cross-platform **SQL & DAX Management Studio**, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **13 cloud & local SQL + DAX engines** — featuring **End-to-End Cross-Stack Data Lineage**, **Interactive ERD / ER Diagrams & SQL View Lineage**, **36-Rule Best Practice Analyzer (BPA)**, **DAX Measure Dependency Graphs**, and a pure-Rust **DAX Studio & VertiPaq Analyzer** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, `.NET`, `AdomdClient`, JVM, or Electron bloat.
 
 Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-studio) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=streamline-analytics.streamline-studio) · [Open VSX (Cursor / Antigravity / Windsurf)](https://open-vsx.org/extension/streamline-analytics/streamline-studio) · [Releases](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
 

@@ -1,6 +1,6 @@
 # Streamline Studio for VS Code, Cursor, Antigravity & Windsurf
 
-One pure-Rust **SQL & DAX Management Studio** extension covering **13 cloud & local engines** — including a clean-room pure-Rust **DAX Studio & VertiPaq Analyzer** for Power BI Pro, Microsoft Fabric / Premium XMLA, and Local Power BI Desktop — with zero ODBC drivers, zero AdomdClient, native Browser SSO, visual Execution Plans, and built-in **AI Language Model Tools + MCP Server**.
+One pure-Rust **SQL & DAX Management Studio** extension covering **13 cloud & local engines** — featuring **End-to-End Cross-Stack Data Lineage**, **Interactive ERD & ER Diagrams (SQL + View Lineage + Mermaid)**, **36-Rule Best Practice Analyzer (BPA)**, **DAX Measure Dependency & Blast-Radius Graphs**, and a clean-room pure-Rust **DAX Studio & VertiPaq Analyzer** for Power BI Pro, Microsoft Fabric / Premium XMLA, and Local Power BI Desktop — with zero ODBC drivers, zero AdomdClient, native Browser SSO, visual Execution Plans, and built-in **AI Language Model Tools + MCP Server**.
 
 ## Supported Engines (13 Native Engines — Zero ODBC / Zero AdomdClient)
 
@@ -24,7 +24,8 @@ One pure-Rust **SQL & DAX Management Studio** extension covering **13 cloud & lo
 ## Core SQL & AI Features
 
 - **Unified Object Explorer** in the Activity Bar across all 13 engines (Tables, Views, Measures, Stored Procedures, Functions, Columns & PKs).
-- **Visual Results & Execution Plans:** Interactive grid with **XLSX / CSV / Parquet** export plus cost-highlighted Execution Plan trees, Table Profiler, ER & View Lineage (Mermaid), Cross-Engine Schema/Data Diff, and Activity Monitor.
+- **Interactive ERD / ER Diagrams & SQL View Lineage:** Right-click any database, table, or view to render interactive pan/zoom **Entity-Relationship Diagrams (ERD)** with auto-inferred PK/FK joins and View-to-Table SQL dependency graphs, plus 1-click Mermaid `erDiagram` and `flowchart LR` export.
+- **Visual Results & Execution Plans:** Interactive grid with **XLSX / CSV / Parquet** export plus cost-highlighted Execution Plan trees, Table Profiler, Cross-Engine Schema/Data Diff, and Activity Monitor.
 - **Zero-API-Key AI Integration (12 Native LM Tools + 22 MCP Tools):** Registers native VS Code Language Model Tools (`streamline_list_connections`, `streamline_list_objects`, `streamline_list_columns`, `streamline_explain_query`, `streamline_execute_query`, `streamline_dax_vertipaq`, `streamline_dax_server_timings`, `streamline_dax_benchmark`, `streamline_dax_format`, `streamline_dax_bpa`, `streamline_dax_measure_lineage`, `streamline_dax_e2e_lineage`) and bundles the `streamline mcp` server so Copilot, Cursor, Antigravity, Claude Code, and Codex work immediately.
 - **Real Scratch Files for Coding Agents:** Generated `.sql` and `.dax` tabs are backed by real files in `~/.streamline-studio/queries/` so AI coding agents can edit them directly.
 - **Shared Connections & OS Keychain Auth:** Shares saved connections, BYOK AI config, and OS Keychain SSO tokens with Streamline Studio Desktop and CLI.
