@@ -79,8 +79,8 @@ jobs:
       - name: Publish macOS VSIX to VS Code Marketplace & Open VSX
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
             npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-arm64.vsix -p "$VSCE_PAT" || true
@@ -186,8 +186,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if ($env:VSCE_PAT) {
             npx -y @vscode/vsce publish --packagePath streamline-studio-win32-x64.vsix -p $env:VSCE_PAT
@@ -292,8 +292,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if ($env:VSCE_PAT) {
             npx -y @vscode/vsce publish --packagePath streamline-studio-win32-arm64.vsix -p $env:VSCE_PAT
@@ -387,8 +387,8 @@ jobs:
       - name: Publish Linux x64 VSIX to VS Code Marketplace & Open VSX
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
             npx -y @vscode/vsce publish --packagePath streamline-studio-linux-x64.vsix -p "$VSCE_PAT" || true
@@ -480,8 +480,8 @@ jobs:
       - name: Publish Linux ARM64 VSIX to VS Code Marketplace & Open VSX
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
             npx -y @vscode/vsce publish --packagePath streamline-studio-linux-arm64.vsix -p "$VSCE_PAT" || true
@@ -497,7 +497,7 @@ jobs:
     steps:
       - name: Update Streamline-Analytics/homebrew-tap Cask & Formula
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN_ORG }}
           TAG: ${{ github.ref_name }}
         run: |
           if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
