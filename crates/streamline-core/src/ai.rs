@@ -188,13 +188,24 @@ pub fn is_read_only_sql(sql: &str) -> bool {
     }
 
     for stmt in statements {
-        let tokens: Vec<String> = stmt
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_uppercase())
-            .collect();
+        // Tokenize with byte offsets so we can distinguish scalar function calls like `REPLACE(...)`
+        // from write/DDL keywords like `REPLACE INTO` or `CREATE OR REPLACE`.
+        let bytes = stmt.as_bytes();
+        let mut tokens: Vec<(String, usize)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' {
+                let start = idx;
+                while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                    idx += 1;
+                }
+                tokens.push((stmt[start..idx].to_ascii_uppercase(), idx));
+            } else {
+                idx += 1;
+            }
+        }
 
-        let Some(first) = tokens.first() else {
+        let Some((first, _)) = tokens.first() else {
             return false;
         };
         if !matches!(
@@ -204,10 +215,17 @@ pub fn is_read_only_sql(sql: &str) -> bool {
             return false;
         }
         // Block `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE ...)` since ANALYZE executes the query
-        if first == "EXPLAIN" && tokens.iter().any(|t| t == "ANALYZE") {
+        if first == "EXPLAIN" && tokens.iter().any(|(t, _)| t == "ANALYZE") {
             return false;
         }
-        for tok in &tokens {
+        for (tok, end_pos) in &tokens {
+            if tok == "REPLACE" {
+                let next_non_ws = stmt[*end_pos..].as_bytes().iter().find(|b| !b.is_ascii_whitespace());
+                if next_non_ws == Some(&b'(') {
+                    continue;
+                }
+                return false;
+            }
             if FORBIDDEN.contains(&tok.as_str()) {
                 return false;
             }
@@ -715,6 +733,14 @@ mod tests {
         assert!(!is_read_only_sql("SELECT 1; EXEC sp_who2"));
         assert!(!is_read_only_sql("SELECT 1; SELECT * INTO dbo.tmp FROM dbo.orders"));
         assert!(!is_read_only_sql("SELECT 1; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"));
+        assert!(is_read_only_sql(
+            "WITH clk AS (SELECT 1) SELECT TRY_CAST(REPLACE(run_start, 'T', ' ') AS datetime2) FROM audit.litmos_bronze_run_log"
+        ));
+        assert!(is_read_only_sql("SELECT REPLACE (name, 'a', 'b') FROM dbo.items"));
+        assert!(!is_read_only_sql("REPLACE INTO dbo.orders VALUES (1)"));
+        assert!(!is_read_only_sql("CREATE OR REPLACE VIEW dbo.v AS SELECT 1"));
+        assert!(!is_read_only_sql("WITH c AS (SELECT 1) REPLACE dbo.orders VALUES (1)"));
+        assert!(!is_read_only_sql("SELECT REPLACE(a, 'x', 'y'); DROP TABLE dbo.orders"));
     }
 
     #[test]
