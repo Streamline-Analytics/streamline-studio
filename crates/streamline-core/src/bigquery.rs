@@ -546,18 +546,78 @@ pub async fn execute_query(
         })
         .unwrap_or_default();
 
+    const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    if let Some(raw_rows) = results_body.get("rows").and_then(|v| v.as_array()) {
-        for r in raw_rows.iter().take(max_rows) {
-            if let Some(cells) = r.get("f").and_then(|v| v.as_array()) {
-                rows.push(
-                    cells
+    let mut total_bytes_buffered: usize = 0;
+    let mut page_body = results_body.clone();
+    let mut hit_byte_cap = false;
+    let mut hit_page_cap = false;
+    for page_idx in 0..=50 {
+        if let Some(raw_rows) = page_body.get("rows").and_then(|v| v.as_array()) {
+            for r in raw_rows {
+                if rows.len() >= max_rows {
+                    break;
+                }
+                if let Some(cells) = r.get("f").and_then(|v| v.as_array()) {
+                    let row_vals: Vec<Option<String>> = cells
                         .iter()
                         .map(|c| c.get("v").and_then(format_bq_cell))
-                        .collect(),
-                );
+                        .collect();
+                    let row_bytes: usize = row_vals
+                        .iter()
+                        .map(|v| v.as_ref().map_or(0, |s| s.len()))
+                        .sum();
+                    total_bytes_buffered = total_bytes_buffered.saturating_add(row_bytes);
+                    rows.push(row_vals);
+                    if total_bytes_buffered >= MAX_RESULT_BYTES {
+                        hit_byte_cap = true;
+                        break;
+                    }
+                }
             }
         }
+        if rows.len() >= max_rows || hit_byte_cap {
+            break;
+        }
+        let Some(next_token) = page_body
+            .get("pageToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            break;
+        };
+        if page_idx == 50 {
+            hit_page_cap = true;
+            break;
+        }
+        let remaining = max_rows.saturating_sub(rows.len()).clamp(1, 100_000);
+        let mut page_url = url::Url::parse(&format!(
+            "{}/projects/{}/queries/{}",
+            base, proj, job_id
+        ))
+        .map_err(|e| format!("Invalid BigQuery page URL: {}", e))?;
+        {
+            let mut qp = page_url.query_pairs_mut();
+            qp.append_pair("maxResults", &remaining.to_string());
+            qp.append_pair("pageToken", &next_token);
+            if let Some(ref loc) = job_loc {
+                qp.append_pair("location", loc);
+            }
+        }
+        let pr = client
+            .get(page_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("BigQuery page fetch failed: {}", e))?;
+        let pst = pr.status();
+        let pb: Value = pr.json().await.map_err(|e| e.to_string())?;
+        if !pst.is_success() {
+            return Err(extract_bq_error(pst, &pb));
+        }
+        page_body = pb;
     }
 
     let total_rows = results_body
@@ -594,7 +654,7 @@ pub async fn execute_query(
     } else {
         vec![ResultSetGrid {
             columns: cols,
-            truncated: total_rows > rows.len(),
+            truncated: hit_byte_cap || hit_page_cap || total_rows > rows.len(),
             total_rows_read: total_rows,
             rows,
         }]

@@ -683,6 +683,13 @@ export interface QueryTab {
   activeOutputTab: "results" | "messages" | "plan" | "timings";
   preferredTimingsSubTab?: "se" | "physical" | "logical";
   activeResultSetIdx: number;
+  failedRequest?: {
+    connectionId: string;
+    database: string;
+    sql: string;
+    planMode: "none" | "estimated" | "actual";
+    scalarPreview: boolean;
+  } | null;
 }
 
 export type ThemeMode = "dark" | "light" | "system";
@@ -927,6 +934,29 @@ export interface E2eLineageEdge {
   label: string;
 }
 
+export interface ColumnLineageEdge {
+  from_node_id: string;
+  from_column: string;
+  to_node_id: string;
+  to_column: string;
+  transform: string;
+  confidence: string;
+}
+
+export interface AuthExpiredHint {
+  conn_id: string;
+  conn_name: string;
+  engine: string;
+  auth_mode: string;
+  aws_profile: string;
+  message: string;
+}
+
+export interface ExplorerOrder {
+  folder_order: string[];
+  connection_order: Record<string, string[]>;
+}
+
 export interface E2eLineageGraph {
   title: string;
   focus_node: string | null;
@@ -944,6 +974,10 @@ export interface E2eLineageGraph {
   mermaid: string;
   report_pages?: ReportPageLayout[];
   unused_audit?: UnusedModelAudit | null;
+  column_lineage?: ColumnLineageEdge[];
+  auto_attached_sql_sources?: string[];
+  runtime_lineage_sources?: string[];
+  auth_expired_connections?: AuthExpiredHint[];
 }
 
 export interface MeasureEditSpec {
@@ -955,6 +989,7 @@ export interface MeasureEditSpec {
   format_string: string;
   display_folder: string;
   is_hidden?: boolean | null;
+  expected_revision?: string | null;
 }
 
 export interface MeasureEditPreview {
@@ -969,6 +1004,7 @@ export interface MeasureEditPreview {
   bpa_after_score: number;
   bpa_new_findings: BpaFinding[];
   bpa_resolved_findings: BpaFinding[];
+  base_revision?: string;
 }
 
 export interface MeasureEditApplyResult {

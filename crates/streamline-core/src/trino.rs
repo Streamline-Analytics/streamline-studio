@@ -120,7 +120,10 @@ async fn run_statement(
     let mut total: usize = 0;
     let mut scanned_bytes: Option<i64> = None;
 
-    for _ in 0..300 {
+    let mut completed = false;
+    let mut last_next_uri: Option<String> = None;
+
+    for poll_idx in 0..=300 {
         if let Some(err) = body.get("error") {
             let msg = err
                 .get("message")
@@ -168,8 +171,15 @@ async fn run_statement(
         }
 
         let Some(next_uri) = body.get("nextUri").and_then(|v| v.as_str()).map(String::from) else {
+            completed = true;
+            last_next_uri = None;
             break;
         };
+        last_next_uri = Some(next_uri.clone());
+        // Stop polling after 300 follow-up polls without dropping the last fetched response (H15)
+        if poll_idx == 300 {
+            break;
+        }
 
         let r2 = attach_auth(client.get(&next_uri), profile)
             .send()
@@ -183,6 +193,17 @@ async fn run_statement(
         if !st2.is_success() {
             return Err(format!("Trino poll HTTP {}: {}", st2, body));
         }
+    }
+
+    if !completed {
+        // H15: Never silently return partial rows as success when polling deadline expires; cancel on coordinator!
+        if let Some(cancel_uri) = last_next_uri {
+            let _ = attach_auth(client.delete(&cancel_uri), profile).send().await;
+        }
+        return Err(format!(
+            "Trino query timed out after 300 poll cycles before completing ({} partial row(s) discarded; query cancelled on coordinator).",
+            total
+        ));
     }
 
     Ok((cols, rows, total, scanned_bytes))

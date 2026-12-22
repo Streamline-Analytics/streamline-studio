@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
-import { ColumnItem, ConnectionProfile, ObjectItem, StreamlineRpcClient } from "./rpcClient";
+import { ColumnItem, ConnectionProfile, ExplorerOrder, ObjectItem, StreamlineRpcClient } from "./rpcClient";
+
+const EXPLORER_DND_MIME = "application/vnd.code.tree.streamline.explorer";
 
 export type ExplorerNode =
   | { kind: "connGroup"; group: string; conns: ConnectionProfile[] }
@@ -16,16 +18,158 @@ export type ExplorerNode =
   | { kind: "object"; conn: ConnectionProfile; db: string; obj: ObjectItem }
   | { kind: "column"; conn: ConnectionProfile; db: string; obj: ObjectItem; col: ColumnItem };
 
-export class StreamlineExplorerProvider implements vscode.TreeDataProvider<ExplorerNode> {
+export class StreamlineExplorerProvider
+  implements vscode.TreeDataProvider<ExplorerNode>, vscode.TreeDragAndDropController<ExplorerNode>
+{
   private _onDidChangeTreeData = new vscode.EventEmitter<ExplorerNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
+  readonly dropMimeTypes = [EXPLORER_DND_MIME];
+  readonly dragMimeTypes = [EXPLORER_DND_MIME];
+
   private connectionsCache: ConnectionProfile[] = [];
+  private explorerOrder: ExplorerOrder = { folder_order: [], connection_order: {} };
   private objectsCache = new Map<string, ObjectItem[]>();
   private columnsCache = new Map<string, ColumnItem[]>();
   private filterText = "";
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
+
+  handleDrag(
+    source: readonly ExplorerNode[],
+    dataTransfer: vscode.DataTransfer
+  ): void {
+    const first = source[0];
+    if (!first) return;
+    if (first.kind === "connGroup") {
+      dataTransfer.set(
+        EXPLORER_DND_MIME,
+        new vscode.DataTransferItem(JSON.stringify({ kind: "folder", folderName: first.group }))
+      );
+    } else if (first.kind === "connection") {
+      dataTransfer.set(
+        EXPLORER_DND_MIME,
+        new vscode.DataTransferItem(JSON.stringify({ kind: "conn", connId: first.conn.id }))
+      );
+    }
+  }
+
+  async handleDrop(
+    target: ExplorerNode | undefined,
+    dataTransfer: vscode.DataTransfer
+  ): Promise<void> {
+    const raw = dataTransfer.get(EXPLORER_DND_MIME)?.value;
+    if (typeof raw !== "string") return;
+    let payload: { kind: "folder"; folderName: string } | { kind: "conn"; connId: string };
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    const order: ExplorerOrder = {
+      folder_order: [...(this.explorerOrder.folder_order || [])],
+      connection_order: { ...(this.explorerOrder.connection_order || {}) },
+    };
+
+    if (payload.kind === "folder") {
+      // Only allow dropping a folder onto another folder or onto empty tree root (undefined)
+      if (target && target.kind !== "connGroup") return;
+      if (target?.kind === "connGroup" && target.group === payload.folderName) return;
+      const allFolders = Array.from(
+        new Set([
+          ...(order.folder_order || []).map((f) => f.trim()).filter(Boolean),
+          ...this.connectionsCache.map((c) => (c.group || "").trim()).filter(Boolean),
+        ])
+      );
+      const rank = new Map<string, number>();
+      order.folder_order.forEach((f, i) => rank.set(f, i));
+      const sortedFolders = allFolders.sort((a, b) => {
+        const ra = rank.has(a) ? rank.get(a)! : Number.MAX_SAFE_INTEGER;
+        const rb = rank.has(b) ? rank.get(b)! : Number.MAX_SAFE_INTEGER;
+        return ra !== rb ? ra - rb : a.localeCompare(b);
+      });
+      const list = sortedFolders.filter((f) => f !== payload.folderName);
+      if (target && target.kind === "connGroup") {
+        const idx = list.indexOf(target.group);
+        list.splice(idx >= 0 ? idx : list.length, 0, payload.folderName);
+      } else {
+        list.push(payload.folderName);
+      }
+      order.folder_order = list;
+      try {
+        await this.rpc.call("save_explorer_order", { order });
+        this.explorerOrder = order;
+      } catch (err) {
+        vscode.window.showWarningMessage(`Could not save folder order: ${String(err)}`);
+      }
+      this._onDidChangeTreeData.fire();
+      return;
+    }
+
+    if (payload.kind === "conn") {
+      const dragged = this.connectionsCache.find((c) => c.id === payload.connId);
+      if (!dragged) return;
+      const oldGroup = (dragged.group || "").trim();
+      let targetGroup = "";
+      let beforeConnId: string | null = null;
+      if (!target) {
+        targetGroup = "";
+      } else if (target.kind === "connGroup") {
+        targetGroup = target.group.trim();
+      } else if (target.kind === "connection") {
+        if (target.conn.id === dragged.id) return;
+        targetGroup = (target.conn.group || "").trim();
+        beforeConnId = target.conn.id;
+      } else {
+        return;
+      }
+
+      if (oldGroup !== targetGroup) {
+        try {
+          await this.rpc.call("save_connection", { profile: { ...dragged, group: targetGroup } });
+        } catch (err) {
+          vscode.window.showErrorMessage(`Could not move connection to folder: ${String(err)}`);
+          return;
+        }
+        order.connection_order[oldGroup] = (order.connection_order[oldGroup] || []).filter(
+          (id) => id !== dragged.id
+        );
+      }
+      const siblings = this.sortConnsInGroup(
+        this.connectionsCache.filter(
+          (c) => (c.group || "").trim() === targetGroup && c.id !== dragged.id
+        ),
+        targetGroup
+      ).map((c) => c.id);
+      if (beforeConnId) {
+        const idx = siblings.indexOf(beforeConnId);
+        siblings.splice(idx >= 0 ? idx : siblings.length, 0, dragged.id);
+      } else {
+        siblings.push(dragged.id);
+      }
+      order.connection_order[targetGroup] = siblings;
+      try {
+        await this.rpc.call("save_explorer_order", { order });
+        this.explorerOrder = order;
+      } catch (err) {
+        vscode.window.showWarningMessage(`Could not save connection order: ${String(err)}`);
+      }
+      this.refresh(false);
+    }
+  }
+
+  private sortConnsInGroup(list: ConnectionProfile[], groupKey: string): ConnectionProfile[] {
+    const ids = this.explorerOrder.connection_order?.[groupKey] || [];
+    if (ids.length === 0) return list;
+    const rank = new Map<string, number>();
+    ids.forEach((id, i) => rank.set(id, i));
+    return [...list].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id)! : Number.MAX_SAFE_INTEGER;
+      const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER;
+      return ra !== rb ? ra - rb : 0;
+    });
+  }
 
   refresh(clearCaches = true): void {
     if (clearCaches) {
@@ -221,8 +365,17 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
     try {
       if (!node) {
         this.connectionsCache = await this.rpc.call<ConnectionProfile[]>("get_connections");
+        this.explorerOrder = await this.rpc
+          .call<ExplorerOrder>("get_explorer_order")
+          .catch(() => ({ folder_order: [], connection_order: {} }));
         const grouped = new Map<string, ConnectionProfile[]>();
         const ungrouped: ConnectionProfile[] = [];
+        for (const f of this.explorerOrder.folder_order || []) {
+          const cleanF = (f || "").trim();
+          if (cleanF && !grouped.has(cleanF)) {
+            grouped.set(cleanF, []);
+          }
+        }
         for (const c of this.connectionsCache) {
           const g = (c.group || "").trim();
           if (g) {
@@ -233,11 +386,22 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
             ungrouped.push(c);
           }
         }
+        const rank = new Map<string, number>();
+        (this.explorerOrder.folder_order || []).forEach((f, idx) => rank.set(f, idx));
+        const sortedGroups = Array.from(grouped.keys()).sort((a, b) => {
+          const ra = rank.has(a) ? rank.get(a)! : Number.MAX_SAFE_INTEGER;
+          const rb = rank.has(b) ? rank.get(b)! : Number.MAX_SAFE_INTEGER;
+          return ra !== rb ? ra - rb : a.localeCompare(b);
+        });
         const roots: ExplorerNode[] = [];
-        for (const g of Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b))) {
-          roots.push({ kind: "connGroup", group: g, conns: grouped.get(g)! });
+        for (const g of sortedGroups) {
+          roots.push({
+            kind: "connGroup",
+            group: g,
+            conns: this.sortConnsInGroup(grouped.get(g)!, g),
+          });
         }
-        for (const conn of ungrouped) {
+        for (const conn of this.sortConnsInGroup(ungrouped, "")) {
           roots.push({ kind: "connection", conn });
         }
         return roots;
@@ -397,9 +561,35 @@ export class StreamlineExplorerProvider implements vscode.TreeDataProvider<Explo
         }));
       }
     } catch (err) {
-      vscode.window.showErrorMessage(
-        `Streamline Explorer: ${err instanceof Error ? err.message : String(err)}`
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isAuthErr =
+        /sso token|sso session|aws sso login|token expired|expired token|expiredtoken|token has expired|has been expired|requestexpired|missing or expired|unauthorized|http 401|invalid_grant|invalid_token|interaction_required|login_required|aadsts|re-authenticate|sign in again|session expired|390114/i.test(
+          errMsg
+        );
+      const errConn =
+        node && "conn" in node ? (node as { conn: ConnectionProfile }).conn : null;
+      if (isAuthErr && errConn) {
+        void vscode.window
+          .showErrorMessage(`Streamline Explorer: ${errMsg}`, `Sign In to ${errConn.name} & Retry`)
+          .then(async (choice) => {
+            if (!choice) return;
+            try {
+              const msg = await vscode.window.withProgress(
+                {
+                  location: vscode.ProgressLocation.Notification,
+                  title: `Signing in to ${errConn.name}...`,
+                },
+                () => this.rpc.call<string>("reauthenticate_connection", { profile: errConn })
+              );
+              vscode.window.showInformationMessage(msg);
+              this.refresh(true);
+            } catch (reErr) {
+              vscode.window.showErrorMessage(`Sign-in failed: ${String(reErr)}`);
+            }
+          });
+      } else {
+        vscode.window.showErrorMessage(`Streamline Explorer: ${errMsg}`);
+      }
     }
     return [];
   }

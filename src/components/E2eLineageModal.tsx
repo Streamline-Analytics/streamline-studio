@@ -25,8 +25,11 @@ import {
   LayoutGrid,
   Pencil,
   Trash2,
+  LogIn,
+  Columns3,
+  Sparkles,
 } from "lucide-react";
-import { ConnectionProfile, E2eLineageGraph, E2eLineageNode, ReportPageLayout, ReportVisualWireframeItem } from "../types";
+import { ColumnLineageEdge, ConnectionProfile, E2eLineageGraph, E2eLineageNode, ReportPageLayout, ReportVisualWireframeItem } from "../types";
 import { useResizableModal } from "../hooks/useResizableModal";
 import { useCanvasPanZoom } from "../hooks/useCanvasPanZoom";
 
@@ -44,6 +47,7 @@ interface Props {
   initialSqlDatabase?: string;
   initialTmdlPath?: string | null;
   initialFocusNode?: string | null;
+  initialAutoAttachSql?: boolean;
   onOpenCode?: (
     code: string,
     title: string,
@@ -229,6 +233,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   initialSqlDatabase = "",
   initialTmdlPath = null,
   initialFocusNode = null,
+  initialAutoAttachSql = false,
   onOpenCode,
   onEditMeasure,
   onToast,
@@ -271,8 +276,14 @@ export const E2eLineageModal: React.FC<Props> = ({
   const [tmdlPath, setTmdlPath] = useState<string | null>(initialTmdlPath);
   const [reportPath, setReportPath] = useState<string | null>(null);
   const [repoPath, setRepoPath] = useState<string | null>(null);
-  const [includeLiveReports, setIncludeLiveReports] = useState<boolean>(false);
-  const [includeUpstreamCode, setIncludeUpstreamCode] = useState<boolean>(false);
+  const [includeLiveReports, setIncludeLiveReports] = useState<boolean>(!!initialAutoAttachSql);
+  const [includeUpstreamCode, setIncludeUpstreamCode] = useState<boolean>(!!initialAutoAttachSql);
+  const [autoAttachSql, setAutoAttachSql] = useState<boolean>(!!initialAutoAttachSql);
+  const [reauthBusyId, setReauthBusyId] = useState<string | null>(null);
+  const [columnSpotlightSeed, setColumnSpotlightSeed] = useState<{
+    nodeId: string;
+    columnName: string;
+  } | null>(null);
   const [collapsedStages, setCollapsedStages] = useState<Set<string>>(() => new Set());
   const [showUnusedAudit, setShowUnusedAudit] = useState<boolean>(false);
   const [unusedFilter, setUnusedFilter] = useState<string>("");
@@ -516,6 +527,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     overridePbiDb?: string;
     overrideLiveReports?: boolean;
     overrideUpstreamCode?: boolean;
+    overrideAutoAttachSql?: boolean;
     forceRefreshCache?: boolean;
   }) => {
     const effTmdl = opts && "overrideTmdl" in opts ? opts.overrideTmdl : tmdlPath;
@@ -527,6 +539,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     const effPbiDb = opts && "overridePbiDb" in opts ? opts.overridePbiDb ?? "" : pbiDb;
     const effLiveReports = opts && "overrideLiveReports" in opts ? !!opts.overrideLiveReports : includeLiveReports;
     const effUpstreamCode = opts && "overrideUpstreamCode" in opts ? !!opts.overrideUpstreamCode : includeUpstreamCode;
+    const effAutoAttachSql = opts && "overrideAutoAttachSql" in opts ? !!opts.overrideAutoAttachSql : autoAttachSql;
     const effMultiPbi =
       !effTmdl && !(opts && "overridePbiConn" in opts) && isMultiPbiWs
         ? selectedPbiGroupConns
@@ -557,9 +570,11 @@ export const E2eLineageModal: React.FC<Props> = ({
         includeUpstreamCode: effUpstreamCode,
         forceRefreshCache: !!opts?.forceRefreshCache,
         repoPath: effRepo || null,
+        autoAttachSql: effAutoAttachSql,
       });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setGraph(g);
+      setColumnSpotlightSeed(null);
       setOutOfFocusVisual(null);
       setHasPendingChanges(false);
       if (!effFocus.trim()) {
@@ -575,6 +590,36 @@ export const E2eLineageModal: React.FC<Props> = ({
       if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
     }
   };
+
+  const handleReauthAndRetry = async (conn: ConnectionProfile) => {
+    setReauthBusyId(conn.id);
+    onToast(`Signing in to ${conn.name}...`);
+    try {
+      const msg = await invoke<string>("reauthenticate_connection", { profile: conn });
+      if (!mountedRef.current) return;
+      onToast(msg);
+      await runTrace({ forceRefreshCache: true });
+    } catch (e) {
+      if (mountedRef.current) onToast(`Sign-in failed: ${String(e)}`);
+    } finally {
+      if (mountedRef.current) setReauthBusyId(null);
+    }
+  };
+
+  // Auto-run immediately when opened via One-Click "Trace Model End-to-End (Auto-Attach SQL)"
+  const autoRanRef = useRef(false);
+  useEffect(() => {
+    if (initialAutoAttachSql && !autoRanRef.current && initialPbiProfile) {
+      autoRanRef.current = true;
+      void runTrace({
+        overridePbiConn: initialPbiProfile,
+        overridePbiDb: initialPbiDatabase || initialPbiProfile.database || "",
+        overrideLiveReports: true,
+        overrideUpstreamCode: true,
+        overrideAutoAttachSql: true,
+      });
+    }
+  }, [initialAutoAttachSql]);
 
   const handleAddSqlSource = (explicitDb?: string) => {
     if (!draftSqlConn) return;
@@ -1235,7 +1280,7 @@ export const E2eLineageModal: React.FC<Props> = ({
           qDown.push(nxt);
         }
       }
-      if (curStage === "report_visual") {
+      if (curStage === "report_visual" && focusObj.stage !== "report_visual") {
         const pg = visParentPage.get(cur);
         if (pg && pg !== selectedNodeId) downstream.add(pg);
       }
@@ -1244,6 +1289,115 @@ export const E2eLineageModal: React.FC<Props> = ({
     const touched = new Set<string>([selectedNodeId, ...upstream, ...downstream, ...fkNeighbors]);
     return { active: true, upstream, downstream, touched };
   }, [graph, selectedNodeId]);
+
+  // Pre-indexed O(1) column-lineage adjacency maps for instant O(V+E) Column Spotlight (M02)
+  const colAdjacency = useMemo(() => {
+    const incoming = new Map<string, { ce: ColumnLineageEdge; idx: number }[]>();
+    const outgoing = new Map<string, { ce: ColumnLineageEdge; idx: number }[]>();
+    const counts = new Map<string, number>();
+    const allColEdges = graph?.column_lineage ?? [];
+    for (let idx = 0; idx < allColEdges.length; idx++) {
+      const ce = allColEdges[idx];
+      const fk = `${ce.from_node_id}::${ce.from_column.toLowerCase()}`;
+      const tk = `${ce.to_node_id}::${ce.to_column.toLowerCase()}`;
+      const outArr = outgoing.get(fk);
+      if (outArr) outArr.push({ ce, idx });
+      else outgoing.set(fk, [{ ce, idx }]);
+      const inArr = incoming.get(tk);
+      if (inArr) inArr.push({ ce, idx });
+      else incoming.set(tk, [{ ce, idx }]);
+      counts.set(fk, (counts.get(fk) ?? 0) + 1);
+      counts.set(tk, (counts.get(tk) ?? 0) + 1);
+    }
+    return { incoming, outgoing, counts };
+  }, [graph?.column_lineage]);
+
+  // v1.1.0 Column-Level End-to-End Lineage Spotlight BFS (SQL Table -> SQL View -> Model Column -> DAX Measure -> Report Visual)
+  const columnSpotlight = useMemo(() => {
+    const empty = {
+      active: false,
+      touchedNodes: new Set<string>(),
+      litPairs: new Set<string>(),
+      matchedColsByNode: new Map<string, Set<string>>(),
+      chain: [] as ColumnLineageEdge[],
+    };
+    if (!graph || !columnSpotlightSeed) return empty;
+    const seedNode = columnSpotlightSeed.nodeId;
+    const seedCol = columnSpotlightSeed.columnName;
+    const seedLow = seedCol.toLowerCase();
+    const touchedNodes = new Set<string>([seedNode]);
+    const litPairs = new Set<string>();
+    const matchedColsByNode = new Map<string, Set<string>>([[seedNode, new Set([seedCol])]]);
+    const chain: ColumnLineageEdge[] = [];
+    const seenEdgeIdx = new Set<number>();
+
+    const startKey = `${seedNode}::${seedLow}`;
+    const qUp: string[] = [startKey];
+    const seenUp = new Set<string>([startKey]);
+    for (let head = 0; head < qUp.length; head++) {
+      const curKey = qUp[head];
+      for (const { ce, idx } of colAdjacency.incoming.get(curKey) ?? []) {
+        if (!seenEdgeIdx.has(idx)) {
+          seenEdgeIdx.add(idx);
+          chain.push(ce);
+        }
+        touchedNodes.add(ce.from_node_id);
+        litPairs.add(`${ce.from_node_id}->${ce.to_node_id}`);
+        const s = matchedColsByNode.get(ce.from_node_id) ?? new Set<string>();
+        s.add(ce.from_column);
+        matchedColsByNode.set(ce.from_node_id, s);
+        const k = `${ce.from_node_id}::${ce.from_column.toLowerCase()}`;
+        if (!seenUp.has(k)) {
+          seenUp.add(k);
+          qUp.push(k);
+        }
+      }
+    }
+
+    const qDown: string[] = [startKey];
+    const seenDown = new Set<string>([startKey]);
+    for (let head = 0; head < qDown.length; head++) {
+      const curKey = qDown[head];
+      for (const { ce, idx } of colAdjacency.outgoing.get(curKey) ?? []) {
+        if (!seenEdgeIdx.has(idx)) {
+          seenEdgeIdx.add(idx);
+          chain.push(ce);
+        }
+        touchedNodes.add(ce.to_node_id);
+        litPairs.add(`${ce.from_node_id}->${ce.to_node_id}`);
+        const s = matchedColsByNode.get(ce.to_node_id) ?? new Set<string>();
+        s.add(ce.to_column);
+        matchedColsByNode.set(ce.to_node_id, s);
+        const k = `${ce.to_node_id}::${ce.to_column.toLowerCase()}`;
+        if (!seenDown.has(k)) {
+          seenDown.add(k);
+          qDown.push(k);
+        }
+      }
+    }
+
+    // Also light parent Report Page of any matched Report Visual so Page -> Visual connects visually!
+    const visParentPage = new Map<string, string>();
+    for (const e of graph.edges) {
+      if (e.edge_type === "page_contains") visParentPage.set(e.to_id, e.from_id);
+    }
+    for (const nid of Array.from(touchedNodes)) {
+      const pg = visParentPage.get(nid);
+      if (pg) {
+        touchedNodes.add(pg);
+        litPairs.add(`${pg}->${nid}`);
+        for (const ce of chain) {
+          if (ce.to_node_id === nid) {
+            litPairs.add(`${ce.from_node_id}->${pg}`);
+          }
+        }
+      }
+    }
+
+    return { active: true, touchedNodes, litPairs, matchedColsByNode, chain };
+  }, [graph, columnSpotlightSeed, colAdjacency]);
+
+  const colEdgeCountForNodeCol = colAdjacency.counts;
 
   const relevantReportPages = useMemo<ReportPageLayout[]>(() => {
     const pages = graph?.report_pages ?? [];
@@ -1303,6 +1457,9 @@ export const E2eLineageModal: React.FC<Props> = ({
   }, [layout.nodes, viewport, selectedNodeId]);
 
   const isEdgeLit = (fromId: string, toId: string, edgeType: string): boolean => {
+    if (columnSpotlight.active) {
+      return columnSpotlight.litPairs.has(`${fromId}->${toId}`);
+    }
     if (!spotlight.active || !selectedNodeId) return true;
     if (edgeType === "sql_fk") {
       return fromId === selectedNodeId || toId === selectedNodeId;
@@ -1442,7 +1599,20 @@ export const E2eLineageModal: React.FC<Props> = ({
             (s) => (s.database || s.profile.database || s.profile.name || "").toLowerCase() === dbHint.toLowerCase()
           )
         : sqlSources[0];
-      const targetConn = matchedSrc?.profile ?? null;
+      let targetConn: ConnectionProfile | null = matchedSrc?.profile ?? null;
+      if (!targetConn && (sqlSources.length === 0 || (graph?.auto_attached_sql_sources?.length ?? 0) > 0)) {
+        const engHint = (node.engine || "").toLowerCase();
+        targetConn =
+          sqlConns.find(
+            (c) =>
+              dbHint &&
+              (c.database || "").toLowerCase() === dbHint.toLowerCase() &&
+              (!engHint || c.engine.toLowerCase() === engHint)
+          ) ??
+          sqlConns.find((c) => dbHint && (c.database || "").toLowerCase() === dbHint.toLowerCase()) ??
+          sqlConns.find((c) => engHint && c.engine.toLowerCase() === engHint) ??
+          null;
+      }
       const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
       const cleanName = node.label.trim();
       const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
@@ -2184,6 +2354,20 @@ export const E2eLineageModal: React.FC<Props> = ({
               </span>
               <label
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", color: "var(--text-primary)" }}
+                title="Automatically resolve & attach saved SQL connections referenced by Semantic Model partitions"
+              >
+                <input
+                  type="checkbox"
+                  checked={autoAttachSql}
+                  onChange={(e) => {
+                    setAutoAttachSql(e.target.checked);
+                    if (graph) setHasPendingChanges(true);
+                  }}
+                />
+                <span>Auto-Attach SQL</span>
+              </label>
+              <label
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", color: "var(--text-primary)" }}
                 title="Discover live Power BI / Fabric Service reports bound to traced models (Fabric getDefinition PBIR + in-memory .pbix fallback, cached 10m)"
               >
                 <input
@@ -2252,6 +2436,25 @@ export const E2eLineageModal: React.FC<Props> = ({
                   >
                     <X size={10} />
                   </button>
+                </span>
+              )}
+              {graph?.auto_attached_sql_sources && graph.auto_attached_sql_sources.length > 0 && (
+                <span
+                  className="badge"
+                  style={{ color: "var(--accent-sql)", borderColor: "var(--accent-sql)", fontSize: 10.5 }}
+                  title={`Auto-attached from Semantic Model partitions: ${graph.auto_attached_sql_sources.join(", ")}`}
+                >
+                  Auto-SQL: {graph.auto_attached_sql_sources.slice(0, 2).join(", ")}
+                  {graph.auto_attached_sql_sources.length > 2 ? ` +${graph.auto_attached_sql_sources.length - 2}` : ""}
+                </span>
+              )}
+              {graph?.runtime_lineage_sources && graph.runtime_lineage_sources.length > 0 && (
+                <span
+                  className="badge"
+                  style={{ color: "#0891b2", borderColor: "#0891b2", fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  title={`Runtime catalog lineage merged from: ${graph.runtime_lineage_sources.join(", ")}`}
+                >
+                  <Sparkles size={10} /> Runtime: {graph.runtime_lineage_sources.join(" · ")}
                 </span>
               )}
               {graph?.unused_audit && (
@@ -2374,7 +2577,30 @@ export const E2eLineageModal: React.FC<Props> = ({
                   </span>
                 </>
               )}
-              {spotlight.active && selectedNode && (
+              {columnSpotlight.active && columnSpotlightSeed && (
+                <>
+                  <span style={{ color: "var(--border-strong)" }}>|</span>
+                  <span
+                    style={{
+                      color: "#0891b2",
+                      fontWeight: 700,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Columns3 size={12} /> Column: {columnSpotlightSeed.columnName} ({columnSpotlight.chain.length} link{columnSpotlight.chain.length === 1 ? "" : "s"})
+                  </span>
+                  <button
+                    className="btn"
+                    style={{ height: 20, fontSize: 10.5, padding: "0 7px", borderColor: "#0891b2", color: "#0891b2" }}
+                    onClick={() => setColumnSpotlightSeed(null)}
+                  >
+                    Clear Column
+                  </button>
+                </>
+              )}
+              {spotlight.active && selectedNode && !columnSpotlight.active && (
                 <>
                   <span style={{ color: "var(--border-strong)" }}>|</span>
                   <span style={{ color: "var(--accent-sql)", fontWeight: 600 }}>
@@ -2404,15 +2630,90 @@ export const E2eLineageModal: React.FC<Props> = ({
             </div>
           )}
 
-          {graph && graph.warnings.length > 0 && (
-            <div style={{ padding: "7px 12px", borderRadius: 7, background: "rgba(245, 158, 11, 0.10)", border: "1px solid var(--accent-warn)", color: "var(--accent-warn)", fontSize: 11.5 }}>
-              {graph.warnings.join(" · ")}
+          {graph && (graph.warnings.length > 0 || (graph.auth_expired_connections && graph.auth_expired_connections.length > 0)) && (
+            <div
+              style={{
+                padding: "7px 12px",
+                borderRadius: 7,
+                background: "rgba(245, 158, 11, 0.10)",
+                border: "1px solid var(--accent-warn)",
+                color: "var(--accent-warn)",
+                fontSize: 11.5,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              {graph.warnings.length > 0 && <div>{graph.warnings.join(" · ")}</div>}
+              {graph.auth_expired_connections && graph.auth_expired_connections.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  {graph.auth_expired_connections.map((hint, i) => {
+                    const matchedConn =
+                      allConnections.find((c) => c.id === hint.conn_id) ??
+                      allConnections.find((c) => c.name === hint.conn_name) ??
+                      null;
+                    if (!matchedConn) return null;
+                    const busy = reauthBusyId === matchedConn.id;
+                    return (
+                      <button
+                        key={`${hint.conn_id}-${i}`}
+                        type="button"
+                        className="btn"
+                        disabled={!!reauthBusyId || loading}
+                        style={{
+                          height: 24,
+                          fontSize: 11,
+                          padding: "0 9px",
+                          borderColor: "var(--accent-warn)",
+                          color: "var(--text-primary)",
+                          background: "var(--bg-surface)",
+                        }}
+                        onClick={() => void handleReauthAndRetry(matchedConn)}
+                        title={hint.message}
+                      >
+                        <LogIn size={11} /> {busy ? `Signing in to ${matchedConn.name}...` : `Sign In to ${matchedConn.name} & Retry`}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
           {error && (
-            <div style={{ padding: "10px 12px", borderRadius: 8, background: "rgba(248, 113, 113, 0.12)", border: "1px solid var(--accent-red)", color: "var(--accent-red)", fontSize: 12.5 }}>
-              {error}
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "rgba(248, 113, 113, 0.12)",
+                border: "1px solid var(--accent-red)",
+                color: "var(--accent-red)",
+                fontSize: 12.5,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <span>{error}</span>
+              {/sso token|sso session|aws sso login|token expired|expired token|expiredtoken|token has expired|has been expired|requestexpired|missing or expired|unauthorized|http 401|invalid_grant|invalid_token|interaction_required|login_required|aadsts|session expired|390114/i.test(
+                error
+              ) &&
+                (selectedPbiConn || selectedPbiGroupConns[0] || sqlSources[0]?.profile) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 26, fontSize: 11, borderColor: "var(--accent-warn)", color: "var(--text-primary)" }}
+                    disabled={!!reauthBusyId || loading}
+                    onClick={() => {
+                      const target = selectedPbiConn || selectedPbiGroupConns[0] || sqlSources[0]?.profile;
+                      if (target) void handleReauthAndRetry(target);
+                    }}
+                  >
+                    <LogIn size={11} /> Sign In &amp; Retry
+                  </button>
+                )}
             </div>
           )}
 
@@ -2567,6 +2868,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                   viewBox={`0 0 ${layout.width} ${layout.height}`}
                   onClick={() => {
                     if (consumeDidDrag()) return;
+                    setColumnSpotlightSeed(null);
                     setSelectedNodeId(null);
                   }}
                 >
@@ -2576,6 +2878,9 @@ export const E2eLineageModal: React.FC<Props> = ({
                     </marker>
                     <marker id="e2e-arrow-fk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-warn)" />
+                    </marker>
+                    <marker id="e2e-arrow-col" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0891b2" />
                     </marker>
                   </defs>
 
@@ -2671,19 +2976,28 @@ export const E2eLineageModal: React.FC<Props> = ({
                       const y2 = b.y + b.h / 2;
                       dPath = `M ${x1} ${y1} C ${x1 + 30} ${y1}, ${x1 + 30} ${y2}, ${x2} ${y2}`;
                     }
-                    const hi = spotlight.active && lit;
-                    const dim = spotlight.active && !lit;
+                    const hi = (columnSpotlight.active || spotlight.active) && lit;
+                    const dim = (columnSpotlight.active || spotlight.active) && !lit;
+                    const isColLit = columnSpotlight.active && lit;
                     return (
                       <g key={`${e.fromId}-${e.toId}-${e.edgeType}-${idx}`} style={{ transition: "opacity 140ms ease" }}>
                         <title>{`${a.node.label} → ${b.node.label} (${e.label || e.edgeType})`}</title>
                         <path
                           d={dPath}
                           fill="none"
-                          stroke={isFk ? "var(--accent-warn)" : "var(--accent-sql)"}
-                          strokeWidth={hi ? 2.1 : isFk ? 1.1 : 1.4}
+                          stroke={isColLit ? "#0891b2" : isFk ? "var(--accent-warn)" : "var(--accent-sql)"}
+                          strokeWidth={isColLit ? 2.6 : hi ? 2.1 : isFk ? 1.1 : 1.4}
                           strokeDasharray={isFk ? "4 3" : undefined}
                           strokeOpacity={dim ? 0.04 : hi ? 0.96 : isFk ? 0.55 : 0.72}
-                          markerEnd={dim ? undefined : isFk ? "url(#e2e-arrow-fk)" : "url(#e2e-arrow)"}
+                          markerEnd={
+                            dim
+                              ? undefined
+                              : isColLit
+                              ? "url(#e2e-arrow-col)"
+                              : isFk
+                              ? "url(#e2e-arrow-fk)"
+                              : "url(#e2e-arrow)"
+                          }
                         />
                       </g>
                     );
@@ -2693,23 +3007,38 @@ export const E2eLineageModal: React.FC<Props> = ({
                   {culledNodes.map((pn) => {
                     const isCollapsedCard = pn.collapsedCount !== undefined;
                     const isSel = !isCollapsedCard && selectedNodeId === pn.node.id;
-                    const isTouched = isCollapsedCard || !spotlight.active || spotlight.touched.has(pn.node.id);
-                    const stroke = isSel
+                    const isColHit = !isCollapsedCard && columnSpotlight.active && columnSpotlight.touchedNodes.has(pn.node.id);
+                    const matchedColList = isColHit
+                      ? Array.from(columnSpotlight.matchedColsByNode.get(pn.node.id) ?? [])
+                      : [];
+                    const isTouched =
+                      isCollapsedCard ||
+                      (columnSpotlight.active
+                        ? isColHit
+                        : !spotlight.active || spotlight.touched.has(pn.node.id));
+                    const stroke = isColHit
+                      ? "#0891b2"
+                      : isSel
                       ? "var(--accent-sql)"
                       : spotlight.active && spotlight.upstream.has(pn.node.id)
                       ? "var(--accent-green)"
                       : spotlight.active && spotlight.downstream.has(pn.node.id)
                       ? "var(--accent-red)"
                       : nodeStroke(pn.node);
-                    const badgeText = pn.node.page_visibility
-                      ? pn.node.page_visibility.toUpperCase()
-                      : pn.node.stage === "report_visual" && pn.node.is_hidden
-                      ? "HIDDEN"
-                      : pn.node.binding_roles && pn.node.binding_roles.length > 0
-                      ? pn.node.binding_roles[0].toUpperCase()
-                      : null;
+                    const badgeText =
+                      matchedColList.length > 0
+                        ? `COL: ${matchedColList.join(", ")}`
+                        : pn.node.page_visibility
+                        ? pn.node.page_visibility.toUpperCase()
+                        : pn.node.stage === "report_visual" && pn.node.is_hidden
+                        ? "HIDDEN"
+                        : pn.node.binding_roles && pn.node.binding_roles.length > 0
+                        ? pn.node.binding_roles[0].toUpperCase()
+                        : null;
                     const badgeColor =
-                      pn.node.page_visibility === "Visible"
+                      matchedColList.length > 0
+                        ? "#0891b2"
+                        : pn.node.page_visibility === "Visible"
                         ? "var(--accent-green)"
                         : pn.node.page_visibility === "Tooltip"
                         ? "#7c3aed"
@@ -2734,6 +3063,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             toggleStageCollapse(pn.node.id.replace(/^__collapsed__:/, ""));
                             return;
                           }
+                          setColumnSpotlightSeed(null);
                           setSelectedNodeId((cur) => (cur === pn.node.id ? null : pn.node.id));
                         }}
                         onDoubleClick={(ev) => {
@@ -2985,16 +3315,28 @@ export const E2eLineageModal: React.FC<Props> = ({
                             ]);
                             if (nonSqlEngines.has(eng)) return false;
                             if (/\(Cross-Workspace\)/i.test(selectedNode.subtitle || "")) return false;
-                            if (sqlSources.length === 0) return false;
+                            const hasAutoSql = (graph?.auto_attached_sql_sources?.length ?? 0) > 0;
+                            if (sqlSources.length === 0 && !hasAutoSql) return false;
                             const subAfterDot = (selectedNode.subtitle || "").includes(" · ")
                               ? selectedNode.subtitle.split(" · ").slice(1).join(" · ").trim()
                               : "";
                             const dbHint = subAfterDot.split(".")[0]?.trim() || "";
-                            if (dbHint) {
-                              return sqlSources.some(
-                                (s) =>
-                                  (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
-                                  dbHint.toLowerCase()
+                            if (sqlSources.length > 0 && dbHint) {
+                              const graphDbs = (graph?.sql_database || "")
+                                .split("→")
+                                .map((s) => s.trim().toLowerCase())
+                                .filter(Boolean);
+                              return (
+                                sqlSources.some(
+                                  (s) =>
+                                    (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
+                                    dbHint.toLowerCase()
+                                ) ||
+                                (hasAutoSql &&
+                                  (graphDbs.includes(dbHint.toLowerCase()) ||
+                                    sqlConns.some(
+                                      (c) => (c.database || "").toLowerCase() === dbHint.toLowerCase()
+                                    )))
                               );
                             }
                             return true;
@@ -3587,6 +3929,51 @@ export const E2eLineageModal: React.FC<Props> = ({
 
                   {selectedNode.metadata.length > 0 && effectiveInspectorTab === "details" && (
                     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                      {columnSpotlight.active && columnSpotlightSeed && (
+                        <div
+                          style={{
+                            padding: "7px 9px",
+                            borderRadius: 6,
+                            border: "1px solid #0891b2",
+                            background: "rgba(8, 145, 178, 0.08)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ fontSize: 10.5, fontWeight: 700, color: "#0891b2", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <Columns3 size={11} /> Column Trace: {columnSpotlightSeed.columnName}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ height: 18, fontSize: 10, padding: "0 5px", color: "#0891b2" }}
+                              onClick={() => setColumnSpotlightSeed(null)}
+                            >
+                              Clear
+                            </button>
+                          </div>
+                          {columnSpotlight.chain.length > 0 ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 110, overflowY: "auto", fontSize: 10.5, fontFamily: "var(--font-mono)" }}>
+                              {columnSpotlight.chain.slice(0, 18).map((ce, ci) => {
+                                const fn = graph?.nodes.find((x) => x.id === ce.from_node_id)?.label ?? ce.from_node_id;
+                                const tn = graph?.nodes.find((x) => x.id === ce.to_node_id)?.label ?? ce.to_node_id;
+                                return (
+                                  <div key={ci} style={{ color: "var(--text-primary)", wordBreak: "break-word" }}>
+                                    {fn}[<strong>{ce.from_column}</strong>] → {tn}[<strong>{ce.to_column}</strong>]{" "}
+                                    <span style={{ color: "var(--text-muted)", fontSize: 9.5 }}>({ce.transform || "direct"})</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                              No cross-layer column lineage links detected for this column in the current slice.
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {selectedNode.metadata.length >= 6 && (
                         <div style={{ position: "relative" }}>
                           <Search
@@ -3628,27 +4015,52 @@ export const E2eLineageModal: React.FC<Props> = ({
                             const sepIdx = m.indexOf(" — ");
                             const head = sepIdx >= 0 ? m.slice(0, sepIdx) : m;
                             const desc = sepIdx >= 0 ? m.slice(sepIdx + 3) : "";
-                            // Split `col_name (data_type)` cleanly into name + pill badge
-                            const typeMatch = head.match(/^(.+?)\s+\(([^()]+)\)$/);
-                            const colName = typeMatch ? typeMatch[1] : head;
-                            const colType = typeMatch ? typeMatch[2] : "";
+                            // Match trailing ` (data_type)` from the right so columns containing parens like `Revenue (AUD)` stay intact (H09)
+                            const openParen = head.endsWith(")") ? head.lastIndexOf(" (") : -1;
+                            const colName = openParen > 0 ? head.slice(0, openParen).trim() : head.trim();
+                            const colType =
+                              openParen > 0 && head.endsWith(")")
+                                ? head.slice(openParen + 2, -1).trim()
+                                : "";
+                            const cleanCol = colName.replace(/^(PK|FK)\s+/, "").trim();
+                            const isColStage =
+                              selectedNode.stage === "sql_table" ||
+                              selectedNode.stage === "sql_view" ||
+                              selectedNode.stage === "pbi_table";
+                            const linkCnt = isColStage
+                              ? colEdgeCountForNodeCol.get(`${selectedNode.id}::${cleanCol.toLowerCase()}`) ?? 0
+                              : 0;
+                            const isActiveCol =
+                              columnSpotlightSeed?.nodeId === selectedNode.id &&
+                              columnSpotlightSeed.columnName.toLowerCase() === cleanCol.toLowerCase();
                             const isLong = desc.length > 130;
                             const isExp = !!expandedColIdx[idx];
                             return (
                               <div
                                 key={idx}
-                                onClick={
-                                  isLong
-                                    ? () => setExpandedColIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                                onClick={() => {
+                                  if (isColStage && cleanCol && !cleanCol.includes(":")) {
+                                    setColumnSpotlightSeed((cur) =>
+                                      cur && cur.nodeId === selectedNode.id && cur.columnName.toLowerCase() === cleanCol.toLowerCase()
+                                        ? null
+                                        : { nodeId: selectedNode.id, columnName: cleanCol }
+                                    );
+                                  } else if (isLong) {
+                                    setExpandedColIdx((prev) => ({ ...prev, [idx]: !prev[idx] }));
+                                  }
+                                }}
+                                title={
+                                  isColStage && cleanCol && !cleanCol.includes(":")
+                                    ? `Click to highlight end-to-end column lineage for ${cleanCol}`
                                     : undefined
                                 }
                                 style={{
                                   flexShrink: 0,
                                   padding: desc ? "8px 10px" : "6px 9px",
                                   borderRadius: 6,
-                                  border: "1px solid var(--border)",
-                                  background: "var(--bg-surface)",
-                                  cursor: isLong ? "pointer" : "default",
+                                  border: isActiveCol ? "1.5px solid #0891b2" : "1px solid var(--border)",
+                                  background: isActiveCol ? "rgba(8, 145, 178, 0.12)" : "var(--bg-surface)",
+                                  cursor: isColStage || isLong ? "pointer" : "default",
                                 }}
                               >
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -3657,7 +4069,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                       fontFamily: "var(--font-mono)",
                                       fontSize: 11.5,
                                       fontWeight: 600,
-                                      color: "var(--text-primary)",
+                                      color: isActiveCol ? "#0891b2" : "var(--text-primary)",
                                       overflow: "hidden",
                                       textOverflow: "ellipsis",
                                       whiteSpace: "nowrap",
@@ -3665,22 +4077,39 @@ export const E2eLineageModal: React.FC<Props> = ({
                                   >
                                     {colName}
                                   </span>
-                                  {colType && (
-                                    <span
-                                      style={{
-                                        fontSize: 10,
-                                        fontFamily: "var(--font-mono)",
-                                        padding: "1px 6px",
-                                        borderRadius: 4,
-                                        background: "var(--bg-elevated)",
-                                        border: "1px solid var(--border)",
-                                        color: "var(--text-muted)",
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {colType}
-                                    </span>
-                                  )}
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                    {linkCnt > 0 && (
+                                      <span
+                                        style={{
+                                          fontSize: 9.5,
+                                          fontWeight: 700,
+                                          padding: "1px 5px",
+                                          borderRadius: 4,
+                                          background: isActiveCol ? "#0891b2" : "rgba(8, 145, 178, 0.12)",
+                                          color: isActiveCol ? "#fff" : "#0891b2",
+                                        }}
+                                        title={`${linkCnt} column lineage link(s) — click to spotlight`}
+                                      >
+                                        {linkCnt} link{linkCnt === 1 ? "" : "s"}
+                                      </span>
+                                    )}
+                                    {colType && (
+                                      <span
+                                        style={{
+                                          fontSize: 10,
+                                          fontFamily: "var(--font-mono)",
+                                          padding: "1px 6px",
+                                          borderRadius: 4,
+                                          background: "var(--bg-elevated)",
+                                          border: "1px solid var(--border)",
+                                          color: "var(--text-muted)",
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        {colType}
+                                      </span>
+                                    )}
+                                  </span>
                                 </div>
                                 {desc && (
                                   <>

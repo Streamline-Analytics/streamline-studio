@@ -323,6 +323,9 @@ pub enum DaxCommands {
         /// Bypass in-memory cache and re-fetch live reports & upstream code
         #[arg(long)]
         refresh_cache: bool,
+        /// Auto-attach saved SQL connections referenced by Semantic Model partitions
+        #[arg(long)]
+        auto_attach_sql: bool,
         /// Optional output path to write a Shareable Offline Interactive HTML Lineage & Audit Pack (.html)
         #[arg(long)]
         html_out: Option<PathBuf>,
@@ -1464,6 +1467,7 @@ pub async fn run_dax_cli(
             live_reports,
             upstream_code,
             refresh_cache,
+            auto_attach_sql,
             html_out,
             sql_conn,
             sql_db,
@@ -1524,6 +1528,7 @@ pub async fn run_dax_cli(
                 include_upstream_code: upstream_code,
                 force_refresh_cache: refresh_cache,
                 repo_path: repo_str,
+                auto_attach_sql,
             };
             let graph = powerbi::build_e2e_lineage_with_options(
                 &pbi_sources,
@@ -1582,6 +1587,21 @@ pub async fn run_dax_cli(
                         audit.reports_scanned
                     );
                 }
+                if !graph.auto_attached_sql_sources.is_empty() {
+                    println!("  Auto-Attach SQL: {}", graph.auto_attached_sql_sources.join(", "));
+                }
+                if !graph.runtime_lineage_sources.is_empty() {
+                    println!("  Runtime Catalog: {}", graph.runtime_lineage_sources.join(", "));
+                }
+                if !graph.column_lineage.is_empty() {
+                    println!("  Column Lineage:  {} column edge(s)", graph.column_lineage.len());
+                }
+                for h in &graph.auth_expired_connections {
+                    eprintln!(
+                        "AUTH EXPIRED: {} ({}) — re-authenticate and retry.",
+                        h.conn_name, h.auth_mode
+                    );
+                }
                 for w in &graph.warnings {
                     eprintln!("WARN: {}", w);
                 }
@@ -1626,6 +1646,7 @@ pub async fn run_dax_cli(
                 format_string,
                 display_folder,
                 is_hidden: hidden,
+                expected_revision: None,
             };
             if apply {
                 let res = powerbi::apply_measure_edit(
@@ -2023,6 +2044,7 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                     "include_live_reports": { "type": "boolean", "default": false, "description": "Discover live Power BI / Fabric Service reports bound to traced models" },
                     "include_upstream_code": { "type": "boolean", "default": false, "description": "Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 Tier 1 & Tier 2 engines" },
                     "force_refresh_cache": { "type": "boolean", "default": false },
+                    "auto_attach_sql": { "type": "boolean", "default": false, "description": "Automatically resolve & attach saved SQL connections referenced by Semantic Model partitions" },
                     "repo_path": { "type": "string", "description": "Optional local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts) to stitch upstream code" },
                     "html_out": { "type": "string", "description": "Optional output .html path to write Shareable Offline Interactive HTML Lineage Pack (requires --allow-write)" }
                 }
@@ -2670,6 +2692,7 @@ pub async fn try_handle_dax_mcp_tool(
                 include_upstream_code: args.get("include_upstream_code").and_then(|v| v.as_bool()).unwrap_or(false),
                 force_refresh_cache: args.get("force_refresh_cache").and_then(|v| v.as_bool()).unwrap_or(false),
                 repo_path: opt_str("repo_path").map(String::from),
+                auto_attach_sql: args.get("auto_attach_sql").and_then(|v| v.as_bool()).unwrap_or(false),
             };
             let graph = powerbi::build_e2e_lineage_with_options(
                 &resolved_pbi_sources,
@@ -2717,6 +2740,7 @@ pub async fn try_handle_dax_mcp_tool(
                 format_string: args.get("format_string").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 display_folder: args.get("display_folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 is_hidden: args.get("is_hidden").and_then(|v| v.as_bool()),
+                expected_revision: args.get("expected_revision").and_then(|v| v.as_str()).map(String::from),
             };
             if apply {
                 let res = powerbi::apply_measure_edit(pbi_profile.as_ref(), opt_str("model"), tmdl_p, &spec).await?;
@@ -3271,6 +3295,7 @@ pub async fn try_handle_dax_rpc(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(String::from),
+                auto_attach_sql: params.get("autoAttachSql").and_then(|v| v.as_bool()).unwrap_or(false),
             };
             let tmdl_owned = tmdl_p.map(String::from);
             let rep_owned = rep_p.map(String::from);
@@ -3332,6 +3357,44 @@ pub async fn try_handle_dax_rpc(
             .await
             .map_err(|e| format!("HTML export task failed: {}", e))??;
             Ok(json!({ "bytes": bytes }))
+        }
+        .await),
+        "dax_get_measure_details" => Some(async {
+            let tmdl_p = params
+                .get("tmdlPath")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            let table_name = params.get("tableName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let measure_name = params.get("measureName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let schema = if let Some(tp) = tmdl_p {
+                tokio::task::spawn_blocking(move || powerbi::load_tmdl(&tp).map(|(s, _)| s))
+                    .await
+                    .map_err(|e| format!("TMDL load failed: {}", e))??
+            } else {
+                let p = require_pbi(params)?;
+                let db = params
+                    .get("database")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&p.database);
+                powerbi::load_schema(&p, db).await?
+            };
+            let m_low = measure_name.to_ascii_lowercase();
+            let t_low = table_name.to_ascii_lowercase();
+            let found = schema
+                .measures
+                .iter()
+                .find(|m| {
+                    m.name.eq_ignore_ascii_case(&m_low)
+                        && (t_low.is_empty() || m.table_name.eq_ignore_ascii_case(&t_low))
+                })
+                .or_else(|| schema.measures.iter().find(|m| m.name.eq_ignore_ascii_case(&m_low)))
+                .cloned();
+            Ok(json!({
+                "found": found,
+                "measures": schema.measures,
+            }))
         }
         .await),
         "dax_preview_measure_edit" | "dax_apply_measure_edit" => Some(async {

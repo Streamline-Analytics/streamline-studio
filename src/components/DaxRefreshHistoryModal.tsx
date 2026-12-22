@@ -1,7 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertCircle, CheckCircle2, Clock, History, Play, RefreshCw, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Clock, Globe, History, Play, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, RefreshHistoryEntry } from "../types";
+import {
+  formatTimestamp,
+  getLocalTimeZoneShort,
+  getStoredTimeDisplayMode,
+  setStoredTimeDisplayMode,
+  TimeDisplayMode,
+} from "../utils/dateTime";
 
 interface Props {
   profile: ConnectionProfile;
@@ -30,6 +37,13 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
   const [confirmTrigger, setConfirmTrigger] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
+  const localTzShort = getLocalTimeZoneShort();
+  const toggleTimeMode = () => {
+    const next: TimeDisplayMode = timeMode === "local" ? "utc" : "local";
+    setTimeMode(next);
+    setStoredTimeDisplayMode(next);
+  };
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
 
@@ -129,6 +143,13 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
             <span className="badge badge-power_bi">{database || profile.database || profile.name}</span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              className="btn"
+              onClick={toggleTimeMode}
+              title={`Switch between PC local time (${localTzShort}) and UTC`}
+            >
+              <Globe size={12} /> {timeMode === "local" ? `Local (${localTzShort})` : "UTC"}
+            </button>
             <button className="btn" onClick={() => void loadHistory()} disabled={loading}>
               <RefreshCw size={12} className={loading ? "spin" : ""} /> Reload
             </button>
@@ -190,15 +211,17 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
               No refresh history entries returned for this semantic model.
             </div>
           ) : (
-            <div style={{ border: "1px solid var(--border)", borderRadius: 8, overflow: "hidden" }}>
+            <div style={{ border: "1px solid var(--border)", borderRadius: 8, overflowX: "auto", flexShrink: 0 }}>
               <table className="data-grid data-grid-wrap-cells" style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                 <thead>
                   <tr style={{ background: "var(--bg-elevated)" }}>
-                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)" }}>Status</th>
-                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)" }}>Type</th>
-                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)" }}>Start Time (UTC)</th>
-                    <th style={{ textAlign: "right", padding: "8px 10px", borderBottom: "1px solid var(--border)" }}>Duration</th>
-                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)" }}>Request ID / Error</th>
+                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>Status</th>
+                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>Type</th>
+                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>
+                      Start Time ({timeMode === "local" ? localTzShort : "UTC"})
+                    </th>
+                    <th style={{ textAlign: "right", padding: "8px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>Duration</th>
+                    <th style={{ textAlign: "left", padding: "8px 10px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>Request ID / Error</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -241,9 +264,21 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                               {item.status === "Unknown" ? "In Progress" : item.status}
                             </span>
                           </td>
-                          <td style={{ padding: "8px 10px", color: "var(--text-secondary)" }}>{item.refresh_type}</td>
-                          <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{item.start_time || "—"}</td>
-                          <td style={{ padding: "8px 10px", textAlign: "right", fontFamily: "var(--font-mono)" }}>
+                          <td style={{ padding: "8px 10px", color: "var(--text-secondary)", whiteSpace: "nowrap", wordBreak: "normal" }}>
+                            {item.refresh_type}
+                          </td>
+                          {(() => {
+                            const ts = formatTimestamp(item.start_time, timeMode);
+                            return (
+                              <td
+                                style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontSize: 11.5, whiteSpace: "nowrap", wordBreak: "normal" }}
+                                title={ts.tooltip}
+                              >
+                                {ts.display}
+                              </td>
+                            );
+                          })()}
+                          <td style={{ padding: "8px 10px", textAlign: "right", fontFamily: "var(--font-mono)", whiteSpace: "nowrap", wordBreak: "normal" }}>
                             {fmtDuration(item.duration_secs)}
                           </td>
                           <td style={{ padding: "8px 10px" }}>

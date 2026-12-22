@@ -8,7 +8,7 @@
 //! - Universal Local Repo Folder attach (`.ipynb`, `.py`, `.sql`, `pipeline-content.json`) working with ANY of the 13 engines!
 
 use crate::e2e_lineage::extract_qualified_sql_table_refs;
-use crate::models::{ExternalUpstreamEdge, ExternalUpstreamNode};
+use crate::models::{ExternalColumnLineageEdge, ExternalUpstreamEdge, ExternalUpstreamNode};
 use crate::safety::validate_repo_input_path;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -232,7 +232,11 @@ pub fn extract_fabric_py_meta_and_sql(py_src: &str) -> (Option<String>, Vec<Stri
 fn parse_onelake_table_path(path: &str) -> Option<(String, String, String)> {
     let t = path.trim();
     let low = t.to_ascii_lowercase();
-    if low.starts_with("abfss://") || low.starts_with("wasbs://") {
+    if low.starts_with("abfss://")
+        || low.starts_with("wasbs://")
+        || low.contains(".lakehouse/tables/")
+        || low.contains(".warehouse/tables/")
+    {
         let idx = low.find("/tables/")?;
         let prefix = &t[..idx];
         let lh_db = prefix
@@ -818,6 +822,129 @@ fn expand_python_string_vars(code: &str) -> String {
     out
 }
 
+/// Extract `(database, schema, table)` reads and writes from AWS Glue DynamicFrame / Sink APIs:
+/// - `create_dynamic_frame.from_catalog(database="...", table_name="...")`
+/// - `create_dynamic_frame_from_catalog(database="...", table_name="...")`
+/// - `write_dynamic_frame.from_catalog(..., database="...", table_name="...")`
+/// - `write_dynamic_frame_from_catalog(..., database="...", table_name="...")`
+/// - `setCatalogInfo(catalogDatabase="...", catalogTableName="...")`
+fn extract_glue_catalog_calls(
+    code: &str,
+) -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+
+    let extract_kw_str = |body: &str, key: &str| -> Option<String> {
+        let mut off = 0usize;
+        while let Some(pos) = body[off..].find(key) {
+            let abs = off + pos;
+            let prev_ok = abs == 0
+                || !body.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    && body.as_bytes()[abs - 1] != b'_';
+            let after = &body[abs + key.len()..];
+            let trimmed = after.trim_start();
+            if prev_ok && trimmed.starts_with('=') && !trimmed.starts_with("==") {
+                let val_part = trimmed[1..].trim_start();
+                let quote = val_part.as_bytes().first().copied();
+                if quote == Some(b'"') || quote == Some(b'\'') {
+                    let qch = quote.unwrap() as char;
+                    let rest = &val_part[1..];
+                    if let Some(end_q) = rest.find(qch) {
+                        let s = rest[..end_q].trim();
+                        if !s.is_empty() && !s.contains('{') && !s.contains('$') {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+            }
+            off = abs + key.len();
+        }
+        None
+    };
+
+    let scan_calls = |pattern: &str| -> Vec<String> {
+        let mut bodies = Vec::new();
+        let bytes = code.as_bytes();
+        let mut off = 0usize;
+        while let Some(pos) = code[off..].find(pattern) {
+            let start = off + pos + pattern.len();
+            let mut depth = 1i32;
+            let mut in_q: Option<u8> = None;
+            let mut i = start;
+            while i < bytes.len() && i < start + 1500 {
+                let b = bytes[i];
+                if let Some(q) = in_q {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_q = None;
+                    }
+                } else if b == b'#' {
+                    // Skip Python inline comments so ')' inside a comment never truncates the call body
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                } else if b == b'"' || b == b'\'' {
+                    in_q = Some(b);
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        bodies.push(code[start..i].to_string());
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            off = start;
+        }
+        bodies
+    };
+
+    for pat in [
+        "create_dynamic_frame.from_catalog(",
+        "create_dynamic_frame_from_catalog(",
+    ] {
+        for body in scan_calls(pat) {
+            let db = extract_kw_str(&body, "database").unwrap_or_default();
+            if let Some(tbl) = extract_kw_str(&body, "table_name") {
+                if let Some((edb, sch, etbl)) = split_table_identifier(&tbl) {
+                    reads.push((if db.is_empty() { edb } else { db }, sch, etbl));
+                }
+            }
+        }
+    }
+
+    for pat in [
+        "write_dynamic_frame.from_catalog(",
+        "write_dynamic_frame_from_catalog(",
+    ] {
+        for body in scan_calls(pat) {
+            let db = extract_kw_str(&body, "database").unwrap_or_default();
+            if let Some(tbl) = extract_kw_str(&body, "table_name") {
+                if let Some((edb, sch, etbl)) = split_table_identifier(&tbl) {
+                    writes.push((if db.is_empty() { edb } else { db }, sch, etbl));
+                }
+            }
+        }
+    }
+
+    for body in scan_calls("setCatalogInfo(") {
+        let db = extract_kw_str(&body, "catalogDatabase").unwrap_or_default();
+        if let Some(tbl) = extract_kw_str(&body, "catalogTableName") {
+            if let Some((edb, sch, etbl)) = split_table_identifier(&tbl) {
+                writes.push((if db.is_empty() { edb } else { db }, sch, etbl));
+            }
+        }
+    }
+
+    (reads, writes)
+}
+
 /// Returns `true` for shared ETL telemetry / logging / watermark tables (e.g. `run_log`, `etl_log`,
 /// `pipeline_log`, `audit_log`, `watermark`) which EVERY notebook writes to and would otherwise act
 /// as false super-hubs cross-linking unrelated business notebooks together in E2E lineage!
@@ -963,13 +1090,19 @@ pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> 
     // 1. Parse explicit write calls: `.saveAsTable("...")`, `.insertInto("...")`, `.toTable("...")`,
     //    `@dlt.table(name="...")`, `DeltaTable.forName(spark, "...")`, `create_dynamic_frame_from_catalog`,
     //    PLUS any custom SQL/Delta write helper function defined in this notebook (e.g. `_sql_overwrite`, `_sql_merge`)!
+    let (glue_reads, glue_writes) = extract_glue_catalog_calls(code);
+    for (db, sch, tbl) in glue_reads {
+        push_read(db, sch, tbl);
+    }
+    for (db, sch, tbl) in glue_writes {
+        push_write(db, sch, tbl);
+    }
     let mut write_calls: Vec<String> = vec![
         "saveAsTable(".to_string(),
         "insertInto(".to_string(),
         "toTable(".to_string(),
         "DeltaTable.forName(".to_string(),
         "dlt.table(".to_string(),
-        "write_dynamic_frame.from_catalog(".to_string(),
     ];
     for helper in detect_python_write_helpers(code) {
         write_calls.push(format!("{}(", helper));
@@ -1010,7 +1143,6 @@ pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> 
         ").table(",
         "dlt.read(",
         "dlt.read_stream(",
-        "from_catalog(",
     ] {
         for arg in extract_call_string_args(code, call) {
             if let Some((db, sch, tbl)) = split_table_identifier(&arg) {
@@ -1701,11 +1833,361 @@ pub fn materialize_code_lineage(
     (nodes, edges)
 }
 
+/// Parse a compiled dbt `target/manifest.json` (v4–v12) into exact compiled lineage nodes & edges,
+/// resolving every Jinja macro, dynamic loop, `ref()`, and `source()` with 100% precision.
+pub fn parse_dbt_manifest_json(
+    json_text: &str,
+) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<ExternalColumnLineageEdge>) {
+    let mut nodes: Vec<ExternalUpstreamNode> = Vec::new();
+    let mut edges: Vec<ExternalUpstreamEdge> = Vec::new();
+    let col_edges: Vec<ExternalColumnLineageEdge> = Vec::new();
+
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return (nodes, edges, col_edges);
+    };
+    let manifest_nodes = root.get("nodes").and_then(|v| v.as_object());
+    let manifest_sources = root.get("sources").and_then(|v| v.as_object());
+    if manifest_nodes.is_none() && manifest_sources.is_none() {
+        return (nodes, edges, col_edges);
+    }
+
+    // Map dbt unique_id -> (database, schema, table_name, is_source, source_name)
+    let mut id_to_table: std::collections::HashMap<String, (String, String, String, bool, String)> =
+        std::collections::HashMap::new();
+
+    if let Some(srcs) = manifest_sources {
+        for (uid, sv) in srcs {
+            let db = sv.get("database").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let sch = sv.get("schema").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let tbl = sv
+                .get("identifier")
+                .or_else(|| sv.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let src_name = sv.get("source_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if !tbl.is_empty() {
+                id_to_table.insert(uid.clone(), (db, sch, tbl, true, src_name));
+            }
+        }
+    }
+
+    if let Some(mnodes) = manifest_nodes {
+        let model_entries: Vec<(&String, &serde_json::Value)> = mnodes
+            .iter()
+            .filter(|(_, nv)| {
+                let rtype = nv.get("resource_type").and_then(|v| v.as_str()).unwrap_or("");
+                matches!(rtype, "model" | "seed" | "snapshot")
+            })
+            .take(1500)
+            .collect();
+        for (uid, nv) in &model_entries {
+            let db = nv.get("database").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let sch = nv.get("schema").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let tbl = nv
+                .get("alias")
+                .or_else(|| nv.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !tbl.is_empty() {
+                id_to_table.insert((*uid).clone(), (db, sch, tbl, false, String::new()));
+            }
+        }
+
+        let mut seen_src_nodes: HashSet<String> = HashSet::new();
+        for (uid, nv) in &model_entries {
+            let rtype = nv.get("resource_type").and_then(|v| v.as_str()).unwrap_or("");
+            let name = nv.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let Some((tdb, tsch, ttbl, _, _)) = id_to_table.get(uid.as_str()).cloned() else {
+                continue;
+            };
+            let mat = nv
+                .pointer("/config/materialized")
+                .and_then(|v| v.as_str())
+                .unwrap_or(rtype);
+            let rel_path = nv
+                .get("original_file_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name);
+            let desc = nv
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sql_code = nv
+                .get("compiled_code")
+                .or_else(|| nv.get("compiled_sql"))
+                .or_else(|| nv.get("raw_code"))
+                .or_else(|| nv.get("raw_sql"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(8000)
+                .collect::<String>();
+
+            let code_nid = format!("code:dbt_manifest:{}", slug_id(uid));
+            nodes.push(ExternalUpstreamNode {
+                id: code_nid.clone(),
+                stage: "upstream_code".to_string(),
+                label: name.to_string(),
+                subtitle: format!("DBT {} · {}", mat.to_uppercase(), rel_path),
+                engine: "dbt".to_string(),
+                detail_code: sql_code,
+                description: desc,
+                metadata: vec![
+                    "Verified via Runtime Catalog (dbt manifest.json)".to_string(),
+                    format!("Materialized: {}", mat),
+                    format!("Target: {}{}{}", if tdb.is_empty() { String::new() } else { format!("{}.", tdb) }, if tsch.is_empty() { String::new() } else { format!("{}.", tsch) }, ttbl),
+                ],
+            });
+
+            // Writes target table/view
+            edges.push(ExternalUpstreamEdge {
+                from_id: code_nid.clone(),
+                to_id: String::new(),
+                target_db: tdb,
+                target_schema: tsch,
+                target_table: ttbl,
+                edge_type: "code_writes_table".to_string(),
+                label: format!("dbt {}", mat),
+            });
+
+            // Reads every compiled upstream dependency from `depends_on.nodes`
+            if let Some(deps) = nv.pointer("/depends_on/nodes").and_then(|v| v.as_array()) {
+                for dep in deps {
+                    let Some(dep_uid) = dep.as_str() else { continue };
+                    if let Some((sdb, ssch, stbl, is_src, src_name)) = id_to_table.get(dep_uid) {
+                        edges.push(ExternalUpstreamEdge {
+                            from_id: String::new(),
+                            to_id: code_nid.clone(),
+                            target_db: sdb.clone(),
+                            target_schema: ssch.clone(),
+                            target_table: stbl.clone(),
+                            edge_type: "code_reads_table".to_string(),
+                            label: if *is_src { "dbt source".to_string() } else { "dbt ref".to_string() },
+                        });
+                        if *is_src && !src_name.is_empty() {
+                            let src_lbl = format!("{}.{}", src_name, stbl);
+                            let sid = format!("src:dbt_source:{}", slug_id(&src_lbl));
+                            if seen_src_nodes.insert(sid.clone()) {
+                                nodes.push(ExternalUpstreamNode {
+                                    id: sid.clone(),
+                                    stage: "source_system".to_string(),
+                                    label: src_lbl,
+                                    subtitle: "DBT SOURCE · MANIFEST".to_string(),
+                                    engine: "dbt_source".to_string(),
+                                    detail_code: format!("dbt source('{}', '{}')", src_name, stbl),
+                                    description: String::new(),
+                                    metadata: vec!["Verified via Runtime Catalog (dbt manifest.json)".to_string()],
+                                });
+                            }
+                            edges.push(ExternalUpstreamEdge {
+                                from_id: sid,
+                                to_id: code_nid.clone(),
+                                target_db: String::new(),
+                                target_schema: String::new(),
+                                target_table: String::new(),
+                                edge_type: "source_to_code".to_string(),
+                                label: "source".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (nodes, edges, col_edges)
+}
+
+/// Parse OpenLineage `RunEvent` JSON (single event object, JSON array, or NDJSON lines written by
+/// Spark / Fabric OpenLineage listener) into exact runtime table & column lineage edges.
+pub fn parse_openlineage_events_json(
+    json_text: &str,
+) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<ExternalColumnLineageEdge>) {
+    let mut nodes: Vec<ExternalUpstreamNode> = Vec::new();
+    let mut edges: Vec<ExternalUpstreamEdge> = Vec::new();
+    let mut col_edges: Vec<ExternalColumnLineageEdge> = Vec::new();
+    let mut seen_jobs: HashSet<String> = HashSet::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+    let mut seen_cols: HashSet<String> = HashSet::new();
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let trimmed = json_text.trim();
+    if trimmed.is_empty() {
+        return (nodes, edges, col_edges);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(arr) = v.as_array() {
+            events.extend(arr.iter().take(500).cloned());
+        } else if v.is_object() {
+            events.push(v);
+        }
+    } else {
+        for line in trimmed.lines().take(500) {
+            let lt = line.trim();
+            if lt.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(lt) {
+                    events.push(v);
+                }
+            }
+        }
+    }
+
+    let parse_ol_dataset = |ds: &serde_json::Value| -> Option<(String, String, String)> {
+        let raw_name = ds.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if raw_name.is_empty() {
+            return None;
+        }
+        // Handle OneLake / abfss paths inside OpenLineage dataset names first
+        if let Some(ol) = parse_onelake_table_path(raw_name) {
+            return Some(ol);
+        }
+        let cleaned = raw_name.trim_start_matches('/').replace('/', ".");
+        split_table_identifier(&cleaned)
+    };
+
+    for ev in &events {
+        let Some(job) = ev.get("job").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let job_name = job.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let job_ns = job.get("namespace").and_then(|v| v.as_str()).unwrap_or("openlineage").trim();
+        if job_name.is_empty() {
+            continue;
+        }
+        let inputs = ev.get("inputs").and_then(|v| v.as_array());
+        let outputs = ev.get("outputs").and_then(|v| v.as_array());
+        if inputs.map(|a| a.is_empty()).unwrap_or(true) && outputs.map(|a| a.is_empty()).unwrap_or(true) {
+            continue;
+        }
+
+        let job_nid = format!("code:openlineage:{}", slug_id(&format!("{}:{}", job_ns, job_name)));
+        if seen_jobs.insert(job_nid.clone()) {
+            let short_lbl = job_name.rsplit('/').next().unwrap_or(job_name).to_string();
+            nodes.push(ExternalUpstreamNode {
+                id: job_nid.clone(),
+                stage: "upstream_code".to_string(),
+                label: short_lbl,
+                subtitle: format!("OPENLINEAGE JOB · {}", sanitize_endpoint_for_display(job_ns)),
+                engine: "spark".to_string(),
+                detail_code: format!("-- OpenLineage Runtime Event\n-- Namespace: {}\n-- Job: {}", sanitize_endpoint_for_display(job_ns), job_name),
+                description: String::new(),
+                metadata: vec!["Verified via Runtime Catalog (OpenLineage)".to_string()],
+            });
+        }
+
+        if let Some(in_arr) = inputs {
+            for ds in in_arr {
+                if let Some((db, sch, tbl)) = parse_ol_dataset(ds) {
+                    if is_etl_telemetry_table(&tbl) {
+                        continue;
+                    }
+                    let ek = format!("r:{}:{}:{}:{}", job_nid, db, sch, tbl).to_ascii_lowercase();
+                    if seen_edges.insert(ek) {
+                        edges.push(ExternalUpstreamEdge {
+                            from_id: String::new(),
+                            to_id: job_nid.clone(),
+                            target_db: db,
+                            target_schema: sch,
+                            target_table: tbl,
+                            edge_type: "code_reads_table".to_string(),
+                            label: "runtime read".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(out_arr) = outputs {
+            for ds in out_arr {
+                if let Some((tdb, tsch, ttbl)) = parse_ol_dataset(ds) {
+                    if is_etl_telemetry_table(&ttbl) {
+                        continue;
+                    }
+                    let ek = format!("w:{}:{}:{}:{}", job_nid, tdb, tsch, ttbl).to_ascii_lowercase();
+                    if seen_edges.insert(ek) {
+                        edges.push(ExternalUpstreamEdge {
+                            from_id: job_nid.clone(),
+                            to_id: String::new(),
+                            target_db: tdb.clone(),
+                            target_schema: tsch.clone(),
+                            target_table: ttbl.clone(),
+                            edge_type: "code_writes_table".to_string(),
+                            label: "runtime write".to_string(),
+                        });
+                    }
+
+                    // Extract standard OpenLineage `facets.columnLineage.fields`
+                    if let Some(fields) = ds.pointer("/facets/columnLineage/fields").and_then(|v| v.as_object()) {
+                        for (tgt_col, fval) in fields {
+                            let transform = fval
+                                .get("transformationDescription")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("runtime")
+                                .to_string();
+                            if let Some(in_fields) = fval.get("inputFields").and_then(|v| v.as_array()) {
+                                for inf in in_fields {
+                                    let src_ds_name = inf.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    let src_col = inf.get("field").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                    if src_col.is_empty() {
+                                        continue;
+                                    }
+                                    let cleaned = src_ds_name.trim_start_matches('/').replace('/', ".");
+                                    if let Some((sdb, ssch, stbl)) =
+                                        parse_onelake_table_path(src_ds_name).or_else(|| split_table_identifier(&cleaned))
+                                    {
+                                        let ck = format!(
+                                            "{}.{}.{}.{}->{}.{}.{}.{}",
+                                            sdb, ssch, stbl, src_col, tdb, tsch, ttbl, tgt_col
+                                        )
+                                        .to_ascii_lowercase();
+                                        if seen_cols.insert(ck) {
+                                            col_edges.push(ExternalColumnLineageEdge {
+                                                source_db: sdb,
+                                                source_schema: ssch,
+                                                source_table: stbl,
+                                                source_column: src_col.to_string(),
+                                                target_db: tdb.clone(),
+                                                target_schema: tsch.clone(),
+                                                target_table: ttbl.clone(),
+                                                target_column: tgt_col.clone(),
+                                                transform: transform.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (nodes, edges, col_edges)
+}
+
 /// Universal Local Repo Folder Scanner: scans `.ipynb`, `.py`, `.sql` (dbt / PySpark / SQL scripts),
-/// and `pipeline-content.json` inside any local Git repository folder — works with ALL 13 engines!
+/// `pipeline-content.json`, compiled dbt `target/manifest.json`, and OpenLineage JSON events —
+/// works with ALL 13 engines!
 pub fn scan_local_repo_upstream(
     repo_root: &Path,
 ) -> Result<(Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>), String> {
+    let (ns, es, _, _) = scan_local_repo_upstream_with_runtime(repo_root)?;
+    Ok((ns, es))
+}
+
+pub fn scan_local_repo_upstream_with_runtime(
+    repo_root: &Path,
+) -> Result<(Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<ExternalColumnLineageEdge>, Vec<String>), String> {
     validate_repo_input_path(repo_root)?;
     if !repo_root.exists() {
         return Err(format!("Repository path '{}' does not exist.", repo_root.display()));
@@ -1724,6 +2206,8 @@ pub fn scan_local_repo_upstream(
 
     let mut all_nodes: Vec<ExternalUpstreamNode> = Vec::new();
     let mut all_edges: Vec<ExternalUpstreamEdge> = Vec::new();
+    let mut all_col_edges: Vec<ExternalColumnLineageEdge> = Vec::new();
+    let mut runtime_sources: Vec<String> = Vec::new();
 
     for file in files {
         let Ok(raw) = read_repo_file_bounded(&file) else {
@@ -1750,6 +2234,19 @@ pub fn scan_local_repo_upstream(
             .to_string_lossy()
             .replace('\\', "/");
 
+        if fname.eq_ignore_ascii_case("manifest.json") {
+            let (ns, es, cs) = parse_dbt_manifest_json(&raw);
+            if !ns.is_empty() || !es.is_empty() {
+                if !runtime_sources.iter().any(|s| s == "dbt manifest.json") {
+                    runtime_sources.push("dbt manifest.json".to_string());
+                }
+                all_nodes.extend(ns);
+                all_edges.extend(es);
+                all_col_edges.extend(cs);
+            }
+            continue;
+        }
+
         if fname.eq_ignore_ascii_case("pipeline-content.json") {
             let pname = file
                 .parent()
@@ -1761,6 +2258,19 @@ pub fn scan_local_repo_upstream(
             let (ns, es) = parse_fabric_pipeline_json(&pname, &raw);
             all_nodes.extend(ns);
             all_edges.extend(es);
+            continue;
+        }
+
+        if ext == "json" || ext == "jsonl" || ext == "ndjson" {
+            let (ns, es, cs) = parse_openlineage_events_json(&raw);
+            if !ns.is_empty() || !es.is_empty() {
+                if !runtime_sources.iter().any(|s| s == "OpenLineage") {
+                    runtime_sources.push("OpenLineage".to_string());
+                }
+                all_nodes.extend(ns);
+                all_edges.extend(es);
+                all_col_edges.extend(cs);
+            }
             continue;
         }
 
@@ -1840,7 +2350,7 @@ pub fn scan_local_repo_upstream(
         }
     }
 
-    Ok((all_nodes, all_edges))
+    Ok((all_nodes, all_edges, all_col_edges, runtime_sources))
 }
 
 fn collect_repo_files(
@@ -1857,6 +2367,11 @@ fn collect_repo_files(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let in_openlineage_dir = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| n.eq_ignore_ascii_case("openlineage"))
+        .unwrap_or(false);
     for entry in entries.flatten() {
         if out.len() >= MAX_REPO_FILES || *total_bytes >= MAX_REPO_TOTAL_BYTES {
             break;
@@ -1870,10 +2385,24 @@ fn collect_repo_files(
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if meta.is_dir() {
+            if name == "target" {
+                // Allow compiled dbt `target/manifest.json` while skipping build artifacts!
+                let manifest = p.join("manifest.json");
+                if let Ok(mmeta) = std::fs::symlink_metadata(&manifest) {
+                    if !mmeta.file_type().is_symlink()
+                        && mmeta.is_file()
+                        && mmeta.len() <= MAX_REPO_FILE_BYTES
+                    {
+                        *total_bytes = total_bytes.saturating_add(mmeta.len());
+                        out.push(manifest);
+                    }
+                }
+                continue;
+            }
             if name.starts_with('.')
                 || matches!(
                     name.as_str(),
-                    "node_modules" | "target" | "venv" | "__pycache__" | "dist" | "build"
+                    "node_modules" | "venv" | "__pycache__" | "dist" | "build"
                 )
             {
                 continue;
@@ -1884,7 +2413,10 @@ fn collect_repo_files(
             let interesting = low.ends_with(".ipynb")
                 || low.ends_with(".py")
                 || low.ends_with(".sql")
-                || low == "pipeline-content.json";
+                || low == "pipeline-content.json"
+                || low == "manifest.json"
+                || low.contains("openlineage") && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
+                || (in_openlineage_dir && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson")));
             if interesting && meta.len() <= MAX_REPO_FILE_BYTES {
                 *total_bytes = total_bytes.saturating_add(meta.len());
                 out.push(p);
@@ -2292,5 +2824,132 @@ TABLE_CONFIG = {{
             e.target_table.2 == "dim_product"
                 && e.source_table.as_ref().map(|s| s.2.as_str()) == Some("raw_product")
         }));
+    }
+
+    #[test]
+    fn parses_dbt_manifest_and_openlineage_column_lineage() {
+        let manifest = r#"{
+            "sources": {
+                "source.contoso.erp.raw_orders": {
+                    "database": "ContosoBronze",
+                    "schema": "erp",
+                    "name": "raw_orders",
+                    "source_name": "erp"
+                }
+            },
+            "nodes": {
+                "model.contoso.stg_orders": {
+                    "resource_type": "model",
+                    "name": "stg_orders",
+                    "database": "ContosoSilver",
+                    "schema": "silver",
+                    "alias": "fact_orders",
+                    "description": "Cleaned orders model",
+                    "compiled_code": "SELECT order_id, net_amount FROM ContosoBronze.erp.raw_orders",
+                    "depends_on": {
+                        "nodes": ["source.contoso.erp.raw_orders"]
+                    }
+                }
+            }
+        }"#;
+        let (dn, de, _) = parse_dbt_manifest_json(manifest);
+        assert!(dn.iter().any(|n| n.label == "stg_orders" && n.engine == "dbt"));
+        assert!(de.iter().any(|e| e.edge_type == "code_reads_table" && e.target_table == "raw_orders"));
+        assert!(de.iter().any(|e| e.edge_type == "code_writes_table" && e.target_table == "fact_orders"));
+
+        let ol_event = r#"{
+            "eventType": "COMPLETE",
+            "job": { "namespace": "fabric", "name": "nb_silver_orders" },
+            "inputs": [
+                { "namespace": "onelake", "name": "ContosoBronze.Lakehouse/Tables/dbo/raw_orders" }
+            ],
+            "outputs": [
+                {
+                    "namespace": "onelake",
+                    "name": "ContosoSilver.Lakehouse/Tables/dbo/fact_orders",
+                    "facets": {
+                        "columnLineage": {
+                            "fields": {
+                                "revenue_usd": {
+                                    "inputFields": [
+                                        {
+                                            "namespace": "onelake",
+                                            "name": "ContosoBronze.Lakehouse/Tables/dbo/raw_orders",
+                                            "field": "gross_amount"
+                                        }
+                                    ],
+                                    "transformationType": "TRANSFORM"
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let (on, oe, oc) = parse_openlineage_events_json(ol_event);
+        assert!(on.iter().any(|n| n.label == "nb_silver_orders"));
+        assert!(oe.iter().any(|e| e.edge_type == "code_reads_table" && e.target_table == "raw_orders"));
+        assert!(oe.iter().any(|e| e.edge_type == "code_writes_table" && e.target_table == "fact_orders"));
+        assert!(
+            oc.iter().any(|c| c.source_table == "raw_orders" && c.source_column == "gross_amount" && c.target_table == "fact_orders" && c.target_column == "revenue_usd"),
+            "Expected OpenLineage column edge, got {:?}",
+            oc
+        );
+    }
+
+    #[test]
+    fn parses_aws_glue_dynamic_frame_catalog_reads_and_writes() {
+        let glue_py = r#"
+import sys
+from awsglue.context import GlueContext
+src = glueContext.create_dynamic_frame.from_catalog(
+    database="contoso_bronze", # source catalog db)
+    table_name="raw_orders",
+    transformation_ctx="src_ctx"
+)
+glueContext.write_dynamic_frame.from_catalog(
+    frame=src,
+    database="contoso_silver",
+    table_name="fact_orders",
+    transformation_ctx="dst_ctx"
+)
+sink = glueContext.getSink(path="s3://contoso-lakehouse/gold/", connection_type="s3")
+sink.setCatalogInfo(catalogDatabase="contoso_gold", catalogTableName="sales_kpi")
+"#;
+        let parsed = parse_python_or_notebook_code(glue_py, &[]);
+        assert!(
+            parsed
+                .table_reads
+                .iter()
+                .any(|(db, _, tbl)| db == "contoso_bronze" && tbl == "raw_orders"),
+            "Expected Glue bronze read, got {:?}",
+            parsed.table_reads
+        );
+        assert!(
+            !parsed.table_reads.iter().any(|(_, _, tbl)| tbl == "contoso_bronze" || tbl == "src_ctx" || tbl == "fact_orders"),
+            "Database names, transformation_ctx, or write targets must not leak into reads: {:?}",
+            parsed.table_reads
+        );
+        assert!(
+            parsed
+                .table_writes
+                .iter()
+                .any(|(db, _, tbl)| db == "contoso_silver" && tbl == "fact_orders"),
+            "Expected Glue silver write, got {:?}",
+            parsed.table_writes
+        );
+        assert!(
+            !parsed.table_writes.iter().any(|(_, _, tbl)| tbl == "contoso_silver" || tbl == "dst_ctx"),
+            "Database names or transformation_ctx must not leak into writes: {:?}",
+            parsed.table_writes
+        );
+        assert!(
+            parsed
+                .table_writes
+                .iter()
+                .any(|(db, _, tbl)| db == "contoso_gold" && tbl == "sales_kpi"),
+            "Expected Glue setCatalogInfo gold write, got {:?}",
+            parsed.table_writes
+        );
     }
 }

@@ -147,6 +147,117 @@ fn validate_endpoint_url(raw: &str, allow_private_http: bool) -> Result<String, 
     }
 }
 
+/// Skip leading whitespace, `-- ...` line comments, and `/* ... */` block comments so
+/// query classifiers recognize `-- report\nSELECT ...` as a row-returning SELECT (M23).
+pub fn strip_leading_sql_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(nl) => &rest[nl + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if let Some(rest) = sql.strip_prefix("/*") {
+            sql = match rest.find("*/") {
+                Some(end) => &rest[end + 2..],
+                None => "",
+            };
+            continue;
+        }
+        return sql;
+    }
+}
+
+/// Returns true if `sql` contains more than one non-empty SQL statement separated by top-level
+/// semicolons outside single/double quotes, line/block comments, and PostgreSQL dollar-quoted strings (M23).
+pub fn has_multiple_sql_statements(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut stmt_count = 0usize;
+    let mut cur_has_token = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment --
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Single-quoted or double-quoted string/ident
+        if b == b'\'' || b == b'"' {
+            cur_has_token = true;
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string $tag$...$tag$
+        if b == b'$' {
+            let mut end_tag = i + 1;
+            while end_tag < bytes.len()
+                && (bytes[end_tag].is_ascii_alphanumeric() || bytes[end_tag] == b'_')
+            {
+                end_tag += 1;
+            }
+            if end_tag < bytes.len() && bytes[end_tag] == b'$' {
+                cur_has_token = true;
+                let tag = &bytes[i..=end_tag];
+                i = end_tag + 1;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b == b';' {
+            if cur_has_token {
+                stmt_count += 1;
+                if stmt_count > 1 {
+                    return true;
+                }
+                cur_has_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            cur_has_token = true;
+        }
+        i += 1;
+    }
+    if cur_has_token {
+        stmt_count += 1;
+    }
+    stmt_count > 1
+}
+
 /// Strictly classifies whether a SQL script is read-only (safe for auto dry-run / read-only execution).
 /// Strips comments and single-quoted string literals before checking tokens.
 /// Allows semicolon-separated multi-SELECT batches only when EVERY statement individually passes
@@ -157,14 +268,13 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         return false;
     }
 
-    // Reject standalone T-SQL GO batch separators
+    // Reject standalone T-SQL GO batch separators (UTF-8 safe — H17)
     if stripped.lines().any(|line| {
         let t = line.trim();
         t.eq_ignore_ascii_case("GO")
-            || (t.len() > 2
-                && t[..2].eq_ignore_ascii_case("GO")
-                && t.as_bytes()[2].is_ascii_whitespace()
-                && t[2..].trim().chars().all(|c| c.is_ascii_digit()))
+            || (t.as_bytes().get(..2).is_some_and(|b| b.eq_ignore_ascii_case(b"GO"))
+                && t.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace())
+                && t[3..].trim().chars().all(|c| c.is_ascii_digit()))
     }) {
         return false;
     }
@@ -804,5 +914,15 @@ mod tests {
         assert!(res.is_read_only);
         assert!(res.sql.unwrap().contains("SELECT TOP 10"));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_and_quoted_semicolons() {
+        // H17: Multibyte UTF-8 line starting with non-ASCII bytes must never panic on GO check
+        assert!(is_read_only_sql("SELECT '🎉' AS emoji\n€100_alias"));
+        // M23: Semicolons inside single quotes, double quotes, comments, and $$ blocks are single statements
+        assert!(!has_multiple_sql_statements("SELECT 'North;South' AS region;"));
+        assert!(!has_multiple_sql_statements("SELECT $$a;b;c$$ AS body -- comment ; here\n;"));
+        assert!(has_multiple_sql_statements("SELECT 1; SELECT 2;"));
     }
 }

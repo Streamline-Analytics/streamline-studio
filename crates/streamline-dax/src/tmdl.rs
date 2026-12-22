@@ -456,7 +456,7 @@ enum BlockKind {
     Other,
 }
 
-fn parse_table_or_generic_tmdl(text: &str, schema: &mut ModelSchema) {
+pub(crate) fn parse_table_or_generic_tmdl(text: &str, schema: &mut ModelSchema) {
     let lines: Vec<&str> = text.lines().collect();
     let len = lines.len();
     let mut i = 0usize;

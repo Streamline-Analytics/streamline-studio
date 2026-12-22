@@ -394,6 +394,19 @@ pub struct E2eTraceOptions {
     pub force_refresh_cache: bool,
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Automatically resolve and attach matching saved SQL connections from Semantic Model partitions (v1.1.0)
+    #[serde(default)]
+    pub auto_attach_sql: bool,
+}
+
+/// Persisted custom Object Explorer ordering for folders and connections across Desktop, VS Code, and Cursor (v1.1.0).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExplorerOrder {
+    #[serde(default)]
+    pub folder_order: Vec<String>,
+    /// Maps folder name (`""` for ungrouped root) -> ordered list of connection IDs
+    #[serde(default)]
+    pub connection_order: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

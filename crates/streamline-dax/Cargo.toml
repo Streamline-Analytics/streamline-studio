@@ -1,6 +1,6 @@
 [package]
 name = "streamline-dax"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Clean-room pure-Rust XMLA, DAX, VertiPaq Analyzer (.vpax), Server Timings, Query Plan, Benchmark & Local Power BI Desktop engine for Streamline Studio"
 license = "MS-PL"

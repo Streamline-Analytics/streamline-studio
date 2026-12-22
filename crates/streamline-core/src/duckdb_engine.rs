@@ -353,8 +353,8 @@ pub fn execute_query(
     }
 
     let trimmed = sql.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let single_query = !trimmed.trim_end_matches(';').contains(';');
+    let upper = crate::ai::strip_leading_sql_comments(trimmed).to_ascii_uppercase();
+    let single_query = !crate::ai::has_multiple_sql_statements(trimmed);
     let returns_rows = upper.starts_with("SELECT")
         || upper.starts_with("WITH")
         || upper.starts_with("SHOW")
@@ -424,6 +424,19 @@ pub fn execute_query(
                 line.push(val);
             }
             out_rows.push(line);
+        }
+    }
+    drop(rows_iter);
+    // M24: Even when 0 rows were returned, extract column headers from the executed statement!
+    if cols.is_empty() {
+        let cnt = stmt.column_count();
+        for idx in 0..cnt {
+            let name = stmt
+                .column_name(idx)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|_| format!("col_{}", idx));
+            let dt = stmt.column_type(idx).to_string();
+            cols.push(ColumnDef { name, data_type: dt });
         }
     }
 
@@ -557,6 +570,19 @@ mod tests {
         let res = execute_query(&profile, None, "SELECT id, lbl FROM vw_items ORDER BY id", 100, false, false).unwrap();
         assert_eq!(res.result_sets[0].rows.len(), 2);
         assert_eq!(res.result_sets[0].rows[0][1].as_deref(), Some("ALPHA"));
+
+        // M23: Semicolon inside quoted literal must return a result grid (not run execute_batch)
+        let semi = execute_query(&profile, None, "SELECT 'North;South' AS region;", 100, false, false).unwrap();
+        assert_eq!(semi.result_sets.len(), 1);
+        assert_eq!(semi.result_sets[0].rows[0][0].as_deref(), Some("North;South"));
+
+        // M24: Zero-row SELECT must still return column headers
+        let empty = execute_query(&profile, None, "SELECT id, label FROM items WHERE 1 = 0", 100, false, false).unwrap();
+        assert_eq!(empty.result_sets.len(), 1);
+        assert_eq!(empty.result_sets[0].columns.len(), 2);
+        assert_eq!(empty.result_sets[0].columns[0].name, "id");
+        assert_eq!(empty.result_sets[0].columns[1].name, "label");
+        assert_eq!(empty.result_sets[0].rows.len(), 0);
 
         let plan = execute_query(&profile, None, "SELECT * FROM items WHERE id = 1", 100, true, false).unwrap();
         assert!(plan.plan_tree.is_some());

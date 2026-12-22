@@ -48,6 +48,7 @@ import {
   BenchmarkReport,
   ColumnItem,
   ConnectionProfile,
+  ExplorerOrder,
   DEFAULT_SETTINGS,
   LaunchArgs,
   ObjectItem,
@@ -157,6 +158,7 @@ export const App: React.FC = () => {
     sqlDatabase?: string;
     tmdlPath?: string | null;
     focusNode?: string | null;
+    autoAttachSql?: boolean;
   } | null>(null);
   const [e2eMinimized, setE2eMinimized] = useState(false);
   const [e2eSessionId, setE2eSessionId] = useState(0);
@@ -241,6 +243,7 @@ export const App: React.FC = () => {
   const activeConnRef = useRef<ConnectionProfile | null>(null);
   const activeDbRef = useRef<string>("");
   const activeTabIdRef = useRef<string>("");
+  const tabsRef = useRef<QueryTab[]>([]);
   const intellisenseRef = useRef<boolean>(true);
   const runQueryRef = useRef<
     (
@@ -468,6 +471,7 @@ export const App: React.FC = () => {
   );
 
   activeTabIdRef.current = activeTabId;
+  tabsRef.current = tabs;
 
   useEffect(() => {
     activeConnRef.current = activeConn;
@@ -560,26 +564,23 @@ export const App: React.FC = () => {
       showToast(clean ? `Moved "${conn.name}" → ${clean}` : `Removed "${conn.name}" from folder`);
     } catch (e) {
       showToast(`Failed moving "${conn.name}": ${String(e)}`);
+      throw e;
     }
   };
 
   const handleRenameConnectionGroup = async (oldGroup: string, newGroup: string) => {
     const clean = newGroup.trim();
-    const targets = connections.filter((c) => (c.group || "").trim() === oldGroup);
-    let latest = connections;
-    let updatedCount = 0;
     try {
-      for (const c of targets) {
-        latest = await invoke<ConnectionProfile[]>("save_connection", {
-          profile: { ...c, group: clean },
-        });
-        updatedCount++;
-      }
+      const [updated, updatedOrder] = await invoke<[ConnectionProfile[], ExplorerOrder]>("rename_connection_group", {
+        oldGroup,
+        newGroup: clean,
+      });
+      setConnections(updated);
       showToast(clean ? `Renamed folder "${oldGroup}" → "${clean}"` : `Ungrouped folder "${oldGroup}"`);
+      return updatedOrder;
     } catch (e) {
       showToast(`Failed renaming folder "${oldGroup}": ${String(e)}`);
-    } finally {
-      if (updatedCount > 0) setConnections(latest);
+      throw e;
     }
   };
 
@@ -644,7 +645,7 @@ export const App: React.FC = () => {
       (planMode === "none" && conn.engine === "power_bi" && !!settings.defaultDaxTimings);
 
     const dbUsed = tab.database || conn.database || "";
-    updateTab(tab.id, { running: true, error: null });
+    updateTab(tab.id, { running: true, error: null, failedRequest: null });
     try {
       const res = await invoke<QueryResultPayload>("execute_query", {
         tabId: tab.id,
@@ -718,6 +719,13 @@ export const App: React.FC = () => {
         running: false,
         error: String(e),
         activeOutputTab: "messages",
+        failedRequest: {
+          connectionId: conn.id,
+          database: dbUsed,
+          sql: sqlToRun,
+          planMode,
+          scalarPreview,
+        },
       });
     }
   };
@@ -2004,6 +2012,7 @@ export const App: React.FC = () => {
           onDeleteConnection={handleDeleteConnection}
           onMoveConnectionToGroup={handleMoveConnectionToGroup}
           onRenameGroup={handleRenameConnectionGroup}
+          onToast={showToast}
           onSelectTop1000={handleSelectTop1000}
           onCountRows={handleCountRows}
           onProfileObject={handleProfileObject}
@@ -2078,7 +2087,7 @@ export const App: React.FC = () => {
             setLineageFocusMeasure(measureName ?? null);
             setShowDaxLineage(true);
           }}
-          onE2eTrace={(conn, db, focusObj) => {
+          onE2eTrace={(conn, db, focusObj, autoAttachSql) => {
             const isPbi = conn.engine === "power_bi";
             setSelectedConnId(conn.id);
             setSelectedDb(db);
@@ -2089,6 +2098,7 @@ export const App: React.FC = () => {
               sqlProfile: !isPbi ? conn : null,
               sqlDatabase: !isPbi ? db : "",
               focusNode: focusObj ?? null,
+              autoAttachSql: !!autoAttachSql,
             });
           }}
           onDatabasesLoaded={(connId, dbs) => {
@@ -2614,7 +2624,81 @@ export const App: React.FC = () => {
 
             {activeTab?.activeOutputTab === "messages" && (
               <div className="messages-pane">
-                {activeTab.error && <div className="msg-error">ERROR: {activeTab.error}</div>}
+                {activeTab.error && (
+                  <div className="msg-error" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <span>ERROR: {activeTab.error}</span>
+                    {(() => {
+                      const failedConn =
+                        (activeTab.failedRequest &&
+                          connections.find((c) => c.id === activeTab.failedRequest!.connectionId)) ||
+                        activeConn;
+                      if (
+                        !failedConn ||
+                        !/sso token|sso session|aws sso login|token expired|expired token|expiredtoken|token has expired|has been expired|requestexpired|missing or expired|unauthorized|http 401|401 unauthorized|invalid_grant|invalid_token|interaction_required|login_required|aadsts|re-authenticate|sign-in was cancelled|sign in again|session expired|390114/i.test(
+                          activeTab.error
+                        )
+                      ) {
+                        return null;
+                      }
+                      return (
+                        <button
+                          className="btn"
+                          style={{
+                            height: 24,
+                            fontSize: 11,
+                            borderColor: "var(--accent-warn)",
+                            color: "var(--accent-warn)",
+                          }}
+                          disabled={authBusy}
+                          onClick={async () => {
+                            const capturedReq = activeTab.failedRequest;
+                            const capturedConn = failedConn;
+                            const capturedTabId = activeTab.id;
+                            const capturedDb = capturedReq?.database || activeTab.database || capturedConn.database || "";
+                            const capturedSql = capturedReq?.sql || activeTab.sql;
+                            const capturedPlanMode = capturedReq?.planMode || "none";
+                            const capturedScalar = Boolean(capturedReq?.scalarPreview);
+                            setAuthBusy(true);
+                            showToast(`Signing in to ${capturedConn.name}...`);
+                            try {
+                              const msg = await invoke<string>("reauthenticate_connection", {
+                                profile: capturedConn,
+                              });
+                              showToast(msg);
+                              const liveTab = tabsRef.current.find((t) => t.id === capturedTabId);
+                              const liveDb = (liveTab?.database || capturedConn.database || "");
+                              if (
+                                liveTab &&
+                                activeTabIdRef.current === capturedTabId &&
+                                liveTab.connectionId === capturedConn.id &&
+                                liveDb === capturedDb &&
+                                capturedSql.trim()
+                              ) {
+                                void runQueryRef.current(
+                                  capturedPlanMode,
+                                  capturedSql,
+                                  { ...liveTab, database: capturedDb, connectionId: capturedConn.id },
+                                  capturedConn,
+                                  capturedScalar
+                                );
+                              } else {
+                                showToast(
+                                  `Signed in to ${capturedConn.name}. Tab destination changed, so the previous query was not auto-replayed.`
+                                );
+                              }
+                            } catch (e) {
+                              showToast(String(e));
+                            } finally {
+                              setAuthBusy(false);
+                            }
+                          }}
+                        >
+                          <LogIn size={11} /> {authBusy ? "Signing in..." : `Sign In to ${failedConn.name} & Retry`}
+                        </button>
+                      );
+                    })()}
+                  </div>
+                )}
                 {activeTab.result?.messages.map((m, i) => (
                   <div key={i} className={`msg-${m.level}`}>
                     {m.text}
@@ -3144,6 +3228,7 @@ export const App: React.FC = () => {
             initialSqlDatabase={e2eTarget.sqlDatabase}
             initialTmdlPath={e2eTarget.tmdlPath}
             initialFocusNode={e2eTarget.focusNode}
+            initialAutoAttachSql={e2eTarget.autoAttachSql}
             onOpenCode={(code, title, isDax, opts) => {
               const targetConn =
                 opts && "conn" in opts

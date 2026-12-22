@@ -21,15 +21,17 @@ use crate::dispatcher;
 use crate::models::{ConnectionProfile, EngineKind};
 use once_cell::sync::Lazy;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use streamline_dax::models::{ExternalUpstreamEdge, ExternalUpstreamNode};
+use streamline_dax::models::{
+    ExternalColumnLineageEdge, ExternalUpstreamEdge, ExternalUpstreamNode,
+};
 use streamline_dax::upstream_parser::{
     extract_fabric_py_meta_and_sql, extract_ipynb_default_lakehouse, extract_ipynb_source,
-    materialize_code_lineage, parse_fabric_pipeline_json, parse_python_or_notebook_code,
-    parse_sql_script_lineage, sanitize_endpoint_for_display, split_table_identifier,
+    materialize_code_lineage, parse_fabric_pipeline_json, parse_openlineage_events_json,
+    parse_python_or_notebook_code, parse_sql_script_lineage, sanitize_endpoint_for_display,
+    split_table_identifier,
 };
 
 type UpstreamCacheKey = (String, String, String, String, String, String); // (identity_key, profile_id, engine, host, warehouse, db)
@@ -43,7 +45,7 @@ type FabricWsItemsCacheKey = (String, String); // (identity_key, workspace_id)
 static FABRIC_WS_ITEMS_CACHE: Lazy<Mutex<HashMap<FabricWsItemsCacheKey, UpstreamCacheVal>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<Value, String> {
+async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
@@ -54,7 +56,17 @@ async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<
         }
         buf.extend_from_slice(&bytes);
     }
+    Ok(buf)
+}
+
+async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<Value, String> {
+    let buf = read_bounded_bytes(resp, max_bytes).await?;
     serde_json::from_slice(&buf).map_err(|e| format!("Invalid JSON response: {}", e))
+}
+
+async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let buf = read_bounded_bytes(resp, max_bytes).await?;
+    String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 response: {}", e))
 }
 
 fn sanitize_clickhouse_engine_full(eng: &str, eng_full: &str) -> String {
@@ -91,6 +103,142 @@ fn sanitize_clickhouse_engine_full(eng: &str, eng_full: &str) -> String {
     format!("{}([REDACTED_ARGS])", eng)
 }
 
+type RuntimeCatalogCacheVal = (
+    Vec<ExternalUpstreamNode>,
+    Vec<ExternalUpstreamEdge>,
+    Vec<ExternalColumnLineageEdge>,
+    Vec<String>,
+    Instant,
+);
+static RUNTIME_CATALOG_CACHE: Lazy<Mutex<HashMap<UpstreamCacheKey, RuntimeCatalogCacheVal>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+// Maps (identity_key, profile_id, aws_disc) -> discovered (bucket, openlineage_prefix) hints from Glue/Athena
+static AWS_S3_HINTS_CACHE: Lazy<Mutex<HashMap<(String, String, String), (Vec<(String, String)>, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn aws_profile_disc(profile: &ConnectionProfile) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        profile.aws_region.trim().to_ascii_lowercase(),
+        profile.aws_profile.trim(),
+        profile.aws_sso_account_id.trim(),
+        profile.s3_output_location.trim().to_ascii_lowercase()
+    )
+}
+
+/// Redact hardcoded credentials, AWS keys, passwords, tokens, PEM blocks, and URI secrets
+/// from fetched Glue scripts before storing in `detail_code`, cache, or shareable HTML Packs.
+fn redact_script_secrets(raw: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_pem = false;
+    for line in raw.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("-----begin ") && low.contains("private key") {
+            in_pem = true;
+            out_lines.push("[REDACTED_PRIVATE_KEY_BLOCK]".to_string());
+            continue;
+        }
+        if in_pem {
+            if low.contains("-----end ") {
+                in_pem = false;
+            }
+            continue;
+        }
+        // Redact lines assigning secret/password/token/api_key/aws_secret_access_key literals
+        let has_secret_key = [
+            "aws_secret_access_key",
+            "aws_access_key_id",
+            "aws_session_token",
+            "secret_key",
+            "secret.key",
+            "secretkey",
+            "access.key",
+            "password",
+            "passwd",
+            "client_secret",
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "bearer ",
+            "akia",
+            "asia",
+        ]
+        .iter()
+        .any(|kw| {
+            if *kw == "akia" || *kw == "asia" {
+                line.contains("AKIA") || line.contains("ASIA")
+            } else {
+                low.contains(kw)
+            }
+        });
+        if has_secret_key {
+            let mut masked = line.to_string();
+            let mut masked_any_quote = false;
+            // Mask single/double quoted values on secret lines (covers `=`, `:`, `.option("password", "...")`, `spark.conf.set(...)`)
+            for q in ['"', '\''] {
+                let mut rebuilt = String::new();
+                let mut rest = masked.as_str();
+                while let Some(s) = rest.find(q) {
+                    rebuilt.push_str(&rest[..s + 1]);
+                    let after = &rest[s + 1..];
+                    if let Some(e) = after.find(q) {
+                        let inner = &after[..e];
+                        let inner_low = inner.to_ascii_lowercase();
+                        let is_key_name = matches!(
+                            inner_low.as_str(),
+                            "password"
+                                | "passwd"
+                                | "aws_secret_access_key"
+                                | "aws_access_key_id"
+                                | "aws_session_token"
+                                | "secret_key"
+                                | "api_key"
+                                | "apikey"
+                                | "client_secret"
+                                | "access_token"
+                                | "refresh_token"
+                        ) || inner_low.starts_with("fs.s3a.");
+                        if is_key_name {
+                            rebuilt.push_str(inner);
+                        } else if (inner_low.starts_with("s3://") || inner_low.starts_with("s3a://"))
+                            && !inner.contains('@')
+                        {
+                            rebuilt.push_str(inner);
+                        } else if inner.contains("://") && inner.contains('@') {
+                            rebuilt.push_str(&sanitize_endpoint_for_display(inner));
+                            masked_any_quote = true;
+                        } else if inner.len() >= 4 {
+                            rebuilt.push_str("[REDACTED]");
+                            masked_any_quote = true;
+                        } else {
+                            rebuilt.push_str(inner);
+                        }
+                        rebuilt.push(q);
+                        rest = &after[e + 1..];
+                    } else {
+                        rebuilt.push_str(after);
+                        rest = "";
+                        break;
+                    }
+                }
+                rebuilt.push_str(rest);
+                masked = rebuilt;
+            }
+            if !masked_any_quote && (low.contains("bearer ") || line.contains("AKIA") || line.contains("ASIA")) {
+                out_lines.push("[REDACTED_SECRET_LINE]".to_string());
+            } else {
+                out_lines.push(masked);
+            }
+        } else if low.contains("://") && (line.contains('@') || low.contains("token=") || low.contains("sig=") || low.contains("password=")) {
+            out_lines.push(sanitize_endpoint_for_display(line));
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    out_lines.join("\n")
+}
+
 pub fn clear_upstream_cache() {
     if let Ok(mut g) = UPSTREAM_CACHE.lock() {
         g.clear();
@@ -99,6 +247,12 @@ pub fn clear_upstream_cache() {
         g.clear();
     }
     if let Ok(mut g) = FABRIC_WS_ITEMS_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = RUNTIME_CATALOG_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = AWS_S3_HINTS_CACHE.lock() {
         g.clear();
     }
 }
@@ -1306,77 +1460,223 @@ async fn collect_athena_glue_upstream(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut warnings = Vec::new();
+    let mut s3_hints: Vec<(String, String)> = Vec::new();
+    let mut push_s3_hint = |bucket: String, prefix: String| {
+        let b = bucket.trim().to_ascii_lowercase();
+        let mut p = prefix.trim().trim_start_matches('/').to_string();
+        if !p.is_empty() && !p.ends_with('/') {
+            p.push('/');
+        }
+        // Strictly restrict OpenLineage S3 scanning to prefixes containing "openlineage"
+        // so we NEVER accidentally scan or download client data directories.
+        if is_valid_s3_bucket(&b)
+            && p.to_ascii_lowercase().contains("openlineage")
+            && s3_hints.len() < 12
+            && !s3_hints.iter().any(|(eb, ep)| eb == &b && ep == &p)
+        {
+            s3_hints.push((b, p));
+        }
+    };
 
-    // A. AWS Glue ETL Jobs via SigV4 (`glue.<region>.amazonaws.com`, X-Amz-Target: AWSGlue.GetJobs)
-    if let Ok(cfg) = crate::athena::build_config(profile, Some(database)) {
-        if let (Some(ak), Some(sk)) = (cfg.access_key_id.as_deref(), cfg.secret_access_key.as_deref()) {
-            match fetch_aws_glue_jobs(&cfg.region, ak, sk, cfg.session_token.as_deref()).await {
-                Ok(jobs) => {
-                    for job in jobs.into_iter().take(20) {
-                        let jname = job.get("Name").and_then(|v| v.as_str()).unwrap_or("GlueJob").to_string();
-                        let script_loc = job
-                            .pointer("/Command/ScriptLocation")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let safe_loc = sanitize_endpoint_for_display(&script_loc);
-                        let job_nid = format!("code:aws_glue:{}", slug(&jname));
+    // A. AWS Glue ETL Jobs + S3 Script Fetching & PySpark/SQL Parsing (works for AwsProfile, AwsSso & AwsKeys!)
+    let p_clone = profile.clone();
+    let db_clone = database.to_string();
+    let signing_res = tokio::task::spawn_blocking(move || {
+        crate::athena::resolve_aws_signing_context(&p_clone, Some(&db_clone))
+    })
+    .await
+    .map_err(|e| format!("AWS credential task failed: {}", e))
+    .and_then(|r| r);
+
+    match signing_res {
+        Err(e) => warnings.push(format!("AWS Glue/S3 lineage skipped: {}", e)),
+        Ok(ctx) => {
+        if let Some(ref out_loc) = ctx.s3_output_location {
+            if let Some((b, p)) = parse_s3_uri(out_loc) {
+                push_s3_hint(b.clone(), "openlineage/".to_string());
+                let trimmed = p.trim_matches('/');
+                if !trimmed.is_empty() {
+                    push_s3_hint(b, format!("{}/openlineage/", trimmed));
+                }
+            }
+        }
+        match fetch_aws_glue_jobs_signed(&ctx).await {
+            Ok(jobs) => {
+                for job in jobs.into_iter().take(20) {
+                    let jname = job.get("Name").and_then(|v| v.as_str()).unwrap_or("GlueJob").to_string();
+                    let script_loc = job
+                        .pointer("/Command/ScriptLocation")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let safe_loc = sanitize_endpoint_for_display(&script_loc);
+                    let job_nid = format!("code:aws_glue:{}", slug(&jname));
+                    let glue_ver = job.get("GlueVersion").and_then(|v| v.as_str()).unwrap_or("4.0");
+                    let job_desc = job.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                    // Inspect DefaultArguments for explicit OpenLineage S3 paths (`s3://`, `s3a://`, `s3n://`)
+                    if let Some(args) = job.get("DefaultArguments").and_then(|v| v.as_object()) {
+                        for val in args.values().filter_map(|v| v.as_str()) {
+                            let mut scan = val;
+                            loop {
+                                let scan_low = scan.to_ascii_lowercase();
+                                let next_pos = ["s3://", "s3a://", "s3n://"]
+                                    .iter()
+                                    .filter_map(|scheme| scan_low.find(scheme))
+                                    .min();
+                                let Some(pos) = next_pos else {
+                                    break;
+                                };
+                                let after = &scan[pos..];
+                                let end = after
+                                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                                    .unwrap_or(after.len());
+                                let candidate = &after[..end];
+                                if let Some((b, k)) = parse_s3_uri(candidate) {
+                                    let k_low = k.to_ascii_lowercase();
+                                    let is_ol_file = k_low.ends_with(".json")
+                                        || k_low.ends_with(".jsonl")
+                                        || k_low.ends_with(".ndjson");
+                                    let dir_prefix = if k.ends_with('/') {
+                                        k
+                                    } else if is_ol_file {
+                                        k.rsplit_once('/')
+                                            .map(|(dir, _)| format!("{}/", dir))
+                                            .unwrap_or_default()
+                                    } else if !k.is_empty() {
+                                        format!("{}/", k)
+                                    } else {
+                                        String::new()
+                                    };
+                                    if dir_prefix.to_ascii_lowercase().contains("openlineage") {
+                                        push_s3_hint(b, dir_prefix);
+                                    }
+                                }
+                                scan = &after[end..];
+                            }
+                        }
+                    }
+
+                    // Fetch & parse the actual Glue S3 script (Python/PySpark/SQL) for table & source lineage!
+                    let mut fetched_script: Option<(String, bool)> = None;
+                    if let Some((bucket, key)) = parse_s3_uri(&script_loc) {
+                        push_s3_hint(bucket.clone(), "openlineage/".to_string());
+                        let key_low = key.to_ascii_lowercase();
+                        if key_low.ends_with(".py") || key_low.ends_with(".sql") || key_low.ends_with(".scala") {
+                            if let Ok(code_txt) = s3_get_object_bounded(&ctx, &bucket, &key, 1024 * 1024).await {
+                                if !code_txt.trim().is_empty() {
+                                    fetched_script = Some((code_txt, key_low.ends_with(".sql")));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((script_body, is_sql)) = fetched_script {
+                        let parsed = if is_sql {
+                            parse_sql_script_lineage(&script_body)
+                        } else {
+                            parse_python_or_notebook_code(&script_body, &[])
+                        };
+                        let redacted_snippet: String =
+                            redact_script_secrets(&script_body).chars().take(16_000).collect();
+                        let (mut mnodes, medges) = materialize_code_lineage(
+                            job_nid.clone(),
+                            jname.clone(),
+                            format!("AWS GLUE ETL JOB · {}", ctx.region),
+                            "athena".to_string(),
+                            redacted_snippet,
+                            parsed,
+                            database,
+                        );
+                        for mn in &mut mnodes {
+                            if mn.id == job_nid {
+                                if !job_desc.is_empty() && mn.description.is_empty() {
+                                    mn.description = job_desc.clone();
+                                }
+                                mn.metadata.push(format!("Glue Version: {}", glue_ver));
+                                if !safe_loc.is_empty() {
+                                    mn.metadata.push(format!("Script: {}", safe_loc));
+                                }
+                            }
+                        }
+                        nodes.extend(mnodes);
+                        edges.extend(medges);
+                    } else {
                         nodes.push(ExternalUpstreamNode {
                             id: job_nid.clone(),
                             stage: "upstream_code".to_string(),
                             label: jname.clone(),
-                            subtitle: format!("AWS GLUE ETL JOB · {}", cfg.region),
+                            subtitle: format!("AWS GLUE ETL JOB · {}", ctx.region),
                             engine: "athena".to_string(),
                             detail_code: format!(
                                 "-- AWS Glue ETL Job: {}\n-- Script: {}\n-- Glue Version: {}",
-                                jname,
-                                safe_loc,
-                                job.get("GlueVersion").and_then(|v| v.as_str()).unwrap_or("4.0")
+                                jname, safe_loc, glue_ver
                             ),
-                            description: job.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            description: job_desc,
                             metadata: vec![format!("Script: {}", safe_loc)],
                         });
-                        if !safe_loc.is_empty() {
-                            let sid = format!("src:s3:{}", slug(&safe_loc));
-                            nodes.push(ExternalUpstreamNode {
-                                id: sid.clone(),
-                                stage: "source_system".to_string(),
-                                label: safe_loc.rsplit('/').next().unwrap_or(&safe_loc).to_string(),
-                                subtitle: "AMAZON S3 · Glue Script".to_string(),
-                                engine: "s3".to_string(),
-                                detail_code: format!("-- S3 Script Location: {}", safe_loc),
-                                description: String::new(),
-                                metadata: vec![safe_loc],
-                            });
-                            edges.push(ExternalUpstreamEdge {
-                                from_id: sid,
-                                to_id: job_nid.clone(),
-                                target_db: String::new(),
-                                target_schema: String::new(),
-                                target_table: String::new(),
-                                edge_type: "source_to_code".to_string(),
-                                label: "S3 script".to_string(),
-                            });
-                        }
+                    }
+
+                    if !safe_loc.is_empty() {
+                        let sid = format!("src:s3:{}", slug(&safe_loc));
+                        nodes.push(ExternalUpstreamNode {
+                            id: sid.clone(),
+                            stage: "source_system".to_string(),
+                            label: safe_loc.rsplit('/').next().unwrap_or(&safe_loc).to_string(),
+                            subtitle: "AMAZON S3 · Glue Script".to_string(),
+                            engine: "s3".to_string(),
+                            detail_code: format!("-- S3 Script Location: {}", safe_loc),
+                            description: String::new(),
+                            metadata: vec![safe_loc],
+                        });
+                        edges.push(ExternalUpstreamEdge {
+                            from_id: sid,
+                            to_id: job_nid.clone(),
+                            target_db: String::new(),
+                            target_schema: String::new(),
+                            target_table: String::new(),
+                            edge_type: "source_to_code".to_string(),
+                            label: "S3 script".to_string(),
+                        });
                     }
                 }
-                Err(e) => warnings.push(format!("AWS Glue GetJobs skipped: {}", e)),
             }
+            Err(e) => warnings.push(format!("AWS Glue GetJobs skipped: {}", e)),
+        }
         }
     }
 
-    // B. External S3 Locations from Athena table DDLs (`SHOW CREATE TABLE` on up to 20 tables)
+    // B. External S3 Locations from Athena table DDLs (`SHOW CREATE TABLE` on up to 20 tables, bounded concurrency — M21)
     if let Ok(objs) = dispatcher::list_objects(profile, database).await {
-        for obj in objs.into_iter().filter(|o| o.kind.eq_ignore_ascii_case("TABLE")).take(20) {
-            if let Ok(ddl) = dispatcher::script_object(profile, database, &obj.schema, &obj.name, "TABLE").await {
+        use futures_util::stream::{self, StreamExt};
+        let table_objs: Vec<_> = objs
+            .into_iter()
+            .filter(|o| o.kind.eq_ignore_ascii_case("TABLE"))
+            .take(20)
+            .collect();
+        let ddl_results: Vec<(crate::models::ObjectItem, Result<String, String>)> =
+            stream::iter(table_objs.into_iter().map(|obj| async move {
+                let res = dispatcher::script_object(profile, database, &obj.schema, &obj.name, "TABLE").await;
+                (obj, res)
+            }))
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        for (obj, ddl_res) in ddl_results {
+            if let Ok(ddl) = ddl_res {
                 let parsed = parse_sql_script_lineage(&ddl);
                 for (s_eng, s_lbl, s_det) in parsed.source_systems {
+                    if s_eng.eq_ignore_ascii_case("s3") {
+                        if let Some((b, _)) = parse_s3_uri(&s_det).or_else(|| parse_s3_uri(&s_lbl)) {
+                            push_s3_hint(b, "openlineage/".to_string());
+                        }
+                    }
                     let sid = format!("src:{}:{}", slug(&s_eng), slug(&s_lbl));
                     nodes.push(ExternalUpstreamNode {
                         id: sid.clone(),
                         stage: "source_system".to_string(),
                         label: s_lbl,
-                        subtitle: format!("AMAZON S3 · External Location"),
+                        subtitle: "AMAZON S3 · External Location".to_string(),
                         engine: s_eng,
                         detail_code: s_det,
                         description: String::new(),
@@ -1396,65 +1696,149 @@ async fn collect_athena_glue_upstream(
         }
     }
 
+    if !s3_hints.is_empty() {
+        let id_key = crate::entra_sso::shared_identity_key(
+            &profile.id,
+            &profile.group,
+            &profile.tenant_id,
+            &profile.username,
+        );
+        if let Ok(mut g) = AWS_S3_HINTS_CACHE.lock() {
+            g.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(600));
+            if g.len() >= 64 {
+                if let Some(oldest) = g.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert((id_key, profile.id.clone(), aws_profile_disc(profile)), (s3_hints, Instant::now()));
+        }
+    }
+
     (nodes, edges, warnings)
 }
 
-/// Minimal pure-Rust AWS SigV4 signed `AWSGlue.GetJobs` POST call.
-async fn fetch_aws_glue_jobs(
-    region: &str,
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-) -> Result<Vec<Value>, String> {
-    let reg = region.trim().to_ascii_lowercase();
-    let reg_valid = !reg.is_empty()
+fn is_valid_aws_region(reg: &str) -> bool {
+    !reg.is_empty()
         && reg.len() <= 32
         && reg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !reg.starts_with('-')
-        && !reg.ends_with('-');
-    if !reg_valid {
+        && !reg.ends_with('-')
+}
+
+fn is_valid_s3_bucket(bucket: &str) -> bool {
+    bucket.len() >= 3
+        && bucket.len() <= 63
+        && !bucket.starts_with('.')
+        && !bucket.ends_with('.')
+        && !bucket.starts_with('-')
+        && !bucket.ends_with('-')
+        && !bucket.contains("..")
+        && !bucket.contains(".-")
+        && !bucket.contains("-.")
+        && bucket
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
+fn is_valid_s3_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 1024
+        && !key.contains('?')
+        && !key.contains('#')
+        && !key.contains('\\')
+        && !key.chars().any(|c| c.is_control())
+        && key.split('/').all(|seg| seg != "." && seg != "..")
+}
+
+/// Strictly parse `s3://bucket/key` or `s3a://bucket/key` into validated `(bucket, key)`.
+fn parse_s3_uri(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let rest = if low.starts_with("s3://") {
+        &trimmed[5..]
+    } else if low.starts_with("s3a://") {
+        &trimmed[6..]
+    } else if low.starts_with("s3n://") {
+        &trimmed[6..]
+    } else {
+        return None;
+    };
+    let (bucket_raw, key_raw) = match rest.split_once('/') {
+        Some((b, k)) => (b, k),
+        None => (rest, ""),
+    };
+    let bucket = bucket_raw.trim().to_ascii_lowercase();
+    if !is_valid_s3_bucket(&bucket) {
+        return None;
+    }
+    let key = key_raw.trim().trim_start_matches('/').to_string();
+    if !key.is_empty() && !is_valid_s3_key(&key) {
+        return None;
+    }
+    Some((bucket, key))
+}
+
+/// RFC 3986 percent-encoding for AWS SigV4 (unreserved: `A-Za-z0-9-_.~`, keeping `/` when `encode_slash == false`).
+fn sigv4_uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved || (!encode_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Safely extract `<Key>` entries from an S3 ListObjectsV2 XML response without external XML deps.
+fn parse_s3_list_objects_xml(xml: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Key>") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find("</Key>") else {
+            break;
+        };
+        let raw = after[..end].trim();
+        let unescaped = raw
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        if is_valid_s3_key(&unescaped) {
+            keys.push(unescaped);
+            if keys.len() >= 50 {
+                break;
+            }
+        }
+        rest = &after[end + 6..];
+    }
+    keys
+}
+
+/// Pure-Rust SigV4 signed `AWSGlue.GetJobs` POST call using resolved AWS credentials (SSO/Profile/Keys).
+async fn fetch_aws_glue_jobs_signed(ctx: &crate::athena::AwsSigningContext) -> Result<Vec<Value>, String> {
+    let reg = ctx.region.trim().to_ascii_lowercase();
+    if !is_valid_aws_region(&reg) {
         return Err("Invalid AWS region for Glue.".to_string());
     }
-    let trimmed_st = session_token.map(str::trim).filter(|s| !s.is_empty());
     let host = format!("glue.{}.amazonaws.com", reg);
     let url = format!("https://{}/", host);
-    let body = r#"{"MaxResults":25}"#;
-    let now = chrono::Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
-
-    let payload_hash = hex_lower(&Sha256::digest(body.as_bytes()));
-    let mut canonical_headers = format!(
-        "content-type:application/x-amz-json-1.1\nhost:{}\nx-amz-date:{}\n",
-        host, amz_date
-    );
-    let mut signed_headers = "content-type;host;x-amz-date".to_string();
-    if let Some(st) = trimmed_st {
-        canonical_headers.push_str(&format!("x-amz-security-token:{}\n", st));
-        signed_headers.push_str(";x-amz-security-token");
-    }
-    canonical_headers.push_str("x-amz-target:AWSGlue.GetJobs\n");
-    signed_headers.push_str(";x-amz-target");
-
-    let canonical_req = format!(
-        "POST\n/\n\n{}\n{}\n{}",
-        canonical_headers, signed_headers, payload_hash
-    );
-    let cred_scope = format!("{}/{}/glue/aws4_request", date_stamp, reg);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date,
-        cred_scope,
-        hex_lower(&Sha256::digest(canonical_req.as_bytes()))
-    );
-    let k_date = hmac_sha256(format!("AWS4{}", secret_key).as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, reg.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"glue");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-    let auth_header = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-        access_key, cred_scope, signed_headers, sig
+    let body = br#"{"MaxResults":25}"#;
+    let signed = ctx.sign_request(
+        "POST",
+        &host,
+        "/",
+        "",
+        "glue",
+        &[
+            ("content-type", "application/x-amz-json-1.1"),
+            ("x-amz-target", "AWSGlue.GetJobs"),
+        ],
+        body,
     );
 
     let client = reqwest::Client::builder()
@@ -1464,17 +1848,38 @@ async fn fetch_aws_glue_jobs(
         .map_err(|e| e.to_string())?;
     let mut req = client
         .post(&url)
-        .header("Content-Type", "application/x-amz-json-1.1")
-        .header("X-Amz-Date", &amz_date)
-        .header("X-Amz-Target", "AWSGlue.GetJobs")
-        .header("Authorization", auth_header)
-        .body(body);
-    if let Some(st) = trimmed_st {
-        req = req.header("X-Amz-Security-Token", st);
+        .header("host", &host)
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", "AWSGlue.GetJobs")
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.payload_hash)
+        .header("authorization", &signed.authorization)
+        .body(body.as_slice());
+    if let Some(ref st) = signed.session_token {
+        req = req.header("x-amz-security-token", st);
     }
     let resp = req.send().await.map_err(|e| format!("Glue HTTP error: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("Glue GetJobs HTTP {}", resp.status().as_u16()));
+        let code = resp.status().as_u16();
+        let detail = read_bounded_text(resp, 4096)
+            .await
+            .ok()
+            .and_then(|txt| {
+                serde_json::from_str::<Value>(&txt).ok().map(|v| {
+                    let typ = v.get("__type").and_then(|x| x.as_str()).unwrap_or("");
+                    let msg = v
+                        .get("message")
+                        .or_else(|| v.get("Message"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    format!("{} {}", typ, msg).trim().to_string()
+                })
+            })
+            .filter(|s| !s.is_empty());
+        return Err(match detail {
+            Some(d) => format!("Glue GetJobs HTTP {}: {}", code, d),
+            None => format!("Glue GetJobs HTTP {}", code),
+        });
     }
     let val = read_bounded_json(resp, 8 * 1024 * 1024).await?;
     Ok(val
@@ -1484,36 +1889,140 @@ async fn fetch_aws_glue_jobs(
         .unwrap_or_default())
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
+/// Build S3 `(host, canonical_uri)` using virtual-hosted style normally, or path-style when
+/// bucket contains dots (`.`) so RFC 6125 wildcard TLS verification (`*.s3.<region>.amazonaws.com`) never fails.
+fn s3_host_and_uri(bucket: &str, region: &str, encoded_key_opt: Option<&str>) -> (String, String) {
+    if bucket.contains('.') {
+        let host = format!("s3.{}.amazonaws.com", region);
+        let uri = match encoded_key_opt {
+            Some(ek) => format!("/{}/{}", bucket, ek),
+            None => format!("/{}", bucket),
+        };
+        (host, uri)
     } else {
-        k_block[..key.len()].copy_from_slice(key);
+        let host = format!("{}.s3.{}.amazonaws.com", bucket, region);
+        let uri = match encoded_key_opt {
+            Some(ek) => format!("/{}", ek),
+            None => "/".to_string(),
+        };
+        (host, uri)
     }
-    let mut i_pad = [0x36u8; 64];
-    let mut o_pad = [0x5cu8; 64];
-    for i in 0..64 {
-        i_pad[i] ^= k_block[i];
-        o_pad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(i_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+/// Extract `<Code>` / `<Message>` from an S3 XML error body (bounded to 4 KB) so ExpiredToken surfaces cleanly.
+fn parse_s3_error_xml(xml: &str) -> Option<String> {
+    let tag = |name: &str| -> Option<String> {
+        let open = format!("<{}>", name);
+        let close = format!("</{}>", name);
+        let s = xml.find(&open)? + open.len();
+        let e = xml[s..].find(&close)?;
+        Some(xml[s..s + e].trim().to_string())
+    };
+    let code = tag("Code").unwrap_or_default();
+    let msg = tag("Message").unwrap_or_default();
+    let combined = format!("{} {}", code, msg).trim().to_string();
+    if combined.is_empty() { None } else { Some(combined) }
+}
+
+/// Pure-Rust SigV4 signed S3 ListObjectsV2 (returns up to `max_keys` validated object keys).
+async fn s3_list_objects_v2(
+    ctx: &crate::athena::AwsSigningContext,
+    bucket: &str,
+    prefix: &str,
+    max_keys: usize,
+) -> Result<Vec<String>, String> {
+    let reg = ctx.region.trim().to_ascii_lowercase();
+    let b = bucket.trim().to_ascii_lowercase();
+    if !is_valid_aws_region(&reg) || !is_valid_s3_bucket(&b) {
+        return Err("Invalid AWS S3 region or bucket.".to_string());
+    }
+    let clean_prefix = prefix.trim().trim_start_matches('/');
+    if !clean_prefix.is_empty() && !is_valid_s3_key(clean_prefix) {
+        return Err("Invalid AWS S3 prefix.".to_string());
+    }
+    let (host, canonical_uri) = s3_host_and_uri(&b, &reg, None);
+    // SigV4 requires canonical query string parameters sorted lexicographically by parameter name
+    let query = format!(
+        "list-type=2&max-keys={}&prefix={}",
+        max_keys.clamp(1, 50),
+        sigv4_uri_encode(clean_prefix, true)
+    );
+    let url = format!("https://{}{}?{}", host, canonical_uri, query);
+    let signed = ctx.sign_request("GET", &host, &canonical_uri, &query, "s3", &[], b"");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .get(&url)
+        .header("host", &host)
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.payload_hash)
+        .header("authorization", &signed.authorization);
+    if let Some(ref st) = signed.session_token {
+        req = req.header("x-amz-security-token", st);
+    }
+    let resp = req.send().await.map_err(|e| format!("S3 ListObjectsV2 failed: {}", e))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let detail = read_bounded_text(resp, 4096)
+            .await
+            .ok()
+            .and_then(|x| parse_s3_error_xml(&x));
+        return Err(match detail {
+            Some(d) => format!("S3 ListObjectsV2 HTTP {}: {}", code, d),
+            None => format!("S3 ListObjectsV2 HTTP {}", code),
+        });
+    }
+    let xml = read_bounded_text(resp, 2 * 1024 * 1024).await?;
+    Ok(parse_s3_list_objects_xml(&xml))
+}
+
+/// Pure-Rust SigV4 signed S3 GetObject with strict bucket/key validation and bounded streaming read.
+async fn s3_get_object_bounded(
+    ctx: &crate::athena::AwsSigningContext,
+    bucket: &str,
+    key: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let reg = ctx.region.trim().to_ascii_lowercase();
+    let b = bucket.trim().to_ascii_lowercase();
+    let k = key.trim().trim_start_matches('/');
+    if !is_valid_aws_region(&reg) || !is_valid_s3_bucket(&b) || !is_valid_s3_key(k) {
+        return Err("Invalid AWS S3 region, bucket, or key.".to_string());
+    }
+    let encoded_k = sigv4_uri_encode(k, false);
+    let (host, canonical_uri) = s3_host_and_uri(&b, &reg, Some(&encoded_k));
+    let url = format!("https://{}{}", host, canonical_uri);
+    let signed = ctx.sign_request("GET", &host, &canonical_uri, "", "s3", &[], b"");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .get(&url)
+        .header("host", &host)
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.payload_hash)
+        .header("authorization", &signed.authorization);
+    if let Some(ref st) = signed.session_token {
+        req = req.header("x-amz-security-token", st);
+    }
+    let resp = req.send().await.map_err(|e| format!("S3 GetObject failed: {}", e))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let detail = read_bounded_text(resp, 4096)
+            .await
+            .ok()
+            .and_then(|x| parse_s3_error_xml(&x));
+        return Err(match detail {
+            Some(d) => format!("S3 GetObject HTTP {}: {}", code, d),
+            None => format!("S3 GetObject HTTP {}", code),
+        });
+    }
+    read_bounded_text(resp, max_bytes).await
 }
 
 // ============================================================================
@@ -2198,6 +2707,898 @@ async fn collect_sqlite_upstream(
     (nodes, edges, warnings)
 }
 
+// ============================================================================
+// v1.1.0 Runtime Catalog & Query-History Lineage Merger
+// ============================================================================
+
+/// Result of querying a platform's native runtime lineage catalog (Databricks Unity Catalog,
+/// Snowflake `ACCOUNT_USAGE.ACCESS_HISTORY`, BigQuery Dataplex Data Lineage, Fabric/AWS OpenLineage).
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeCatalogResult {
+    pub nodes: Vec<ExternalUpstreamNode>,
+    pub edges: Vec<ExternalUpstreamEdge>,
+    pub column_edges: Vec<ExternalColumnLineageEdge>,
+    pub runtime_sources: Vec<String>,
+    pub warnings: Vec<String>,
+    pub had_error: bool,
+}
+
+/// Best-effort runtime catalog lineage collection for supported cloud platforms (cached 10 min).
+/// Silently degrades (zero false errors) if the user lacks governance/admin catalog privileges.
+pub async fn collect_runtime_catalog_lineage(
+    profile: &ConnectionProfile,
+    database: &str,
+    table_hints: &[String],
+) -> RuntimeCatalogResult {
+    let eff_db = if database.trim().is_empty() {
+        profile.database.trim()
+    } else {
+        database.trim()
+    };
+    let id_key = crate::entra_sso::shared_identity_key(
+        &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+    );
+    let target_disc = if profile.engine == EngineKind::Athena {
+        aws_profile_disc(profile)
+    } else if !profile.host.trim().is_empty() {
+        profile.host.trim().to_string()
+    } else if !profile.account.trim().is_empty() {
+        profile.account.trim().to_string()
+    } else if !profile.project_id.trim().is_empty() {
+        profile.project_id.trim().to_string()
+    } else {
+        profile.warehouse.trim().to_string()
+    };
+    let hints_disc = if profile.engine == EngineKind::Bigquery {
+        let mut h: Vec<String> = table_hints.iter().take(25).map(|s| s.to_ascii_lowercase()).collect();
+        h.sort();
+        h.join(",")
+    } else {
+        String::new()
+    };
+    let cache_key: UpstreamCacheKey = (
+        id_key,
+        profile.id.clone(),
+        format!("{:?}", profile.engine),
+        target_disc,
+        format!("{}:{}", profile.warehouse.trim(), hints_disc),
+        eff_db.to_string(),
+    );
+    if let Ok(g) = RUNTIME_CATALOG_CACHE.lock() {
+        if let Some((ns, es, cs, srcs, ts)) = g.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return RuntimeCatalogResult {
+                    nodes: ns.clone(),
+                    edges: es.clone(),
+                    column_edges: cs.clone(),
+                    runtime_sources: srcs.clone(),
+                    warnings: Vec::new(),
+                    had_error: false,
+                };
+            }
+        }
+    }
+
+    let (res, should_cache) = match profile.engine {
+        EngineKind::Databricks => {
+            let r = collect_databricks_runtime_catalog(profile, eff_db).await;
+            let ok = !r.had_error;
+            (r, ok)
+        }
+        EngineKind::Snowflake => {
+            let r = collect_snowflake_runtime_catalog(profile, eff_db).await;
+            let ok = !r.had_error;
+            (r, ok)
+        }
+        EngineKind::Bigquery => {
+            let r = collect_bigquery_dataplex_lineage(profile, eff_db, table_hints).await;
+            let ok = !r.had_error;
+            (r, ok)
+        }
+        EngineKind::Fabric => {
+            let r = collect_fabric_runtime_lineage(profile, eff_db).await;
+            let ok = !r.had_error;
+            (r, ok)
+        }
+        EngineKind::Athena => {
+            let (r, ok) = collect_aws_s3_runtime_lineage(profile, eff_db).await;
+            let cache_ok = ok && !r.had_error;
+            (r, cache_ok)
+        }
+        _ => (RuntimeCatalogResult::default(), true),
+    };
+
+    if should_cache {
+        if let Ok(mut g) = RUNTIME_CATALOG_CACHE.lock() {
+            g.retain(|_, (_, _, _, _, ts)| ts.elapsed() < Duration::from_secs(600));
+            if g.len() >= 64 {
+                if let Some(oldest_k) = g
+                    .iter()
+                    .min_by_key(|(_, (_, _, _, _, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest_k);
+                }
+            }
+            g.insert(
+                cache_key,
+                (
+                    res.nodes.clone(),
+                    res.edges.clone(),
+                    res.column_edges.clone(),
+                    res.runtime_sources.clone(),
+                    Instant::now(),
+                ),
+            );
+        }
+    }
+    res
+}
+
+/// Parse Databricks `system.access.table_lineage` & `system.access.column_lineage` rows into runtime edges.
+pub(crate) fn parse_databricks_runtime_rows(
+    table_rows: &[Vec<Option<String>>],
+    col_rows: &[Vec<Option<String>>],
+) -> RuntimeCatalogResult {
+    let mut out = RuntimeCatalogResult::default();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+    let mut seen_cols: HashSet<String> = HashSet::new();
+
+    for r in table_rows {
+        let src_full = cell(r, 0);
+        let tgt_full = cell(r, 1);
+        let entity_type = cell(r, 2);
+        let entity_id = cell(r, 3);
+        let (Some((sdb, ssch, stbl)), Some((tdb, tsch, ttbl))) =
+            (split_table_identifier(&src_full), split_table_identifier(&tgt_full))
+        else {
+            continue;
+        };
+        if sdb.eq_ignore_ascii_case(&tdb)
+            && ssch.eq_ignore_ascii_case(&tsch)
+            && stbl.eq_ignore_ascii_case(&ttbl)
+        {
+            continue;
+        }
+        let job_key = if !entity_id.is_empty() {
+            format!("{}_{}", if entity_type.is_empty() { "uc_job" } else { &entity_type }, entity_id)
+        } else {
+            format!("uc_lineage_{}", ttbl)
+        };
+        let nid = format!("code:dbx_uc:{}", slug(&job_key));
+        if seen_nodes.insert(nid.clone()) {
+            let et_lbl = if entity_type.is_empty() { "UNITY CATALOG JOB" } else { entity_type.as_str() };
+            out.nodes.push(ExternalUpstreamNode {
+                id: nid.clone(),
+                stage: "upstream_code".to_string(),
+                label: if !entity_id.is_empty() {
+                    format!("UC {} #{}", et_lbl, entity_id)
+                } else {
+                    format!("UC Pipeline → {}", ttbl)
+                },
+                subtitle: "DATABRICKS UNITY CATALOG · RUNTIME LINEAGE".to_string(),
+                engine: "databricks".to_string(),
+                detail_code: format!(
+                    "-- Verified from system.access.table_lineage\n-- Entity: {} ({})\n-- {} -> {}",
+                    et_lbl, entity_id, src_full, tgt_full
+                ),
+                description: String::new(),
+                metadata: vec!["Verified via Runtime Catalog (Databricks Unity Catalog)".to_string()],
+            });
+        }
+        let rk = format!("r:{}:{}:{}:{}", nid, sdb, ssch, stbl).to_ascii_lowercase();
+        if seen_edges.insert(rk) {
+            out.edges.push(ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: nid.clone(),
+                target_db: sdb,
+                target_schema: ssch,
+                target_table: stbl,
+                edge_type: "code_reads_table".to_string(),
+                label: "runtime read".to_string(),
+            });
+        }
+        let wk = format!("w:{}:{}:{}:{}", nid, tdb, tsch, ttbl).to_ascii_lowercase();
+        if seen_edges.insert(wk) {
+            out.edges.push(ExternalUpstreamEdge {
+                from_id: nid,
+                to_id: String::new(),
+                target_db: tdb,
+                target_schema: tsch,
+                target_table: ttbl,
+                edge_type: "code_writes_table".to_string(),
+                label: "runtime write".to_string(),
+            });
+        }
+    }
+
+    for r in col_rows {
+        let src_full = cell(r, 0);
+        let src_col = cell(r, 1);
+        let tgt_full = cell(r, 2);
+        let tgt_col = cell(r, 3);
+        if src_col.is_empty() || tgt_col.is_empty() {
+            continue;
+        }
+        let (Some((sdb, ssch, stbl)), Some((tdb, tsch, ttbl))) =
+            (split_table_identifier(&src_full), split_table_identifier(&tgt_full))
+        else {
+            continue;
+        };
+        let ck = format!(
+            "{}.{}.{}.{}->{}.{}.{}.{}",
+            sdb, ssch, stbl, src_col, tdb, tsch, ttbl, tgt_col
+        )
+        .to_ascii_lowercase();
+        if seen_cols.insert(ck) {
+            out.column_edges.push(ExternalColumnLineageEdge {
+                source_db: sdb,
+                source_schema: ssch,
+                source_table: stbl,
+                source_column: src_col,
+                target_db: tdb,
+                target_schema: tsch,
+                target_table: ttbl,
+                target_column: tgt_col,
+                transform: "runtime".to_string(),
+            });
+        }
+    }
+
+    if !out.edges.is_empty() || !out.column_edges.is_empty() {
+        out.runtime_sources
+            .push("Databricks Unity Catalog".to_string());
+    }
+    out
+}
+
+async fn collect_databricks_runtime_catalog(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> RuntimeCatalogResult {
+    let tbl_sql = "SELECT source_table_full_name, target_table_full_name, COALESCE(entity_type, 'JOB'), COALESCE(CAST(entity_id AS STRING), '') \
+                   FROM system.access.table_lineage \
+                   WHERE event_time >= current_timestamp() - INTERVAL 30 DAYS \
+                     AND source_table_full_name IS NOT NULL AND target_table_full_name IS NOT NULL \
+                   GROUP BY 1, 2, 3, 4 LIMIT 400";
+    let col_sql = "SELECT source_table_full_name, source_column_name, target_table_full_name, target_column_name \
+                   FROM system.access.column_lineage \
+                   WHERE event_time >= current_timestamp() - INTERVAL 30 DAYS \
+                     AND source_table_full_name IS NOT NULL AND target_table_full_name IS NOT NULL \
+                     AND source_column_name IS NOT NULL AND target_column_name IS NOT NULL \
+                   GROUP BY 1, 2, 3, 4 LIMIT 800";
+    let (tbl_res, col_res) = tokio::join!(
+        run_meta_rows(profile, database, tbl_sql, 400),
+        run_meta_rows(profile, database, col_sql, 800),
+    );
+    let mut warnings = Vec::new();
+    let mut had_error = false;
+    let trows = match tbl_res {
+        Ok(r) => r,
+        Err(e) => {
+            had_error = true;
+            warnings.push(format!("Databricks Unity Catalog table_lineage unavailable: {}", e));
+            Vec::new()
+        }
+    };
+    let crows = match col_res {
+        Ok(r) => r,
+        Err(e) => {
+            had_error = true;
+            warnings.push(format!("Databricks Unity Catalog column_lineage unavailable: {}", e));
+            Vec::new()
+        }
+    };
+    let mut out = parse_databricks_runtime_rows(&trows, &crows);
+    out.warnings.extend(warnings);
+    out.had_error = had_error;
+    out
+}
+
+/// Parse Snowflake `SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY` JSON rows (`direct_objects_accessed`, `objects_modified`).
+pub(crate) fn parse_snowflake_access_history_rows(
+    rows: &[Vec<Option<String>>],
+) -> RuntimeCatalogResult {
+    let mut out = RuntimeCatalogResult::default();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+    let mut seen_cols: HashSet<String> = HashSet::new();
+
+    for r in rows {
+        let accessed_raw = cell(r, 0);
+        let modified_raw = cell(r, 1);
+        let query_id = cell(r, 2);
+        let (Ok(accessed), Ok(modified)) = (
+            serde_json::from_str::<Value>(&accessed_raw),
+            serde_json::from_str::<Value>(&modified_raw),
+        ) else {
+            continue;
+        };
+        let (Some(acc_arr), Some(mod_arr)) = (accessed.as_array(), modified.as_array()) else {
+            continue;
+        };
+        if acc_arr.is_empty() || mod_arr.is_empty() {
+            continue;
+        }
+
+        let mut src_tables: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        for obj in acc_arr {
+            let oname = obj.get("objectName").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some((sdb, ssch, stbl)) = split_table_identifier(oname) {
+                let cols: Vec<String> = obj
+                    .get("columns")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("columnName").and_then(|v| v.as_str()).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                src_tables.push((sdb, ssch, stbl, cols));
+            }
+        }
+        if src_tables.is_empty() {
+            continue;
+        }
+
+        for mobj in mod_arr {
+            let mname = mobj.get("objectName").and_then(|v| v.as_str()).unwrap_or("");
+            let Some((tdb, tsch, ttbl)) = split_table_identifier(mname) else {
+                continue;
+            };
+            let nid = format!("code:sf_access_hist:{}", slug(&format!("{}_{}", tsch, ttbl)));
+            if seen_nodes.insert(nid.clone()) {
+                out.nodes.push(ExternalUpstreamNode {
+                    id: nid.clone(),
+                    stage: "upstream_code".to_string(),
+                    label: format!("Snowflake ETL → {}", ttbl),
+                    subtitle: "SNOWFLAKE ACCESS_HISTORY · RUNTIME LINEAGE".to_string(),
+                    engine: "snowflake".to_string(),
+                    detail_code: format!(
+                        "-- Verified from SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY\n-- Target: {}\n-- Sample Query ID: {}",
+                        mname, query_id
+                    ),
+                    description: String::new(),
+                    metadata: vec!["Verified via Runtime Catalog (Snowflake ACCESS_HISTORY)".to_string()],
+                });
+            }
+            let wk = format!("w:{}:{}:{}:{}", nid, tdb, tsch, ttbl).to_ascii_lowercase();
+            if seen_edges.insert(wk) {
+                out.edges.push(ExternalUpstreamEdge {
+                    from_id: nid.clone(),
+                    to_id: String::new(),
+                    target_db: tdb.clone(),
+                    target_schema: tsch.clone(),
+                    target_table: ttbl.clone(),
+                    edge_type: "code_writes_table".to_string(),
+                    label: "runtime write".to_string(),
+                });
+            }
+
+            let tgt_cols: Vec<String> = mobj
+                .get("columns")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("columnName").and_then(|v| v.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for (sdb, ssch, stbl, scols) in &src_tables {
+                if sdb.eq_ignore_ascii_case(&tdb)
+                    && ssch.eq_ignore_ascii_case(&tsch)
+                    && stbl.eq_ignore_ascii_case(&ttbl)
+                {
+                    continue;
+                }
+                let rk = format!("r:{}:{}:{}:{}", nid, sdb, ssch, stbl).to_ascii_lowercase();
+                if seen_edges.insert(rk) {
+                    out.edges.push(ExternalUpstreamEdge {
+                        from_id: String::new(),
+                        to_id: nid.clone(),
+                        target_db: sdb.clone(),
+                        target_schema: ssch.clone(),
+                        target_table: stbl.clone(),
+                        edge_type: "code_reads_table".to_string(),
+                        label: "runtime read".to_string(),
+                    });
+                }
+                for sc in scols {
+                    for tc in &tgt_cols {
+                        if sc.eq_ignore_ascii_case(tc) {
+                            let ck = format!(
+                                "{}.{}.{}.{}->{}.{}.{}.{}",
+                                sdb, ssch, stbl, sc, tdb, tsch, ttbl, tc
+                            )
+                            .to_ascii_lowercase();
+                            if seen_cols.insert(ck) {
+                                out.column_edges.push(ExternalColumnLineageEdge {
+                                    source_db: sdb.clone(),
+                                    source_schema: ssch.clone(),
+                                    source_table: stbl.clone(),
+                                    source_column: sc.clone(),
+                                    target_db: tdb.clone(),
+                                    target_schema: tsch.clone(),
+                                    target_table: ttbl.clone(),
+                                    target_column: tc.clone(),
+                                    transform: "runtime".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !out.edges.is_empty() || !out.column_edges.is_empty() {
+        out.runtime_sources
+            .push("Snowflake ACCESS_HISTORY".to_string());
+    }
+    out
+}
+
+async fn collect_snowflake_runtime_catalog(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> RuntimeCatalogResult {
+    let sql = "SELECT TO_JSON(DIRECT_OBJECTS_ACCESSED), TO_JSON(OBJECTS_MODIFIED), QUERY_ID \
+               FROM SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY \
+               WHERE QUERY_START_TIME >= DATEADD(day, -14, CURRENT_TIMESTAMP()) \
+                 AND ARRAY_SIZE(OBJECTS_MODIFIED) > 0 \
+                 AND ARRAY_SIZE(DIRECT_OBJECTS_ACCESSED) > 0 \
+               ORDER BY QUERY_START_TIME DESC LIMIT 250";
+    match run_meta_rows(profile, database, sql, 250).await {
+        Ok(rows) => parse_snowflake_access_history_rows(&rows),
+        Err(e) => RuntimeCatalogResult {
+            warnings: vec![format!("Snowflake ACCESS_HISTORY runtime lineage unavailable: {}", e)],
+            had_error: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// Parse Google BigQuery Dataplex Data Lineage `searchLinks` response into runtime edges.
+pub(crate) fn parse_bigquery_dataplex_links(val: &Value) -> RuntimeCatalogResult {
+    let mut out = RuntimeCatalogResult::default();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+
+    let parse_fqn = |fqn: &str| -> Option<(String, String, String)> {
+        let stripped = fqn.strip_prefix("bigquery:").unwrap_or(fqn);
+        split_table_identifier(stripped)
+    };
+
+    if let Some(links) = val.get("links").and_then(|v| v.as_array()) {
+        for link in links {
+            let src_fqn = link.pointer("/source/fullyQualifiedName").and_then(|v| v.as_str()).unwrap_or("");
+            let tgt_fqn = link.pointer("/target/fullyQualifiedName").and_then(|v| v.as_str()).unwrap_or("");
+            let (Some((sdb, ssch, stbl)), Some((tdb, tsch, ttbl))) =
+                (parse_fqn(src_fqn), parse_fqn(tgt_fqn))
+            else {
+                continue;
+            };
+            if ssch.eq_ignore_ascii_case(&tsch) && stbl.eq_ignore_ascii_case(&ttbl) {
+                continue;
+            }
+            let nid = format!("code:bq_dataplex:{}", slug(&format!("{}_{}", tsch, ttbl)));
+            if seen_nodes.insert(nid.clone()) {
+                out.nodes.push(ExternalUpstreamNode {
+                    id: nid.clone(),
+                    stage: "upstream_code".to_string(),
+                    label: format!("BigQuery Job → {}", ttbl),
+                    subtitle: "BIGQUERY DATAPLEX · RUNTIME LINEAGE".to_string(),
+                    engine: "bigquery".to_string(),
+                    detail_code: format!("-- Verified via Google Dataplex Data Lineage API\n-- {} -> {}", src_fqn, tgt_fqn),
+                    description: String::new(),
+                    metadata: vec!["Verified via Runtime Catalog (BigQuery Dataplex)".to_string()],
+                });
+            }
+            let rk = format!("r:{}:{}:{}:{}", nid, sdb, ssch, stbl).to_ascii_lowercase();
+            if seen_edges.insert(rk) {
+                out.edges.push(ExternalUpstreamEdge {
+                    from_id: String::new(),
+                    to_id: nid.clone(),
+                    target_db: sdb,
+                    target_schema: ssch,
+                    target_table: stbl,
+                    edge_type: "code_reads_table".to_string(),
+                    label: "runtime read".to_string(),
+                });
+            }
+            let wk = format!("w:{}:{}:{}:{}", nid, tdb, tsch, ttbl).to_ascii_lowercase();
+            if seen_edges.insert(wk) {
+                out.edges.push(ExternalUpstreamEdge {
+                    from_id: nid,
+                    to_id: String::new(),
+                    target_db: tdb,
+                    target_schema: tsch,
+                    target_table: ttbl,
+                    edge_type: "code_writes_table".to_string(),
+                    label: "runtime write".to_string(),
+                });
+            }
+        }
+    }
+
+    if !out.edges.is_empty() {
+        out.runtime_sources.push("BigQuery Dataplex Lineage".to_string());
+    }
+    out
+}
+
+async fn collect_bigquery_dataplex_lineage(
+    profile: &ConnectionProfile,
+    database: &str,
+    table_hints: &[String],
+) -> RuntimeCatalogResult {
+    let proj = profile.project_id.trim();
+    if proj.is_empty()
+        || proj.len() > 64
+        || !proj
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return RuntimeCatalogResult::default();
+    }
+    let raw_loc = profile.location.trim();
+    let loc = if !raw_loc.is_empty()
+        && raw_loc.len() <= 32
+        && raw_loc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        raw_loc.to_ascii_lowercase()
+    } else {
+        "us".to_string()
+    };
+    let tok = match crate::bigquery::resolve_token(profile).await {
+        Ok(t) => t,
+        Err(e) => {
+            return RuntimeCatalogResult {
+                warnings: vec![format!("BigQuery Dataplex auth unavailable: {}", e)],
+                had_error: true,
+                ..Default::default()
+            };
+        }
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return RuntimeCatalogResult::default();
+    };
+    let ds = if !database.is_empty() { database } else { profile.database.trim() };
+    if ds.is_empty() {
+        return RuntimeCatalogResult::default();
+    }
+    let url = format!(
+        "https://datalineage.googleapis.com/v1/projects/{}/locations/{}:searchLinks",
+        proj, loc
+    );
+    let mut combined = RuntimeCatalogResult::default();
+    if table_hints.len() > 25 {
+        combined.warnings.push(format!(
+            "BigQuery Dataplex lineage queried first 25 of {} tables; focus a specific table for targeted lookup.",
+            table_hints.len()
+        ));
+    }
+    'tables: for tbl in table_hints.iter().take(25) {
+        let fqn = format!("bigquery:{}.{}.{}", proj, ds, tbl);
+        let mut page_token: Option<String> = None;
+        for page_idx in 0..3 {
+            let mut body = serde_json::json!({
+                "target": { "fullyQualifiedName": fqn },
+                "pageSize": 50
+            });
+            if let Some(ref pt) = page_token {
+                body["pageToken"] = serde_json::Value::String(pt.clone());
+            }
+            match client.post(&url).bearer_auth(&tok).json(&body).send().await {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        match read_bounded_json(resp, 4 * 1024 * 1024).await {
+                            Ok(val) => {
+                                let part = parse_bigquery_dataplex_links(&val);
+                                combined.nodes.extend(part.nodes);
+                                combined.edges.extend(part.edges);
+                                for s in part.runtime_sources {
+                                    if !combined.runtime_sources.contains(&s) {
+                                        combined.runtime_sources.push(s);
+                                    }
+                                }
+                                let next_pt = val
+                                    .get("nextPageToken")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                                if next_pt.is_none() {
+                                    break;
+                                }
+                                if page_idx == 2 {
+                                    combined.warnings.push(format!(
+                                        "BigQuery Dataplex links for '{}.{}' truncated after 3 pages (150 links).",
+                                        ds, tbl
+                                    ));
+                                }
+                                page_token = next_pt;
+                            }
+                            Err(e) => {
+                                combined.had_error = true;
+                                combined.warnings.push(format!("BigQuery Dataplex response parse error: {}", e));
+                                break;
+                            }
+                        }
+                    } else {
+                        let code = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        combined.had_error = true;
+                        combined.warnings.push(format!(
+                            "BigQuery Dataplex searchLinks HTTP {}: {}",
+                            code,
+                            txt.chars().take(180).collect::<String>()
+                        ));
+                        if code == 401 || code == 403 || code == 404 {
+                            break 'tables;
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    combined.had_error = true;
+                    combined.warnings.push(format!("BigQuery Dataplex request failed: {}", e));
+                    break 'tables;
+                }
+            }
+        }
+    }
+    combined
+}
+
+/// Microsoft Fabric Runtime Lineage Merger:
+/// Scans `Files/openlineage/` inside the Lakehouse via OneLake DFS REST API (best-effort)
+/// for Spark OpenLineage JSON/NDJSON events (exact runtime table & column lineage).
+async fn collect_fabric_runtime_lineage(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> RuntimeCatalogResult {
+    let mut combined = RuntimeCatalogResult::default();
+    let tok = match crate::entra_sso::get_access_token_for_group(
+        &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+        crate::entra_sso::SCOPE_POWERBI,
+        crate::entra_sso::TAG_POWERBI,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            combined.had_error = true;
+            combined.warnings.push(format!("Fabric OpenLineage auth unavailable: {}", e));
+            return combined;
+        }
+    };
+
+    let id_key = crate::entra_sso::shared_identity_key(
+        &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+    );
+    let ws_id = FABRIC_WS_FOR_DB_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(&(id_key, profile.host.to_ascii_lowercase(), database.to_ascii_lowercase()))
+                .map(|(wid, _, _)| wid.clone())
+        });
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return combined;
+    };
+
+    if let Some(wid) = ws_id {
+        if !database.is_empty()
+            && wid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && database.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            let ol_list_url = format!(
+                "https://onelake.dfs.fabric.microsoft.com/{}/{}.Lakehouse/Files/openlineage?resource=filesystem&recursive=false",
+                wid, database
+            );
+            if let Ok(resp) = client.get(&ol_list_url).bearer_auth(&tok).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = read_bounded_json(resp, 2 * 1024 * 1024).await {
+                        let expected_prefix = format!("{}.lakehouse/files/openlineage/", database.to_ascii_lowercase());
+                        if let Some(paths) = val.get("paths").and_then(|v| v.as_array()) {
+                            for p in paths.iter().take(20) {
+                                let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let rel = name.trim_start_matches('/');
+                                let low = rel.to_ascii_lowercase();
+                                let safe_rel = !rel.is_empty()
+                                    && low.starts_with(&expected_prefix)
+                                    && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
+                                    && !rel.contains('?')
+                                    && !rel.contains('#')
+                                    && !rel.contains('\\')
+                                    && !rel.contains('%')
+                                    && !rel.chars().any(|c| c.is_control())
+                                    && rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+                                if !safe_rel {
+                                    continue;
+                                }
+                                let file_url = format!(
+                                    "https://onelake.dfs.fabric.microsoft.com/{}/{}",
+                                    wid,
+                                    rel
+                                );
+                                if let Ok(fresp) = client.get(&file_url).bearer_auth(&tok).send().await {
+                                    if fresp.status().is_success() {
+                                        if let Ok(txt) = read_bounded_text(fresp, 4 * 1024 * 1024).await {
+                                            let (ns, es, cs) = parse_openlineage_events_json(&txt);
+                                            if !ns.is_empty() || !es.is_empty() {
+                                                if !combined.runtime_sources.iter().any(|s| s == "Fabric OpenLineage") {
+                                                    combined.runtime_sources.push("Fabric OpenLineage".to_string());
+                                                }
+                                                combined.nodes.extend(ns);
+                                                combined.edges.extend(es);
+                                                combined.column_edges.extend(cs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    combined
+}
+
+/// AWS Athena / Glue Runtime Lineage Merger:
+/// Scans `s3://<bucket>/openlineage/` (using the Athena connection's resolved AWS SSO/Profile/Keys SigV4 credentials)
+/// for Spark / Glue / EMR OpenLineage JSON/NDJSON events (exact runtime table & column lineage).
+async fn collect_aws_s3_runtime_lineage(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> (RuntimeCatalogResult, bool) {
+    let mut combined = RuntimeCatalogResult::default();
+    let p_clone = profile.clone();
+    let db_clone = database.to_string();
+    let ctx = match tokio::task::spawn_blocking(move || {
+        crate::athena::resolve_aws_signing_context(&p_clone, Some(&db_clone))
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            combined.had_error = true;
+            combined.warnings.push(format!("AWS S3 OpenLineage credentials unavailable: {}", e));
+            return (combined, false);
+        }
+        Err(e) => {
+            combined.had_error = true;
+            combined.warnings.push(format!("AWS S3 OpenLineage signing task failed: {}", e));
+            return (combined, false);
+        }
+    };
+
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut push_target = |bucket: String, prefix: String| {
+        let b = bucket.trim().to_ascii_lowercase();
+        let mut p = prefix.trim().trim_start_matches('/').to_string();
+        if !p.is_empty() && !p.ends_with('/') {
+            p.push('/');
+        }
+        if is_valid_s3_bucket(&b)
+            && p.to_ascii_lowercase().contains("openlineage")
+            && targets.len() < 4
+            && !targets.iter().any(|(eb, ep)| eb == &b && ep == &p)
+        {
+            targets.push((b, p));
+        }
+    };
+
+    // 1. Hints collected from Glue job `--conf` OpenLineage paths, Glue script buckets & Athena table locations
+    let id_key = crate::entra_sso::shared_identity_key(
+        &profile.id,
+        &profile.group,
+        &profile.tenant_id,
+        &profile.username,
+    );
+    if let Ok(g) = AWS_S3_HINTS_CACHE.lock() {
+        if let Some((hints, ts)) = g.get(&(id_key, profile.id.clone(), aws_profile_disc(profile))) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                for (b, p) in hints {
+                    push_target(b.clone(), p.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Athena connection's configured S3 output location bucket
+    if let Some(ref out_loc) = ctx.s3_output_location {
+        if let Some((b, p)) = parse_s3_uri(out_loc) {
+            push_target(b.clone(), "openlineage/".to_string());
+            let trimmed = p.trim_matches('/');
+            if !trimmed.is_empty() {
+                push_target(b, format!("{}/openlineage/", trimmed));
+            }
+        }
+    }
+
+    let mut fetched_files = 0usize;
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    for (bucket, prefix) in targets {
+        if fetched_files >= 20 {
+            break;
+        }
+        let keys = match s3_list_objects_v2(&ctx, &bucket, &prefix, 25).await {
+            Ok(ks) => ks,
+            Err(e) => {
+                if crate::dispatcher::is_auth_expired_error(&e) {
+                    combined.had_error = true;
+                    combined.warnings.push(format!("AWS S3 OpenLineage auth expired: {}", e));
+                    return (combined, false);
+                }
+                continue;
+            }
+        };
+        for key in keys {
+            if fetched_files >= 20 {
+                break;
+            }
+            let low = key.to_ascii_lowercase();
+            // Enforce key stays strictly inside the validated openlineage prefix
+            if !key.starts_with(&prefix)
+                || !(low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
+            {
+                continue;
+            }
+            if !seen_keys.insert((bucket.clone(), key.clone())) {
+                continue;
+            }
+            match s3_get_object_bounded(&ctx, &bucket, &key, 4 * 1024 * 1024).await {
+                Ok(txt) => {
+                    fetched_files += 1;
+                    let (ns, es, cs) = parse_openlineage_events_json(&txt);
+                    if !ns.is_empty() || !es.is_empty() || !cs.is_empty() {
+                        if !combined.runtime_sources.iter().any(|s| s == "AWS S3 OpenLineage") {
+                            combined.runtime_sources.push("AWS S3 OpenLineage".to_string());
+                        }
+                        combined.nodes.extend(ns);
+                        combined.edges.extend(es);
+                        combined.column_edges.extend(cs);
+                    }
+                }
+                Err(e) => {
+                    if crate::dispatcher::is_auth_expired_error(&e) {
+                        return (combined, false);
+                    }
+                }
+            }
+        }
+    }
+
+    (combined, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2257,5 +3658,102 @@ mod tests {
         assert!(snodes.iter().any(|n| n.stage == "upstream_code" && n.label == "trg_audit"));
         assert!(sedges.iter().any(|e| e.edge_type == "code_writes_table" && e.target_table == "audit_log"));
         let _ = std::fs::remove_file(&stmp);
+    }
+
+    #[test]
+    fn parses_databricks_snowflake_and_bigquery_runtime_catalogs() {
+        // 1. Databricks Unity Catalog table_lineage + column_lineage
+        let dbx_tables = vec![vec![
+            Some("contoso.bronze.raw_sales".to_string()),
+            Some("contoso.silver.fact_sales".to_string()),
+            Some("NOTEBOOK".to_string()),
+            Some("nb_build_fact_sales".to_string()),
+        ]];
+        let dbx_cols = vec![vec![
+            Some("contoso.bronze.raw_sales".to_string()),
+            Some("amount_local".to_string()),
+            Some("contoso.silver.fact_sales".to_string()),
+            Some("net_revenue".to_string()),
+        ]];
+        let dbx = parse_databricks_runtime_rows(&dbx_tables, &dbx_cols);
+        assert!(dbx.runtime_sources.iter().any(|s| s.contains("Unity Catalog")));
+        assert!(dbx.nodes.iter().any(|n| n.label.contains("nb_build_fact_sales")));
+        assert!(dbx.column_edges.iter().any(|c| c.source_column == "amount_local" && c.target_column == "net_revenue"));
+
+        // 2. Snowflake ACCOUNT_USAGE.ACCESS_HISTORY
+        let sf_rows = vec![vec![
+            Some(r#"[{"objectName":"CONTOSO.BRONZE.RAW_ORDERS","columns":[{"columnName":"ORDER_AMT"}]}]"#.to_string()),
+            Some(r#"[{"objectName":"CONTOSO.SILVER.FACT_ORDERS","columns":[{"columnName":"ORDER_AMT"}]}]"#.to_string()),
+            Some("q-123".to_string()),
+        ]];
+        let sf = parse_snowflake_access_history_rows(&sf_rows);
+        assert!(sf.runtime_sources.iter().any(|s| s.contains("ACCESS_HISTORY")));
+        assert!(sf.edges.iter().any(|e| e.edge_type == "code_reads_table" && e.target_table == "RAW_ORDERS"));
+        assert!(sf.edges.iter().any(|e| e.edge_type == "code_writes_table" && e.target_table == "FACT_ORDERS"));
+        assert!(sf.column_edges.iter().any(|c| c.source_column == "ORDER_AMT" && c.target_column == "ORDER_AMT"));
+
+        // 3. BigQuery Dataplex Data Lineage searchLinks
+        let bq_json = serde_json::json!({
+            "links": [{
+                "source": { "fullyQualifiedName": "bigquery:contoso-prod.bronze.raw_events" },
+                "target": { "fullyQualifiedName": "bigquery:contoso-prod.silver.fact_events" }
+            }]
+        });
+        let bq = parse_bigquery_dataplex_links(&bq_json);
+        assert!(bq.runtime_sources.iter().any(|s| s.contains("Dataplex")));
+        assert!(bq.edges.iter().any(|e| e.edge_type == "code_reads_table" && e.target_table == "raw_events"));
+        assert!(bq.edges.iter().any(|e| e.edge_type == "code_writes_table" && e.target_table == "fact_events"));
+    }
+
+    #[test]
+    fn parses_aws_s3_uris_and_list_objects_xml_safely() {
+        assert_eq!(
+            parse_s3_uri("s3://contoso-analytics-prod/openlineage/events.ndjson"),
+            Some(("contoso-analytics-prod".to_string(), "openlineage/events.ndjson".to_string()))
+        );
+        assert_eq!(
+            parse_s3_uri("s3a://contoso-glue-scripts/jobs/silver_orders.py"),
+            Some(("contoso-glue-scripts".to_string(), "jobs/silver_orders.py".to_string()))
+        );
+        // Reject traversal / injection buckets & keys
+        assert_eq!(parse_s3_uri("s3://bad..bucket/openlineage/a.json"), None);
+        assert_eq!(parse_s3_uri("s3://contoso-bucket/openlineage/../secret.json"), None);
+        assert_eq!(parse_s3_uri("s3://contoso-bucket/openlineage/a.json?foo=bar"), None);
+        assert_eq!(sigv4_uri_encode("openlineage/run 1.ndjson", false), "openlineage/run%201.ndjson");
+        assert_eq!(sigv4_uri_encode("openlineage/", true), "openlineage%2F");
+
+        let sample_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Contents><Key>openlineage/run_01.ndjson</Key></Contents>
+  <Contents><Key>openlineage/../escape.json</Key></Contents>
+  <Contents><Key>openlineage/run_02.json</Key></Contents>
+</ListBucketResult>"#;
+        let keys = parse_s3_list_objects_xml(sample_xml);
+        assert_eq!(
+            keys,
+            vec!["openlineage/run_01.ndjson".to_string(), "openlineage/run_02.json".to_string()]
+        );
+
+        // Dotted bucket uses path-style S3 addressing (TLS SNI safe)
+        assert_eq!(
+            s3_host_and_uri("contoso.analytics.lake", "ap-southeast-2", Some("openlineage/run.ndjson")),
+            (
+                "s3.ap-southeast-2.amazonaws.com".to_string(),
+                "/contoso.analytics.lake/openlineage/run.ndjson".to_string()
+            )
+        );
+        // Secret redaction masks AWS keys, passwords, PySpark .option(), spark.conf.set() & credentialed S3 URIs
+        let redacted = redact_script_secrets(
+            "password = \"SuperSecret123\"\n.option(\"password\", \"JdbcPass999\")\nspark.conf.set(\"fs.s3a.secret.key\", \"wJalrXUtnFEMI/K7MDENG\")\naws_key = \"AKIAIOSFODNN7EXAMPLE\"\nsrc = \"s3://contoso-lake/bronze/\"\n# Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret",
+        );
+        assert!(!redacted.contains("SuperSecret123"));
+        assert!(!redacted.contains("JdbcPass999"));
+        assert!(!redacted.contains("wJalrXUtnFEMI"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(redacted.contains("s3://contoso-lake/bronze/"));
+        // S3 error XML surfaces ExpiredToken for Sign In & Retry
+        let err_xml = "<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>";
+        assert!(parse_s3_error_xml(err_xml).unwrap().contains("ExpiredToken"));
     }
 }

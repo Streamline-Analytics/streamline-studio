@@ -292,8 +292,13 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
             ? gridToJson(grid)
             : gridToMarkdown(grid);
         await vscode.env.clipboard.writeText(out);
+        const copiedCount = fmt === "markdown" ? Math.min(grid.rows.length, 500) : grid.rows.length;
+        const truncNote =
+          fmt === "markdown" && grid.rows.length > 500
+            ? ` (of ${grid.rows.length.toLocaleString()}; Markdown clipboard capped at 500 rows)`
+            : "";
         vscode.window.showInformationMessage(
-          `Copied ${grid.rows.length.toLocaleString()} rows as ${fmt.toUpperCase()}.`
+          `Copied ${copiedCount.toLocaleString()} rows as ${fmt.toUpperCase()}${truncNote}.`
         );
         return;
       }

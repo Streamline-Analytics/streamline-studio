@@ -81,6 +81,125 @@ pub(crate) fn build_config(profile: &ConnectionProfile, db_override: Option<&str
     Ok(cfg)
 }
 
+pub(crate) struct AwsSignedHeaders {
+    pub amz_date: String,
+    pub payload_hash: String,
+    pub authorization: String,
+    pub session_token: Option<String>,
+}
+
+pub(crate) struct AwsSigningContext {
+    pub region: String,
+    pub s3_output_location: Option<String>,
+    creds: athena_odbc::sigv4::AwsCredentials,
+}
+
+impl AwsSigningContext {
+    pub(crate) fn sign_request(
+        &self,
+        method: &str,
+        host: &str,
+        canonical_uri: &str,
+        canonical_query: &str,
+        service: &str,
+        extra_headers: &[(&str, &str)],
+        payload: &[u8],
+    ) -> AwsSignedHeaders {
+        let s = athena_odbc::sigv4::sign_request(
+            &self.creds,
+            method,
+            host,
+            canonical_uri,
+            canonical_query,
+            &self.region,
+            service,
+            extra_headers,
+            payload,
+        );
+        AwsSignedHeaders {
+            amz_date: s.amz_date,
+            payload_hash: s.payload_hash,
+            authorization: s.authorization,
+            session_token: s.session_token,
+        }
+    }
+}
+
+/// Resolve live AWS SigV4 credentials SILENTLY for ALL auth modes (`AwsProfile`, `AwsSso`, `AwsKeys`)
+/// so background AWS Glue & S3 lineage collectors never pop blocking browser windows when SSO is expired.
+pub(crate) fn resolve_aws_signing_context(
+    profile: &ConnectionProfile,
+    db_override: Option<&str>,
+) -> Result<AwsSigningContext, String> {
+    let mut cfg = ConnectionConfig::default();
+    cfg.region = if profile.aws_region.trim().is_empty() {
+        "ap-southeast-2".to_string()
+    } else {
+        profile.aws_region.trim().to_ascii_lowercase()
+    };
+    cfg.catalog = if profile.catalog.trim().is_empty() {
+        "AwsDataCatalog".to_string()
+    } else {
+        profile.catalog.trim().to_string()
+    };
+    cfg.schema = db_override
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if profile.database.trim().is_empty() {
+                "default"
+            } else {
+                profile.database.trim()
+            }
+        })
+        .to_string();
+    if !profile.workgroup.trim().is_empty() {
+        cfg.workgroup = Some(profile.workgroup.trim().to_string());
+    }
+    if !profile.s3_output_location.trim().is_empty() {
+        cfg.s3_output_location = Some(profile.s3_output_location.trim().to_string());
+    }
+    match profile.auth_mode {
+        AuthMode::AwsSso => {
+            let sso_region = if profile.aws_sso_region.trim().is_empty() {
+                &cfg.region
+            } else {
+                profile.aws_sso_region.trim()
+            };
+            let creds = crate::aws_sso::try_get_role_credentials_silent(
+                &profile.id,
+                sso_region,
+                &profile.aws_sso_account_id,
+                &profile.aws_sso_role_name,
+            )?;
+            cfg.access_key_id = Some(creds.access_key_id);
+            cfg.secret_access_key = Some(creds.secret_access_key);
+            cfg.session_token = Some(creds.session_token);
+        }
+        AuthMode::AwsKeys => {
+            if !profile.username.is_empty() {
+                cfg.access_key_id = Some(profile.username.clone());
+            }
+            if !profile.password.is_empty() {
+                cfg.secret_access_key = Some(profile.password.clone());
+            }
+            if !profile.access_token.is_empty() {
+                cfg.session_token = Some(profile.access_token.clone());
+            }
+        }
+        _ => {
+            if !profile.aws_profile.trim().is_empty() {
+                cfg.aws_profile = Some(profile.aws_profile.trim().to_string());
+            }
+        }
+    }
+    let client = AthenaClient::connect(cfg)?;
+    Ok(AwsSigningContext {
+        region: client.config.region.trim().to_ascii_lowercase(),
+        s3_output_location: client.config.s3_output_location.clone(),
+        creds: client.creds,
+    })
+}
+
 pub fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
     let cfg = build_config(profile, None)?;
     let client = AthenaClient::connect(cfg)?;
@@ -469,8 +588,8 @@ fn build_athena_node(
                 logical_op = format!("Stage {}", fids);
             }
         } else if let Some(pred) = d.get("predicate").and_then(|v| v.as_str()) {
-            let short = if pred.len() > 42 {
-                format!("{}...", &pred[..42])
+            let short = if pred.chars().count() > 42 {
+                format!("{}...", pred.chars().take(42).collect::<String>())
             } else {
                 pred.to_string()
             };

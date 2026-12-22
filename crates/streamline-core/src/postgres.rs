@@ -8,11 +8,15 @@ use crate::models::{
     QueryMessage, QueryResultPayload, ResultSetGrid,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures_util::{pin_mut, StreamExt};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use serde_json::Value;
 use std::time::Instant;
-use tokio_postgres::{types::Type, Client, Config, NoTls, Row};
+use tokio_postgres::{
+    types::{FromSql, Type},
+    Client, Config, NoTls, Row,
+};
 
 fn escape_pg_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -109,6 +113,99 @@ async fn connect_pg(
     Ok(client)
 }
 
+/// Lossless pure-Rust PostgreSQL binary `NUMERIC` wire decoder (base-10000 digits, arbitrary precision — H14).
+fn decode_pg_numeric_binary(raw: &[u8]) -> Result<String, String> {
+    if raw.len() < 8 {
+        return Err("truncated numeric header".to_string());
+    }
+    let ndigits = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
+    let sign = u16::from_be_bytes([raw[4], raw[5]]);
+    let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+
+    match sign {
+        0xC000 => return Ok("NaN".to_string()),
+        0xD000 => return Ok("Infinity".to_string()),
+        0xF000 => return Ok("-Infinity".to_string()),
+        0x0000 | 0x4000 => {}
+        _ => return Err(format!("unknown numeric sign 0x{:04x}", sign)),
+    }
+    if raw.len() < 8 + ndigits * 2 {
+        return Err("truncated numeric digits".to_string());
+    }
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        let off = 8 + i * 2;
+        digits.push(u16::from_be_bytes([raw[off], raw[off + 1]]));
+    }
+
+    let neg = sign == 0x4000;
+    let mut out = String::new();
+    if neg && (!digits.is_empty() || dscale > 0) {
+        out.push('-');
+    }
+
+    // Integer part: groups from index 0..=weight
+    if digits.is_empty() || weight < 0 {
+        out.push('0');
+    } else {
+        for idx in 0..=(weight as usize) {
+            let d = digits.get(idx).copied().unwrap_or(0);
+            if idx == 0 {
+                out.push_str(&d.to_string());
+            } else {
+                out.push_str(&format!("{:04}", d));
+            }
+        }
+    }
+
+    // Fractional part: `dscale` decimal digits after '.'
+    if dscale > 0 {
+        out.push('.');
+        let mut frac = String::with_capacity(dscale + 4);
+        let frac_groups = (dscale + 3) / 4;
+        for g in 0..frac_groups {
+            let group_pos: i32 = -(g as i32) - 1;
+            let d = if group_pos <= weight {
+                let idx = (weight - group_pos) as usize;
+                digits.get(idx).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            frac.push_str(&format!("{:04}", d));
+        }
+        out.push_str(&frac[..dscale]);
+    }
+    Ok(out)
+}
+
+/// Fallback `FromSql` adapter that preserves SQL `NULL` (via `Option<PgFallbackText>`) while
+/// decoding PostgreSQL `NUMERIC` losslessly and attempting UTF-8 text on custom/enum types (H14).
+struct PgFallbackText(String);
+
+impl<'a> FromSql<'a> for PgFallbackText {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if *ty == Type::NUMERIC {
+            let s = decode_pg_numeric_binary(raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(PgFallbackText(s));
+        }
+        if let Ok(s) = std::str::from_utf8(raw) {
+            if !s.bytes().any(|b| b == 0) {
+                return Ok(PgFallbackText(s.to_string()));
+            }
+        }
+        Ok(PgFallbackText(format!("<{}>", ty.name())))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
 fn pg_cell_to_string(row: &Row, idx: usize, ty: &Type) -> Option<String> {
     match *ty {
         Type::BOOL => row.try_get::<_, Option<bool>>(idx).ok().flatten().map(|v| v.to_string()),
@@ -171,12 +268,17 @@ fn pg_cell_to_string(row: &Row, idx: usize, ty: &Type) -> Option<String> {
             .ok()
             .flatten()
             .map(|v| serde_json::to_string(&v).unwrap_or_default()),
+        Type::NUMERIC => row
+            .try_get::<_, Option<PgFallbackText>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
         _ => {
-            // Best-effort fallback for NUMERIC, INET, enums, custom types via text protocol
-            row.try_get::<_, Option<String>>(idx)
-                .ok()
-                .flatten()
-                .or_else(|| Some(format!("<{}>", ty.name())))
+            // H14: Preserve SQL NULL distinctly (`Ok(None)` -> `None`) while decoding text/custom types cleanly
+            match row.try_get::<_, Option<PgFallbackText>>(idx) {
+                Ok(opt) => opt.map(|v| v.0),
+                Err(_) => Some(format!("<{}>", ty.name())),
+            }
         }
     }
 }
@@ -506,7 +608,7 @@ pub async fn execute_query(
     // Use simple_query first for multi-statement / DDL compatibility when non-SELECT,
     // or prepared query for rich typed columns on SELECT.
     let trimmed = sql.trim();
-    let upper = trimmed.to_ascii_uppercase();
+    let upper = crate::ai::strip_leading_sql_comments(trimmed).to_ascii_uppercase();
     let looks_like_select = upper.starts_with("SELECT")
         || upper.starts_with("WITH")
         || upper.starts_with("TABLE")
@@ -514,32 +616,53 @@ pub async fn execute_query(
         || upper.starts_with("SHOW")
         || upper.starts_with("EXPLAIN");
 
-    if looks_like_select && !trimmed.trim_end_matches(';').contains(';') {
-        let rows = client
-            .query(trimmed, &[])
+    if looks_like_select && !crate::ai::has_multiple_sql_statements(trimmed) {
+        // M24: Prepare first so column headers are always returned even for 0-row SELECT results!
+        let stmt = client
+            .prepare(trimmed)
+            .await
+            .map_err(|e| format!("PostgreSQL prepare failed: {}", e))?;
+        let cols: Vec<ColumnDef> = stmt
+            .columns()
+            .iter()
+            .map(|c| ColumnDef {
+                name: c.name().to_string(),
+                data_type: c.type_().name().to_string(),
+            })
+            .collect();
+
+        // H16: Stream rows via `query_raw` stopping immediately after `max_rows` (+ 1 probe row) or 32 MB!
+        const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+        let row_stream = client
+            .query_raw(&stmt, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
             .await
             .map_err(|e| format!("PostgreSQL query failed: {}", e))?;
-        let elapsed = start.elapsed().as_millis() as u64;
+        pin_mut!(row_stream);
 
-        let mut cols = Vec::new();
         let mut out_rows = Vec::new();
-        let total = rows.len();
-        let truncated = total > max_rows;
-        if let Some(first) = rows.first() {
-            for c in first.columns() {
-                cols.push(ColumnDef {
-                    name: c.name().to_string(),
-                    data_type: c.type_().name().to_string(),
-                });
+        let mut total: usize = 0;
+        let mut truncated = false;
+        let mut buffered_bytes: usize = 0;
+
+        while let Some(row_res) = row_stream.next().await {
+            let row = row_res.map_err(|e| format!("PostgreSQL row stream failed: {}", e))?;
+            total += 1;
+            if out_rows.len() >= max_rows || buffered_bytes >= MAX_RESULT_BYTES {
+                truncated = true;
+                break;
             }
-        }
-        for row in rows.iter().take(max_rows) {
             let mut line = Vec::with_capacity(row.columns().len());
             for (i, c) in row.columns().iter().enumerate() {
-                line.push(pg_cell_to_string(row, i, c.type_()));
+                let cell = pg_cell_to_string(&row, i, c.type_());
+                if let Some(ref s) = cell {
+                    buffered_bytes = buffered_bytes.saturating_add(s.len());
+                }
+                line.push(cell);
             }
             out_rows.push(line);
         }
+        drop(row_stream);
+        let elapsed = start.elapsed().as_millis() as u64;
 
         let grid = ResultSetGrid {
             columns: cols,
@@ -551,7 +674,12 @@ pub async fn execute_query(
             result_sets: vec![grid],
             messages: vec![QueryMessage {
                 level: "info".to_string(),
-                text: format!("{} row(s) returned in {} ms.", total, elapsed),
+                text: format!(
+                    "{} row(s) returned in {} ms{}.",
+                    if truncated { max_rows.min(total) } else { total },
+                    elapsed,
+                    if truncated { " (truncated at row/memory cap)" } else { "" }
+                ),
                 line: None,
             }],
             execution_ms: elapsed,
@@ -747,5 +875,29 @@ mod tests {
         assert_eq!(tree.children.len(), 2);
         assert_eq!(tree.children[0].object_name.as_deref(), Some("public.orders"));
         assert!(tree.children[0].estimated_cost_pct > 60.0);
+    }
+
+    #[test]
+    fn decodes_pg_binary_numeric_losslessly() {
+        // 12345.670 -> ndigits=3, weight=1, sign=0x0000, dscale=3, digits=[1, 2345, 6700]
+        let mut buf = Vec::new();
+        for w in [3u16, 1u16, 0x0000u16, 3u16, 1u16, 2345u16, 6700u16] {
+            buf.extend_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(decode_pg_numeric_binary(&buf).unwrap(), "12345.670");
+
+        // -0.0042 -> ndigits=1, weight=-1, sign=0x4000, dscale=4, digits=[42]
+        let mut neg = Vec::new();
+        for w in [1u16, (-1i16) as u16, 0x4000u16, 4u16, 42u16] {
+            neg.extend_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(decode_pg_numeric_binary(&neg).unwrap(), "-0.0042");
+
+        // NaN -> sign=0xC000
+        let mut nan = Vec::new();
+        for w in [0u16, 0u16, 0xC000u16, 0u16] {
+            nan.extend_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(decode_pg_numeric_binary(&nan).unwrap(), "NaN");
     }
 }

@@ -1038,6 +1038,7 @@ async fn dax_e2e_lineage(
     include_upstream_code: Option<bool>,
     force_refresh_cache: Option<bool>,
     repo_path: Option<String>,
+    auto_attach_sql: Option<bool>,
 ) -> Result<streamline_dax::models::E2eLineageGraph, String> {
     if let Some(ref p) = profile {
         if p.engine != EngineKind::PowerBi {
@@ -1081,6 +1082,7 @@ async fn dax_e2e_lineage(
         include_upstream_code: include_upstream_code.unwrap_or(false),
         force_refresh_cache: force_refresh_cache.unwrap_or(false),
         repo_path,
+        auto_attach_sql: auto_attach_sql.unwrap_or(false),
     };
     let max_objs = sql_max_objects.unwrap_or(60);
     let run_id = state.next_run_id.fetch_add(1, Ordering::Relaxed);
@@ -1233,6 +1235,29 @@ fn open_release_page(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_explorer_order() -> streamline_core::models::ExplorerOrder {
+    store::load_explorer_order()
+}
+
+#[tauri::command]
+fn save_explorer_order(order: streamline_core::models::ExplorerOrder) -> Result<(), String> {
+    store::save_explorer_order(&order)
+}
+
+#[tauri::command]
+fn rename_connection_group(
+    old_group: String,
+    new_group: String,
+) -> Result<(Vec<ConnectionProfile>, streamline_core::models::ExplorerOrder), String> {
+    store::rename_connection_group(&old_group, &new_group)
+}
+
+#[tauri::command]
+async fn reauthenticate_connection(profile: ConnectionProfile) -> Result<String, String> {
+    dispatcher::reauthenticate_connection(&profile).await
+}
+
+#[tauri::command]
 fn open_website() -> Result<(), String> {
     streamline_core::platform::open_https_url(
         "https://www.streamlineanalytics.ai/streamline-studio",
@@ -1254,6 +1279,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_connections,
+            get_explorer_order,
+            save_explorer_order,
+            rename_connection_group,
+            reauthenticate_connection,
             get_launch_args,
             save_connection,
             delete_connection,

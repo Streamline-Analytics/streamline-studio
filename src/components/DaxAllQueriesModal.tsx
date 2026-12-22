@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, ExternalLink, Play, Radio, Square, Trash2, X, Zap } from "lucide-react";
+import { Copy, ExternalLink, Globe, Play, Radio, Square, Trash2, X, Zap } from "lucide-react";
 import { AllQueriesEvent, ConnectionProfile } from "../types";
+import {
+  formatTimestamp,
+  getLocalTimeZoneShort,
+  getStoredTimeDisplayMode,
+  setStoredTimeDisplayMode,
+  TimeDisplayMode,
+} from "../utils/dateTime";
 
 interface Props {
   profile: ConnectionProfile;
@@ -28,6 +35,13 @@ export const DaxAllQueriesModal: React.FC<Props> = ({
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [pinging, setPinging] = useState(false);
+  const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
+  const localTzShort = getLocalTimeZoneShort();
+  const toggleTimeMode = () => {
+    const next: TimeDisplayMode = timeMode === "local" ? "utc" : "local";
+    setTimeMode(next);
+    setStoredTimeDisplayMode(next);
+  };
   const mountedRef = useRef(true);
   const capturingRef = useRef(false);
 
@@ -242,6 +256,13 @@ export const DaxAllQueriesModal: React.FC<Props> = ({
             )}
             <button
               className="btn"
+              onClick={toggleTimeMode}
+              title={`Switch between PC local time (${localTzShort}) and UTC`}
+            >
+              <Globe size={12} /> {timeMode === "local" ? localTzShort : "UTC"}
+            </button>
+            <button
+              className="btn"
               disabled={events.length === 0}
               onClick={() => {
                 setEvents([]);
@@ -308,7 +329,7 @@ export const DaxAllQueriesModal: React.FC<Props> = ({
             <table className="data-grid" style={{ width: "100%" }}>
               <thead>
                 <tr>
-                  <th>Start Time</th>
+                  <th>Start Time ({timeMode === "local" ? localTzShort : "UTC"})</th>
                   <th>Duration</th>
                   <th>CPU</th>
                   <th>Type</th>
@@ -337,7 +358,14 @@ export const DaxAllQueriesModal: React.FC<Props> = ({
                       onClick={() => setSelectedIdx(idx)}
                       style={{ cursor: "pointer" }}
                     >
-                      <td style={{ whiteSpace: "nowrap" }}>{ev.start_time || "—"}</td>
+                      {(() => {
+                        const ts = formatTimestamp(ev.start_time, timeMode);
+                        return (
+                          <td style={{ whiteSpace: "nowrap" }} title={ts.tooltip}>
+                            {ts.display}
+                          </td>
+                        );
+                      })()}
                       <td style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{ev.duration_ms} ms</td>
                       <td style={{ whiteSpace: "nowrap" }}>{ev.cpu_ms} ms</td>
                       <td style={{ whiteSpace: "nowrap" }}>{ev.event_subclass || ev.event_class}</td>

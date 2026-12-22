@@ -12,8 +12,9 @@
 
 use crate::dmv::extract_dax_references_detailed;
 use crate::models::{
-    E2eLineageEdge, E2eLineageGraph, E2eLineageNode, ExternalSqlEdge, ExternalSqlNode,
-    ExternalUpstreamEdge, ExternalUpstreamNode, ModelSchema, ReportPageLayout, ReportVisualRect,
+    ColumnLineageEdge, E2eLineageEdge, E2eLineageGraph, E2eLineageNode,
+    ExternalColumnLineageEdge, ExternalSqlEdge, ExternalSqlNode, ExternalUpstreamEdge,
+    ExternalUpstreamNode, ModelSchema, ReportPageLayout, ReportVisualRect,
     ReportVisualWireframeItem, UnusedModelAudit, UnusedObjectItem,
 };
 use crate::safety::validate_report_input_path;
@@ -3003,6 +3004,40 @@ pub fn build_e2e_lineage_full(
     sql_database: Option<String>,
     focus_node: Option<&str>,
 ) -> E2eLineageGraph {
+    build_e2e_lineage_v2(
+        schemas,
+        workspace_label,
+        shared_expressions,
+        reports,
+        sql_nodes,
+        sql_edges,
+        upstream_nodes,
+        upstream_edges,
+        &[],
+        sql_engine,
+        sql_database,
+        focus_node,
+    )
+}
+
+/// v1.1.0 End-to-End Cross-Stack Lineage builder with Runtime Catalog Column-Level Lineage
+/// (`external_column_edges`) merged cleanly with SQL View projections, Power Query M renames,
+/// DAX measure column references, and Report Visual field bindings.
+#[allow(clippy::too_many_arguments)]
+pub fn build_e2e_lineage_v2(
+    schemas: &[ModelSchema],
+    workspace_label: Option<&str>,
+    shared_expressions: &HashMap<String, String>,
+    reports: &[ParsedPbipReport],
+    sql_nodes: &[ExternalSqlNode],
+    sql_edges: &[ExternalSqlEdge],
+    upstream_nodes: &[ExternalUpstreamNode],
+    upstream_edges: &[ExternalUpstreamEdge],
+    external_column_edges: &[ExternalColumnLineageEdge],
+    sql_engine: Option<String>,
+    sql_database: Option<String>,
+    focus_node: Option<&str>,
+) -> E2eLineageGraph {
     let multi_model = schemas.len() > 1;
     let primary_model_name = if multi_model {
         let ws = workspace_label
@@ -3019,7 +3054,50 @@ pub fn build_e2e_lineage_full(
     let mut nodes_by_id: HashMap<String, E2eLineageNode> = HashMap::new();
     let mut edges: Vec<E2eLineageEdge> = Vec::new();
     let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
+    let mut col_edges: Vec<ColumnLineageEdge> = Vec::new();
+    let mut seen_col_edges: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut col_edges_dropped: usize = 0;
     let mut warnings: Vec<String> = Vec::new();
+    let mut structured_node_cols: HashMap<String, Vec<String>> = HashMap::new();
+
+    let mut add_col_edge = |from_node_id: String, from_column: String, to_node_id: String, to_column: String, transform: &str| {
+        if col_edges.len() >= 5000 {
+            col_edges_dropped += 1;
+            return;
+        }
+        let fc = from_column.trim();
+        let tc = to_column.trim();
+        if from_node_id.is_empty()
+            || to_node_id.is_empty()
+            || from_node_id == to_node_id
+            || fc.is_empty()
+            || tc.is_empty()
+        {
+            return;
+        }
+        let key = (
+            from_node_id.clone(),
+            fc.to_ascii_lowercase(),
+            to_node_id.clone(),
+            tc.to_ascii_lowercase(),
+        );
+        if seen_col_edges.insert(key) {
+            let confidence = match transform {
+                "runtime" => "runtime",
+                "dax" | "dax_measure" | "renamed" | "Values/Axis" | "Tooltip" | "Visual Filter"
+                | "Page Filter" | "Report Filter" | "Conditional Formatting" => "exact",
+                _ => "inferred",
+            };
+            col_edges.push(ColumnLineageEdge {
+                from_node_id,
+                from_column: fc.to_string(),
+                to_node_id,
+                to_column: tc.to_string(),
+                transform: transform.to_string(),
+                confidence: confidence.to_string(),
+            });
+        }
+    };
 
     let mut add_edge = |from_id: String, to_id: String, edge_type: &str, label: String| {
         if from_id == to_id || from_id.is_empty() || to_id.is_empty() {
@@ -3135,18 +3213,31 @@ pub fn build_e2e_lineage_full(
             let rsch_low = ref_sch.to_ascii_lowercase();
             let rtbl_low = ref_tbl.to_ascii_lowercase();
 
+            let is_explicit_non_default_sch = !rsch_low.is_empty() && !matches!(rsch_low.as_str(), "dbo" | "public");
             let matched = if !rdb_low.is_empty() {
                 (!rsch_low.is_empty())
                     .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", rdb_low, rsch_low, rtbl_low)).cloned())
                     .flatten()
-                    .or_else(|| sql_lookup_db_name.get(&format!("{}.{}", rdb_low, rtbl_low)).cloned())
+                    .or_else(|| {
+                        if is_explicit_non_default_sch {
+                            None
+                        } else {
+                            sql_lookup_db_name.get(&format!("{}.{}", rdb_low, rtbl_low)).cloned()
+                        }
+                    })
             } else if !sn.database.is_empty() {
                 // 2-part same-DB reference: strictly scope to the view's own database to avoid false cross-workspace edges
                 let own_db = sn.database.to_ascii_lowercase();
                 (!rsch_low.is_empty())
                     .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", own_db, rsch_low, rtbl_low)).cloned())
                     .flatten()
-                    .or_else(|| sql_lookup_db_name.get(&format!("{}.{}", own_db, rtbl_low)).cloned())
+                    .or_else(|| {
+                        if is_explicit_non_default_sch {
+                            None
+                        } else {
+                            sql_lookup_db_name.get(&format!("{}.{}", own_db, rtbl_low)).cloned()
+                        }
+                    })
             } else {
                 (!rsch_low.is_empty())
                     .then(|| sql_lookup_full.get(&format!("{}.{}", rsch_low, rtbl_low)).cloned())
@@ -3244,6 +3335,7 @@ pub fn build_e2e_lineage_full(
             }
         }
 
+        let mut inferred_medallion_edges = 0usize;
         for sn in sql_nodes {
             let dl = sn.database.trim().to_ascii_lowercase();
             let Some(&down_rank) = db_order_rank.get(&dl) else { continue };
@@ -3266,11 +3358,19 @@ pub fn build_e2e_lineage_full(
 
                 if let Some(up_nid) = matched {
                     if up_nid != down_nid {
-                        add_edge(up_nid, down_nid.clone(), "sql_lineage", "lakehouse flow".to_string());
+                        // Mark heuristic name/stem cross-DB stitching distinctly from confirmed DDL/runtime lineage (H05)
+                        add_edge(up_nid, down_nid.clone(), "sql_inferred", "inferred flow (name match)".to_string());
+                        inferred_medallion_edges += 1;
                         break;
                     }
                 }
             }
+        }
+        if inferred_medallion_edges > 0 {
+            warnings.push(format!(
+                "Added {} inferred cross-database lakehouse flow edge(s) matched by table name/stem (labeled 'inferred flow'). Enable Runtime Catalogs or Upstream Notebooks for confirmed ETL edges.",
+                inferred_medallion_edges
+            ));
         }
     }
 
@@ -3286,6 +3386,7 @@ pub fn build_e2e_lineage_full(
     for schema in schemas {
         let model_name = schema.database_name.as_str();
         let mut cols_by_table: HashMap<String, Vec<String>> = HashMap::new();
+        let mut raw_cols_by_table: HashMap<String, Vec<String>> = HashMap::new();
         for c in &schema.columns {
             let desc = c.description.trim();
             let entry = if desc.is_empty() {
@@ -3297,6 +3398,10 @@ pub fn build_e2e_lineage_full(
                 .entry(c.table_name.to_ascii_lowercase())
                 .or_default()
                 .push(entry);
+            raw_cols_by_table
+                .entry(c.table_name.to_ascii_lowercase())
+                .or_default()
+                .push(c.name.clone());
         }
         let mut parts_by_table: HashMap<String, Vec<&crate::models::ModelPartition>> = HashMap::new();
         for p in &schema.partitions {
@@ -3318,6 +3423,9 @@ pub fn build_e2e_lineage_full(
                 format!("pbi_table:{}", t.name)
             };
             let tlow = t.name.to_ascii_lowercase();
+            if let Some(raw_cols) = raw_cols_by_table.get(&tlow) {
+                structured_node_cols.insert(tid.clone(), raw_cols.clone());
+            }
             pbi_table_lookup.insert(tlow.clone(), tid.clone());
             global_pbi_table_lookup
                 .entry(tlow.clone())
@@ -3573,11 +3681,12 @@ pub fn build_e2e_lineage_full(
                     }
 
                     let src_norm = normalize_ident(&src.table);
+                    let is_explicit_non_default_sch = !sch_low.is_empty() && !matches!(sch_low.as_str(), "dbo" | "public");
                     let existing_sql_id = (!db_low.is_empty() && !sch_low.is_empty())
                         .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
                         .flatten()
                         .or_else(|| {
-                            (!db_low.is_empty())
+                            (!db_low.is_empty() && !is_explicit_non_default_sch)
                                 .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
                                 .flatten()
                         })
@@ -3586,8 +3695,20 @@ pub fn build_e2e_lineage_full(
                                 .then(|| sql_lookup_full.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
                                 .flatten()
                         })
-                        .or_else(|| sql_lookup_name.get(&tbl_low).cloned())
-                        .or_else(|| (!src_norm.is_empty()).then(|| sql_lookup_norm.get(&src_norm).cloned()).flatten());
+                        .or_else(|| {
+                            if is_explicit_non_default_sch {
+                                None
+                            } else {
+                                sql_lookup_name.get(&tbl_low).cloned()
+                            }
+                        })
+                        .or_else(|| {
+                            if is_explicit_non_default_sch || src_norm.is_empty() {
+                                None
+                            } else {
+                                sql_lookup_norm.get(&src_norm).cloned()
+                            }
+                        });
 
                     let sql_node_id = if let Some(eid) = existing_sql_id {
                         attached_sql_matches += 1;
@@ -3713,6 +3834,11 @@ pub fn build_e2e_lineage_full(
             );
         }
 
+        let mut all_col_keys: HashSet<(String, String)> = HashSet::new();
+        for c in &schema.columns {
+            all_col_keys.insert((c.table_name.to_ascii_lowercase(), c.name.to_ascii_lowercase()));
+        }
+
         for m in &schema.measures {
             let mid = if multi_model {
                 format!("measure:{}:{}", model_name, m.name)
@@ -3722,15 +3848,51 @@ pub fn build_e2e_lineage_full(
             let refs = extract_dax_references_detailed(&m.expression);
             for (tbl_opt, ref_name) in refs {
                 let ref_low = ref_name.to_ascii_lowercase();
+                // Check qualified table column reference BEFORE measure_lookup so `'Sales'[Amount]`
+                // is never shadowed by a same-named measure `[Amount]`.
+                if let Some(ref tbl) = tbl_opt {
+                    let tlow = tbl.to_ascii_lowercase();
+                    if all_col_keys.contains(&(tlow.clone(), ref_low.clone())) {
+                        if let Some(pbi_tid) = pbi_table_lookup.get(&tlow) {
+                            add_edge(pbi_tid.clone(), mid.clone(), "table_measure", ref_name.clone());
+                            add_col_edge(
+                                pbi_tid.clone(),
+                                ref_name,
+                                mid.clone(),
+                                m.name.clone(),
+                                "dax",
+                            );
+                            continue;
+                        }
+                    }
+                }
                 if let Some(target_mid) = measure_lookup.get(&ref_low) {
                     if target_mid != &mid {
                         add_edge(target_mid.clone(), mid.clone(), "measure_dep", "uses".to_string());
+                        let target_mname = nodes_by_id
+                            .get(target_mid)
+                            .map(|n| n.label.trim_start_matches('[').trim_end_matches(']').to_string())
+                            .unwrap_or_else(|| ref_name.clone());
+                        add_col_edge(
+                            target_mid.clone(),
+                            target_mname,
+                            mid.clone(),
+                            m.name.clone(),
+                            "dax_measure",
+                        );
                         continue;
                     }
                 }
                 if let Some(tbl) = tbl_opt {
                     if let Some(pbi_tid) = pbi_table_lookup.get(&tbl.to_ascii_lowercase()) {
-                        add_edge(pbi_tid.clone(), mid.clone(), "table_measure", ref_name);
+                        add_edge(pbi_tid.clone(), mid.clone(), "table_measure", ref_name.clone());
+                        add_col_edge(
+                            pbi_tid.clone(),
+                            ref_name,
+                            mid.clone(),
+                            m.name.clone(),
+                            "dax",
+                        );
                     }
                 }
             }
@@ -3994,9 +4156,11 @@ pub fn build_e2e_lineage_full(
     };
 
     let mut report_page_layouts: Vec<ReportPageLayout> = Vec::new();
-    // Track which measures & columns are bound anywhere across all scanned reports (for Unused Audit)
-    let mut report_used_measures: HashSet<String> = HashSet::new();
-    let mut report_used_columns: HashSet<(String, String)> = HashSet::new();
+    // Track which measures & columns are bound anywhere across all scanned reports, scoped by model key (H07)
+    let mut report_used_measures: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut report_used_columns: HashSet<(Option<String>, String, String)> = HashSet::new();
+    let mut reports_per_model: HashMap<String, usize> = HashMap::new();
+    let mut unscoped_reports_count: usize = 0;
     // Track direct measure/table -> visual bindings for exact-chart BFS blast-radius!
     let mut direct_visual_targets: HashMap<String, Vec<String>> = HashMap::new();
     let mut direct_visual_sources: HashMap<String, Vec<String>> = HashMap::new();
@@ -4066,12 +4230,17 @@ pub fn build_e2e_lineage_full(
             .and_then(|k| pbi_table_lookup_by_model.get(k))
             .unwrap_or(&pbi_table_lookup);
 
-        // Report-level filters count as used fields across all pages
+        if let Some(ref mk) = matched_model_key {
+            *reports_per_model.entry(mk.clone()).or_insert(0) += 1;
+        } else {
+            unscoped_reports_count += 1;
+        }
+        // Report-level filters count as used fields across all pages (scoped to matched model)
         for m in &rep.report_filter_measures {
-            report_used_measures.insert(m.property.to_ascii_lowercase());
+            report_used_measures.insert((matched_model_key.clone(), m.property.to_ascii_lowercase()));
         }
         for c in &rep.report_filter_columns {
-            report_used_columns.insert((c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
+            report_used_columns.insert((matched_model_key.clone(), c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
         }
 
         let mut page_dims: HashMap<String, (f64, f64, String)> = HashMap::new();
@@ -4087,25 +4256,28 @@ pub fn build_e2e_lineage_full(
             let mut page_roles: Vec<String> = Vec::new();
             let mut page_detail_lines: Vec<String> = Vec::new();
             for m in &page.page_filter_measures {
-                report_used_measures.insert(m.property.to_ascii_lowercase());
+                report_used_measures.insert((matched_model_key.clone(), m.property.to_ascii_lowercase()));
                 if !page_roles.iter().any(|r| r == "Page Filter") {
                     page_roles.push("Page Filter".to_string());
                 }
                 page_detail_lines.push(format!("[Page Filter] Measure: '{}'[{}]", m.entity, m.property));
                 if let Some(mid) = rep_measure_lookup.get(&m.property.to_ascii_lowercase()) {
                     add_edge(mid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                    add_col_edge(mid.clone(), m.property.clone(), page_nid.clone(), m.property.clone(), "Page Filter");
                 } else if let Some(tid) = rep_table_lookup.get(&m.entity.to_ascii_lowercase()) {
                     add_edge(tid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                    add_col_edge(tid.clone(), m.property.clone(), page_nid.clone(), m.property.clone(), "Page Filter");
                 }
             }
             for c in &page.page_filter_columns {
-                report_used_columns.insert((c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
+                report_used_columns.insert((matched_model_key.clone(), c.entity.to_ascii_lowercase(), c.property.to_ascii_lowercase()));
                 if !page_roles.iter().any(|r| r == "Page Filter") {
                     page_roles.push("Page Filter".to_string());
                 }
                 page_detail_lines.push(format!("[Page Filter] Column: '{}'[{}]", c.entity, c.property));
                 if let Some(tid) = rep_table_lookup.get(&c.entity.to_ascii_lowercase()) {
                     add_edge(tid.clone(), page_nid.clone(), "page_uses", "Page Filter".to_string());
+                    add_col_edge(tid.clone(), c.property.clone(), page_nid.clone(), c.property.clone(), "Page Filter");
                 }
             }
             for m in &rep.report_filter_measures {
@@ -4114,6 +4286,7 @@ pub fn build_e2e_lineage_full(
                 }
                 if let Some(mid) = rep_measure_lookup.get(&m.property.to_ascii_lowercase()) {
                     add_edge(mid.clone(), page_nid.clone(), "page_uses", "Report Filter".to_string());
+                    add_col_edge(mid.clone(), m.property.clone(), page_nid.clone(), m.property.clone(), "Report Filter");
                 }
             }
             for c in &rep.report_filter_columns {
@@ -4122,6 +4295,7 @@ pub fn build_e2e_lineage_full(
                 }
                 if let Some(tid) = rep_table_lookup.get(&c.entity.to_ascii_lowercase()) {
                     add_edge(tid.clone(), page_nid.clone(), "page_uses", "Report Filter".to_string());
+                    add_col_edge(tid.clone(), c.property.clone(), page_nid.clone(), c.property.clone(), "Report Filter");
                 }
             }
 
@@ -4178,7 +4352,7 @@ pub fn build_e2e_lineage_full(
             let mut wf_columns: Vec<(String, String)> = Vec::new();
 
             for mb in &vis.measures {
-                report_used_measures.insert(mb.property.to_ascii_lowercase());
+                report_used_measures.insert((matched_model_key.clone(), mb.property.to_ascii_lowercase()));
                 if !binding_roles.contains(&mb.role) {
                     binding_roles.push(mb.role.clone());
                 }
@@ -4186,7 +4360,7 @@ pub fn build_e2e_lineage_full(
                 binding_lines.push(format!("[{}] Measure: '{}'[{}]", mb.role, mb.entity, mb.property));
             }
             for cb in &vis.columns {
-                report_used_columns.insert((cb.entity.to_ascii_lowercase(), cb.property.to_ascii_lowercase()));
+                report_used_columns.insert((matched_model_key.clone(), cb.entity.to_ascii_lowercase(), cb.property.to_ascii_lowercase()));
                 if !binding_roles.contains(&cb.role) {
                     binding_roles.push(cb.role.clone());
                 }
@@ -4285,6 +4459,13 @@ pub fn build_e2e_lineage_full(
                     direct_visual_targets.entry(sid.clone()).or_default().push(vis_nid.clone());
                     direct_visual_sources.entry(vis_nid.clone()).or_default().push(sid.clone());
                     add_edge(sid.clone(), vis_nid.clone(), "visual_binding", mb.role.clone());
+                    add_col_edge(
+                        sid.clone(),
+                        mb.property.clone(),
+                        vis_nid.clone(),
+                        mb.property.clone(),
+                        &mb.role,
+                    );
                     if has_page {
                         add_edge(sid, page_nid.clone(), "page_uses", mb.role.clone());
                     }
@@ -4295,6 +4476,13 @@ pub fn build_e2e_lineage_full(
                     direct_visual_targets.entry(tid.clone()).or_default().push(vis_nid.clone());
                     direct_visual_sources.entry(vis_nid.clone()).or_default().push(tid.clone());
                     add_edge(tid.clone(), vis_nid.clone(), "visual_binding", cb.role.clone());
+                    add_col_edge(
+                        tid.clone(),
+                        cb.property.clone(),
+                        vis_nid.clone(),
+                        cb.property.clone(),
+                        &cb.role,
+                    );
                     if has_page {
                         add_edge(tid.clone(), page_nid.clone(), "page_uses", cb.role.clone());
                     }
@@ -4328,11 +4516,246 @@ pub fn build_e2e_lineage_full(
     }
 
     // -------------------------------------------------------------------------
+    // Column-Level End-to-End Lineage (v1.1.0):
+    //   1) External Runtime Catalog column edges (Databricks / Snowflake / OpenLineage)
+    //   2) SQL Table -> SQL View column projections (from View DDL + alias/SELECT * resolution)
+    //   3) SQL Table/View -> Semantic Model Table columns (honoring M Table.RenameColumns)
+    //   (Model Column -> DAX Measure -> Report Visual edges were already recorded above!)
+    // -------------------------------------------------------------------------
+    {
+        // Augment SQL lookups with inferred SQL nodes created from M partitions, dbt manifests, or OpenLineage
+        let mut all_sql_full: HashMap<String, String> = sql_lookup_full.clone();
+        let mut all_sql_name: HashMap<String, String> = sql_lookup_name.clone();
+        let mut all_sql_norm: HashMap<String, String> = sql_lookup_norm.clone();
+        let mut all_sql_full_last: HashMap<String, String> = sql_lookup_full_last.clone();
+        let mut all_sql_name_last: HashMap<String, String> = sql_lookup_name_last.clone();
+        let mut all_sql_norm_last: HashMap<String, String> = sql_lookup_norm_last.clone();
+        for (nid, node) in &nodes_by_id {
+            if !matches!(node.stage.as_str(), "sql_table" | "sql_view") {
+                continue;
+            }
+            let lbl_low = node.label.trim().to_ascii_lowercase();
+            if lbl_low.is_empty() {
+                continue;
+            }
+            let bare = lbl_low.rsplit('.').next().unwrap_or(&lbl_low).to_string();
+            let norm = normalize_ident(&bare);
+            if lbl_low.contains('.') {
+                all_sql_full.entry(lbl_low.clone()).or_insert_with(|| nid.clone());
+                all_sql_full_last.entry(lbl_low.clone()).or_insert_with(|| nid.clone());
+            }
+            all_sql_name.entry(bare.clone()).or_insert_with(|| nid.clone());
+            all_sql_name_last.entry(bare).or_insert_with(|| nid.clone());
+            if !norm.is_empty() {
+                all_sql_norm.entry(norm.clone()).or_insert_with(|| nid.clone());
+                all_sql_norm_last.entry(norm).or_insert_with(|| nid.clone());
+            }
+        }
+
+        let resolve_sql_node_for_col = |db: &str, sch: &str, tbl: &str, is_target: bool| -> Option<String> {
+            let db_low = db.trim().to_ascii_lowercase();
+            let sch_low = sch.trim().to_ascii_lowercase();
+            let tbl_low = tbl.trim().to_ascii_lowercase();
+            if tbl_low.is_empty() {
+                return None;
+            }
+            let norm = normalize_ident(tbl);
+            let full_map = if is_target { &all_sql_full_last } else { &all_sql_full };
+            let name_map = if is_target { &all_sql_name_last } else { &all_sql_name };
+            let norm_map = if is_target { &all_sql_norm_last } else { &all_sql_norm };
+
+            let compat = |nid: &str| -> bool {
+                let Some(rest) = nid.strip_prefix("sql:") else {
+                    return true;
+                };
+                let (node_db, obj_part) = match rest.split_once(':') {
+                    Some((d, o)) => (d.to_ascii_lowercase(), o),
+                    None => (String::new(), rest),
+                };
+                let node_sch = obj_part
+                    .rsplit_once('.')
+                    .map(|(s, _)| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !db_low.is_empty() && !node_db.is_empty() && node_db != "inferred" && db_low != node_db {
+                    return false;
+                }
+                let is_default_sch = |s: &str| s.is_empty() || s == "dbo" || s == "public";
+                if !is_default_sch(&sch_low) && !is_default_sch(&node_sch) && sch_low != node_sch {
+                    return false;
+                }
+                true
+            };
+
+            let is_explicit_non_default_sch =
+                !sch_low.is_empty() && !matches!(sch_low.as_str(), "dbo" | "public");
+            (!db_low.is_empty() && !sch_low.is_empty())
+                .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
+                .flatten()
+                .or_else(|| {
+                    (!db_low.is_empty() && !is_explicit_non_default_sch)
+                        .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!sch_low.is_empty())
+                        .then(|| full_map.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
+                        .flatten()
+                        .filter(|nid| compat(nid))
+                })
+                .or_else(|| {
+                    if is_explicit_non_default_sch {
+                        None
+                    } else {
+                        name_map.get(&tbl_low).cloned().filter(|nid| compat(nid))
+                    }
+                })
+                .or_else(|| {
+                    if is_explicit_non_default_sch || norm.is_empty() {
+                        None
+                    } else {
+                        norm_map.get(&norm).cloned().filter(|nid| compat(nid))
+                    }
+                })
+        };
+
+        // 1) External Runtime Catalog column lineage edges
+        for ec in external_column_edges {
+            if let (Some(fnid), Some(tnid)) = (
+                resolve_sql_node_for_col(&ec.source_db, &ec.source_schema, &ec.source_table, false),
+                resolve_sql_node_for_col(&ec.target_db, &ec.target_schema, &ec.target_table, true),
+            ) {
+                let tf = if ec.transform.trim().is_empty() { "runtime" } else { ec.transform.trim() };
+                add_col_edge(fnid, ec.source_column.clone(), tnid, ec.target_column.clone(), tf);
+            }
+        }
+
+        // Helper: use structured schema column names first (preserving parens like `Revenue (AUD)`),
+        // falling back to right-anchored metadata extraction for external/SQL nodes (H09).
+        let mut node_col_names: HashMap<String, Vec<String>> = HashMap::new();
+        for (nid, node) in &nodes_by_id {
+            if matches!(node.stage.as_str(), "sql_table" | "sql_view" | "pbi_table") {
+                if let Some(raw_cols) = structured_node_cols.get(nid) {
+                    if !raw_cols.is_empty() {
+                        node_col_names.insert(nid.clone(), raw_cols.clone());
+                        continue;
+                    }
+                }
+                let cols = extract_column_names_from_metadata(&node.metadata);
+                if !cols.is_empty() {
+                    node_col_names.insert(nid.clone(), cols);
+                }
+            }
+        }
+
+        // 2) SQL Table/View -> SQL View & Cross-Lakehouse SQL column edges
+        let mut sql_upstream_by_target: HashMap<String, Vec<String>> = HashMap::new();
+        for e in &edges {
+            if e.edge_type == "sql_lineage" {
+                sql_upstream_by_target
+                    .entry(e.to_id.clone())
+                    .or_default()
+                    .push(e.from_id.clone());
+            }
+        }
+        for (target_nid, up_nids) in &sql_upstream_by_target {
+            let Some(target_node) = nodes_by_id.get(target_nid) else { continue };
+            let target_cols = node_col_names.get(target_nid).cloned().unwrap_or_default();
+            let mut matched_view_ddl = false;
+            if target_node.stage == "sql_view" && !target_node.detail_code.trim().is_empty() {
+                let mut up_infos: Vec<(&str, &str, Vec<String>)> = Vec::new();
+                for unid in up_nids {
+                    if let Some(unode) = nodes_by_id.get(unid) {
+                        let ucols = node_col_names.get(unid).cloned().unwrap_or_default();
+                        up_infos.push((unid.as_str(), unode.label.as_str(), ucols));
+                    }
+                }
+                let projected = extract_sql_view_column_lineage(
+                    &target_node.detail_code,
+                    &up_infos,
+                    &target_cols,
+                );
+                for (src_nid, src_col, dst_col, tf) in projected {
+                    matched_view_ddl = true;
+                    add_col_edge(src_nid, src_col, target_nid.clone(), dst_col, &tf);
+                }
+            }
+            // Fallback for SELECT * / lakehouse-to-lakehouse table flow: match exact or normalized column names
+            if !matched_view_ddl && !target_cols.is_empty() {
+                for unid in up_nids {
+                    if let Some(ucols) = node_col_names.get(unid) {
+                        let u_by_low: HashMap<String, &String> = ucols
+                            .iter()
+                            .map(|c| (c.to_ascii_lowercase(), c))
+                            .collect();
+                        for tc in &target_cols {
+                            if let Some(uc) = u_by_low.get(&tc.to_ascii_lowercase()) {
+                                add_col_edge(
+                                    unid.clone(),
+                                    (*uc).clone(),
+                                    target_nid.clone(),
+                                    tc.clone(),
+                                    "direct",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) SQL Table/View -> Semantic Model Table column edges (honoring Power Query M Table.RenameColumns)
+        let partition_edges: Vec<(String, String)> = edges
+            .iter()
+            .filter(|e| e.edge_type == "partition_source")
+            .map(|e| (e.from_id.clone(), e.to_id.clone()))
+            .collect();
+        for (sql_nid, pbi_nid) in partition_edges {
+            let Some(pbi_node) = nodes_by_id.get(&pbi_nid) else { continue };
+            let pbi_cols = node_col_names.get(&pbi_nid).cloned().unwrap_or_default();
+            if pbi_cols.is_empty() {
+                continue;
+            }
+            let renames = extract_m_column_renames(&pbi_node.detail_code); // new_low -> old_name
+            let sql_cols = node_col_names.get(&sql_nid).cloned().unwrap_or_default();
+            let sql_by_low: HashMap<String, String> = sql_cols
+                .iter()
+                .map(|c| (c.to_ascii_lowercase(), c.clone()))
+                .collect();
+            let sql_by_norm: HashMap<String, String> = sql_cols
+                .iter()
+                .map(|c| (normalize_ident(c), c.clone()))
+                .collect();
+
+            for pc in &pbi_cols {
+                let pclow = pc.to_ascii_lowercase();
+                if let Some(old_name) = renames.get(&pclow) {
+                    let src_col = sql_by_low
+                        .get(&old_name.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| old_name.clone());
+                    add_col_edge(sql_nid.clone(), src_col, pbi_nid.clone(), pc.clone(), "renamed");
+                } else if let Some(sc) = sql_by_low.get(&pclow) {
+                    add_col_edge(sql_nid.clone(), sc.clone(), pbi_nid.clone(), pc.clone(), "direct");
+                } else {
+                    let pnorm = normalize_ident(pc);
+                    if !pnorm.is_empty() {
+                        if let Some(sc) = sql_by_norm.get(&pnorm) {
+                            add_col_edge(sql_nid.clone(), sc.clone(), pbi_nid.clone(), pc.clone(), "direct");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Unused Measures & Orphan Columns Audit (v0.9.0 — Measure Killer style)
     // -------------------------------------------------------------------------
     let unused_audit = compute_unused_model_audit(
         schemas,
         reports.len(),
+        &reports_per_model,
+        unscoped_reports_count,
         &report_used_measures,
         &report_used_columns,
     );
@@ -4341,7 +4764,7 @@ pub fn build_e2e_lineage_full(
     let mut adj_out: HashMap<String, Vec<String>> = HashMap::new();
     let mut adj_in: HashMap<String, Vec<String>> = HashMap::new();
     for e in &edges {
-        if e.edge_type == "sql_fk" {
+        if e.edge_type == "sql_fk" || e.edge_type == "sql_inferred" {
             continue;
         }
         adj_out.entry(e.from_id.clone()).or_default().push(e.to_id.clone());
@@ -4356,24 +4779,39 @@ pub fn build_e2e_lineage_full(
     let mut upstream_count = 0usize;
     let mut downstream_count = 0usize;
 
-    // Resolve optional focus node (by exact id, label, bare name, or measure name)
+    // Resolve optional focus node deterministically by exact id, then sorted label/bare name (H12)
     let requested_focus = focus_node.map(|s| s.trim()).filter(|s| !s.is_empty());
-    let resolved_focus = requested_focus
-        .and_then(|needle| {
-            let nl = needle.to_ascii_lowercase();
-            let nb = nl.trim_start_matches('[').trim_end_matches(']');
-            nodes_by_id
-                .values()
-                .find(|n| n.id.to_ascii_lowercase() == nl)
-                .or_else(|| {
-                    nodes_by_id.values().find(|n| {
-                        let lbl = n.label.to_ascii_lowercase();
-                        let lbl_b = lbl.trim_start_matches('[').trim_end_matches(']');
-                        lbl == nl || lbl_b == nb || n.id.to_ascii_lowercase().ends_with(&format!(":{}", nb))
-                    })
-                })
-                .map(|n| n.id.clone())
-        });
+    let resolved_focus = requested_focus.and_then(|needle| {
+        let nl = needle.to_ascii_lowercase();
+        let nb = nl.trim_start_matches('[').trim_end_matches(']');
+        if let Some(exact) = nodes_by_id
+            .values()
+            .find(|n| n.id.to_ascii_lowercase() == nl)
+        {
+            return Some(exact.id.clone());
+        }
+        let mut matches: Vec<&E2eLineageNode> = nodes_by_id
+            .values()
+            .filter(|n| {
+                let lbl = n.label.to_ascii_lowercase();
+                let lbl_b = lbl.trim_start_matches('[').trim_end_matches(']');
+                lbl == nl || lbl_b == nb || n.id.to_ascii_lowercase().ends_with(&format!(":{}", nb))
+            })
+            .collect();
+        matches.sort_by(|a, b| a.id.cmp(&b.id));
+        if matches.len() > 1 {
+            let preview_ids: Vec<String> = matches.iter().take(4).map(|n| n.id.clone()).collect();
+            warnings.push(format!(
+                "Focus target '{}' matched {} nodes ({}{}) — deterministically focused '{}'. Pass an exact node ID to disambiguate.",
+                needle,
+                matches.len(),
+                preview_ids.join(", "),
+                if matches.len() > 4 { ", ..." } else { "" },
+                matches[0].id
+            ));
+        }
+        matches.first().map(|n| n.id.clone())
+    });
     if let Some(req) = requested_focus {
         if resolved_focus.is_none() {
             warnings.push(format!(
@@ -4397,9 +4835,6 @@ pub fn build_e2e_lineage_full(
             let mut q: VecDeque<(String, i32)> = VecDeque::new();
             q.push_back((fid.clone(), 0));
             while let Some((cur, d)) = q.pop_front() {
-                if d >= 14 {
-                    continue;
-                }
                 let cur_stage = nodes_by_id.get(&cur).map(|n| n.stage.as_str()).unwrap_or("");
                 if cur_stage == "report_visual" {
                     if let Some(parent_pg) = visual_parent_page.get(&cur) {
@@ -4432,9 +4867,6 @@ pub fn build_e2e_lineage_full(
             // are reached directly via `visual_binding`! Only follow `page_contains` if focus IS that page.
             q.push_back((fid.clone(), 0));
             while let Some((cur, d)) = q.pop_front() {
-                if d >= 14 {
-                    continue;
-                }
                 let cur_stage = nodes_by_id.get(&cur).map(|n| n.stage.as_str()).unwrap_or("");
                 if cur_stage == "report_page" && focus_stage != "report_page" {
                     continue;
@@ -4515,6 +4947,12 @@ pub fn build_e2e_lineage_full(
                     .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
             });
             if all.len() > 600 {
+                let omitted = all.len() - 600;
+                warnings.push(format!(
+                    "Unfocused overview capped at 600 of {} nodes ({} omitted). Focus on a specific table, view, or measure for a complete untruncated impact graph.",
+                    all.len(),
+                    omitted
+                ));
                 all.truncate(600);
             }
             let keep: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
@@ -4601,6 +5039,19 @@ pub fn build_e2e_lineage_full(
         _ => primary_model_name.clone(),
     };
 
+    if col_edges_dropped > 0 {
+        warnings.push(format!(
+            "Column lineage capped at 5,000 edges ({} additional column link(s) omitted). Focus on a specific table or measure for full column-level tracing.",
+            col_edges_dropped
+        ));
+    }
+
+    let final_node_ids: HashSet<String> = final_nodes.iter().map(|n| n.id.clone()).collect();
+    let final_col_edges: Vec<ColumnLineageEdge> = col_edges
+        .into_iter()
+        .filter(|ce| final_node_ids.contains(&ce.from_node_id) && final_node_ids.contains(&ce.to_node_id))
+        .collect();
+
     E2eLineageGraph {
         title,
         focus_node: resolved_focus,
@@ -4618,7 +5069,962 @@ pub fn build_e2e_lineage_full(
         mermaid,
         report_pages: report_page_layouts,
         unused_audit,
+        column_lineage: final_col_edges,
+        auto_attached_sql_sources: Vec::new(),
+        runtime_lineage_sources: Vec::new(),
+        auth_expired_connections: Vec::new(),
     }
+}
+
+/// Extract bare column names from node metadata strings such as:
+/// `"PK OrderId (int)"`, `"NetAmount (decimal) — Total net order revenue"`.
+fn extract_column_names_from_metadata(meta: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in meta {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Mode:")
+            || trimmed.starts_with("Connector:")
+            || trimmed.starts_with("External Database:")
+            || trimmed.starts_with("Workbook:")
+            || trimmed.starts_with("Location:")
+            || trimmed.starts_with("Materialized by")
+            || trimmed.starts_with("Referenced by")
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("PK ")
+            .or_else(|| trimmed.strip_prefix("FK "))
+            .unwrap_or(trimmed);
+        // Strip trailing ` — Description` first, then strip ONLY the trailing ` (DataType)`
+        // from the right so column names containing parentheses like `Revenue (AUD)` stay intact (H09)!
+        let before_desc = body.split(" — ").next().unwrap_or(body).trim();
+        let col = if before_desc.ends_with(')') {
+            if let Some((head, _type_part)) = before_desc.rsplit_once(" (") {
+                head.trim()
+            } else {
+                before_desc
+            }
+        } else {
+            before_desc
+        };
+        if !col.is_empty() && !col.contains(':') && seen.insert(col.to_ascii_lowercase()) {
+            out.push(col.to_string());
+        }
+    }
+    out
+}
+
+/// Parse sequential Power Query M `Table.RenameColumns(..., {{"old_col", "New Col"}, ...})` steps
+/// transitively in order (`raw -> mid -> final` resolves `final -> raw`) so renamed columns trace
+/// cleanly back to physical SQL columns (H10).
+fn extract_m_column_renames(m_code: &str) -> HashMap<String, String> {
+    // Maps current_col_lowercase -> original_source_col_name
+    let mut map: HashMap<String, String> = HashMap::new();
+    let low = m_code.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = low[search_from..].find("table.renamecolumns") {
+        let start = search_from + rel + "table.renamecolumns".len();
+        let slice = &m_code[start..];
+        let Some(open_p) = slice.find('(') else {
+            break;
+        };
+        // Find matching closing paren (respecting quoted strings)
+        let bytes = slice.as_bytes();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut end_p = bytes.len();
+        let mut i = open_p;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_str = !in_str;
+            } else if !in_str {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_p = i;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let inner = &slice[open_p + 1..end_p];
+        // Collect all `{ "old", "new" }` pairs for this step, then compose onto `map` atomically
+        let mut step_pairs: Vec<(String, String)> = Vec::new();
+        let ib = inner.as_bytes();
+        let mut k = 0usize;
+        while k < ib.len() {
+            if ib[k] == b'{' {
+                // Quote-aware scan for matching '}' (handles '}' inside quoted column names & "" escapes)
+                let mut m = k + 1;
+                let mut m_in_str = false;
+                let mut has_nested_brace = false;
+                let mut close_pos: Option<usize> = None;
+                while m < ib.len() {
+                    if ib[m] == b'"' {
+                        if m_in_str && m + 1 < ib.len() && ib[m + 1] == b'"' {
+                            m += 2;
+                            continue;
+                        }
+                        m_in_str = !m_in_str;
+                    } else if !m_in_str {
+                        if ib[m] == b'{' {
+                            has_nested_brace = true;
+                            break;
+                        } else if ib[m] == b'}' {
+                            close_pos = Some(m);
+                            break;
+                        }
+                    }
+                    m += 1;
+                }
+                if !has_nested_brace {
+                    if let Some(cp) = close_pos {
+                        let pair_str = &inner[k + 1..cp];
+                        let lits = extract_m_string_literals_before_close_paren(pair_str, 2);
+                        if lits.len() == 2 {
+                            let old_c = lits[0].trim();
+                            let new_c = lits[1].trim();
+                            if !old_c.is_empty() && !new_c.is_empty() {
+                                step_pairs.push((old_c.to_string(), new_c.to_string()));
+                            }
+                        }
+                        k = cp + 1;
+                        continue;
+                    }
+                }
+            }
+            k += 1;
+        }
+        if !step_pairs.is_empty() {
+            let prev = map.clone();
+            let mut next = map;
+            for (old_c, new_c) in &step_pairs {
+                let old_low = old_c.to_ascii_lowercase();
+                let new_low = new_c.to_ascii_lowercase();
+                let orig = prev
+                    .get(&old_low)
+                    .cloned()
+                    .unwrap_or_else(|| old_c.clone());
+                if old_low != new_low && !step_pairs.iter().any(|(_, n)| n.eq_ignore_ascii_case(old_c)) {
+                    next.remove(&old_low);
+                }
+                next.insert(new_low, orig);
+            }
+            map = next;
+        }
+        search_from = start + end_p.min(slice.len());
+    }
+    map
+}
+
+/// Extract column-level projections from a SQL View DDL (`CREATE VIEW ... AS [WITH cte AS (...)] SELECT ... FROM ...`)
+/// resolving CTE chains recursively so `WITH base AS (SELECT s.amount AS net FROM dbo.sales s) SELECT b.net AS revenue FROM base b`
+/// traces `dbo.sales.amount -> revenue` accurately (H08).
+fn extract_sql_view_column_lineage(
+    ddl: &str,
+    upstream_tables: &[(&str, &str, Vec<String>)], // (node_id, table_label, columns)
+    view_cols: &[String],
+) -> Vec<(String, String, String, String)> {
+    if upstream_tables.is_empty() {
+        return Vec::new();
+    }
+    let clean = strip_sql_comments_for_cols(ddl);
+    // 1. Parse any leading `WITH [RECURSIVE] cte1 AS (...), cte2 AS (...)` definitions
+    // Map cte_low -> Vec<(out_col_name, Vec<(src_node_id, src_col_name, transform)>)>
+    let mut cte_projections: HashMap<String, Vec<(String, Vec<(String, String, String)>)>> = HashMap::new();
+    let cte_defs = extract_cte_definitions_for_cols(&clean);
+    for (cte_name, cte_body) in cte_defs {
+        let resolved = extract_select_projections_with_ctes(
+            &cte_body,
+            upstream_tables,
+            &cte_projections,
+            &[],
+        );
+        let mut by_col: HashMap<String, (String, Vec<(String, String, String)>)> = HashMap::new();
+        for (src_nid, src_col, dst_col, tf) in resolved {
+            let entry = by_col
+                .entry(dst_col.to_ascii_lowercase())
+                .or_insert_with(|| (dst_col.clone(), Vec::new()));
+            entry.1.push((src_nid, src_col, tf));
+        }
+        cte_projections.insert(cte_name.to_ascii_lowercase(), by_col.into_values().collect());
+    }
+    // 2. Evaluate the outermost SELECT against both physical upstream tables and resolved CTEs
+    extract_select_projections_with_ctes(&clean, upstream_tables, &cte_projections, view_cols)
+}
+
+/// Extract `(cte_name, cte_inner_sql)` pairs from a leading `WITH [RECURSIVE] ...` block at paren depth 0.
+fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let upper = clean_sql.to_ascii_uppercase();
+    let up_b = upper.as_bytes();
+    let b = clean_sql.as_bytes();
+
+    // Find top-level WITH keyword before the outermost SELECT
+    let mut with_pos: Option<usize> = None;
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_sq {
+            if b[i] == b'(' {
+                depth += 1;
+            } else if b[i] == b')' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 {
+                if up_b.get(i..i + 4) == Some(b"WITH") {
+                    let prev_ok = i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_');
+                    let next_ok = i + 4 == b.len() || (!b[i + 4].is_ascii_alphanumeric() && b[i + 4] != b'_');
+                    if prev_ok && next_ok {
+                        with_pos = Some(i + 4);
+                        break;
+                    }
+                } else if up_b.get(i..i + 6) == Some(b"SELECT") {
+                    let prev_ok = i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_');
+                    let next_ok = i + 6 == b.len() || (!b[i + 6].is_ascii_alphanumeric() && b[i + 6] != b'_');
+                    if prev_ok && next_ok {
+                        return out;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(mut pos) = with_pos else {
+        return out;
+    };
+
+    let skip_ws = |s: &[u8], mut p: usize| -> usize {
+        while p < s.len() && s[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        p
+    };
+    pos = skip_ws(b, pos);
+    if up_b.get(pos..pos + 9) == Some(b"RECURSIVE")
+        && (pos + 9 == b.len() || !b[pos + 9].is_ascii_alphanumeric())
+    {
+        pos = skip_ws(b, pos + 9);
+    }
+
+    while pos < b.len() && out.len() < 32 {
+        pos = skip_ws(b, pos);
+        // Stop if we reached the outer SELECT
+        if up_b.get(pos..pos + 6) == Some(b"SELECT")
+            && (pos + 6 == b.len() || (!b[pos + 6].is_ascii_alphanumeric() && b[pos + 6] != b'_'))
+        {
+            break;
+        }
+        // Parse CTE name (quoted or bare)
+        let name_start = pos;
+        if pos < b.len() && (b[pos] == b'"' || b[pos] == b'[' || b[pos] == b'`') {
+            let close = if b[pos] == b'[' { b']' } else { b[pos] };
+            pos += 1;
+            while pos < b.len() && b[pos] != close {
+                pos += 1;
+            }
+            if pos < b.len() {
+                pos += 1;
+            }
+        } else {
+            while pos < b.len() && (b[pos].is_ascii_alphanumeric() || b[pos] == b'_') {
+                pos += 1;
+            }
+        }
+        let cte_name = strip_sql_ident_quotes(clean_sql[name_start..pos].trim());
+        if cte_name.is_empty() {
+            break;
+        }
+        pos = skip_ws(b, pos);
+        // Optional CTE column list `(col1, col2)`
+        if pos < b.len() && b[pos] == b'(' {
+            let mut d = 0i32;
+            while pos < b.len() {
+                if b[pos] == b'(' {
+                    d += 1;
+                } else if b[pos] == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        pos += 1;
+                        break;
+                    }
+                }
+                pos += 1;
+            }
+            pos = skip_ws(b, pos);
+        }
+        // Expect AS [MATERIALIZED | NOT MATERIALIZED] (...)
+        if up_b.get(pos..pos + 2) != Some(b"AS")
+            || (pos + 2 < b.len() && (b[pos + 2].is_ascii_alphanumeric() || b[pos + 2] == b'_'))
+        {
+            break;
+        }
+        pos = skip_ws(b, pos + 2);
+        if up_b.get(pos..pos + 3) == Some(b"NOT") && pos + 3 < b.len() && b[pos + 3].is_ascii_whitespace() {
+            pos = skip_ws(b, pos + 3);
+        }
+        if up_b.get(pos..pos + 12) == Some(b"MATERIALIZED") {
+            pos = skip_ws(b, pos + 12);
+        }
+        if pos >= b.len() || b[pos] != b'(' {
+            break;
+        }
+        let body_start = pos + 1;
+        let mut d = 0i32;
+        let mut sq = false;
+        let mut body_end = None;
+        while pos < b.len() {
+            if b[pos] == b'\'' {
+                sq = !sq;
+            } else if !sq {
+                if b[pos] == b'(' {
+                    d += 1;
+                } else if b[pos] == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        body_end = Some(pos);
+                        pos += 1;
+                        break;
+                    }
+                }
+            }
+            pos += 1;
+        }
+        let Some(be) = body_end else { break };
+        out.push((cte_name, clean_sql[body_start..be].trim().to_string()));
+        pos = skip_ws(b, pos);
+        if pos < b.len() && b[pos] == b',' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_select_projections_with_ctes(
+    clean: &str,
+    upstream_tables: &[(&str, &str, Vec<String>)],
+    cte_projections: &HashMap<String, Vec<(String, Vec<(String, String, String)>)>>,
+    view_cols: &[String],
+) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    let upper = clean.to_ascii_uppercase();
+    let up_bytes = upper.as_bytes();
+    let bytes = clean.as_bytes();
+
+    // Locate the outermost SELECT at paren depth 0 (skips CTE bodies `WITH cte AS (SELECT ...) SELECT ...`)
+    let mut sel_pos: Option<usize> = None;
+    {
+        let mut depth = 0i32;
+        let mut in_sq = false;
+        let mut i = 0usize;
+        while i < up_bytes.len() {
+            if bytes[i] == b'\'' {
+                in_sq = !in_sq;
+            } else if !in_sq {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth = (depth - 1).max(0);
+                } else if depth == 0 && up_bytes.get(i..i + 6) == Some(b"SELECT") {
+                    let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                    let next_ok = i + 6 == up_bytes.len() || (!bytes[i + 6].is_ascii_alphanumeric() && bytes[i + 6] != b'_');
+                    if prev_ok && next_ok {
+                        sel_pos = Some(i);
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    let Some(sel_pos) = sel_pos else {
+        return out;
+    };
+    let select_body_start = sel_pos + "SELECT".len();
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut from_pos = None;
+    let mut i = select_body_start;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_sq {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 && up_bytes.get(i..i + 4) == Some(b"FROM") {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+                let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric() && bytes[i + 4] != b'_';
+                if prev_ok && next_ok {
+                    from_pos = Some(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(fpos) = from_pos else {
+        return out;
+    };
+
+    let select_list = clean[select_body_start..fpos].trim();
+    let from_clause = &clean[fpos..];
+
+    #[derive(Clone)]
+    enum SourceBinding {
+        Table(usize),
+        Cte(String),
+    }
+
+    // Build table/CTE alias -> source binding lookup from FROM/JOIN clauses
+    let mut alias_to_src: HashMap<String, SourceBinding> = HashMap::new();
+    for (idx, (_, lbl, _)) in upstream_tables.iter().enumerate() {
+        let low = lbl.to_ascii_lowercase();
+        alias_to_src.insert(low.clone(), SourceBinding::Table(idx));
+        if let Some((_, bare)) = low.rsplit_once('.') {
+            alias_to_src.insert(bare.to_string(), SourceBinding::Table(idx));
+        }
+    }
+    for cte_key in cte_projections.keys() {
+        alias_to_src.insert(cte_key.clone(), SourceBinding::Cte(cte_key.clone()));
+    }
+    let mut referenced_ctes: Vec<String> = Vec::new();
+    for (tbl_tok, alias_tok) in parse_sql_from_aliases(from_clause) {
+        let tlow = tbl_tok.to_ascii_lowercase();
+        let bare = tlow.rsplit('.').next().unwrap_or(&tlow);
+        if let Some(binding) = alias_to_src.get(&tlow).or_else(|| alias_to_src.get(bare)).cloned() {
+            if let SourceBinding::Cte(ref ck) = binding {
+                if !referenced_ctes.contains(ck) {
+                    referenced_ctes.push(ck.clone());
+                }
+            }
+            alias_to_src.insert(alias_tok.to_ascii_lowercase(), binding);
+        }
+    }
+    // Also detect unaliased `FROM cte_name` / `JOIN cte_name` references (H08)
+    if !cte_projections.is_empty() {
+        let mut fc_toks = from_clause
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')' || c == ';')
+            .filter(|s| !s.is_empty())
+            .peekable();
+        while let Some(tok) = fc_toks.next() {
+            if tok.eq_ignore_ascii_case("FROM") || tok.eq_ignore_ascii_case("JOIN") {
+                if let Some(next_tok) = fc_toks.next() {
+                    let clean_tok = strip_sql_ident_quotes(next_tok).to_ascii_lowercase();
+                    let bare = clean_tok.rsplit('.').next().unwrap_or(&clean_tok).to_string();
+                    if cte_projections.contains_key(&bare) && !referenced_ctes.contains(&bare) {
+                        referenced_ctes.push(bare);
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper: resolve (SourceBinding, col_name) -> Vec<(src_node_id, src_col)>
+    let resolve_from_binding = |binding: &SourceBinding, col_name: &str| -> Vec<(String, String)> {
+        match binding {
+            SourceBinding::Table(idx) => {
+                let (unid, _, ucols) = &upstream_tables[*idx];
+                let exact = ucols
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(col_name))
+                    .cloned()
+                    .unwrap_or_else(|| col_name.to_string());
+                vec![((*unid).to_string(), exact)]
+            }
+            SourceBinding::Cte(ck) => {
+                if let Some(cols) = cte_projections.get(ck) {
+                    if let Some((_, srcs)) = cols.iter().find(|(cname, _)| cname.eq_ignore_ascii_case(col_name)) {
+                        return srcs.iter().map(|(nid, scol, _)| (nid.clone(), scol.clone())).collect();
+                    }
+                }
+                Vec::new()
+            }
+        }
+    };
+
+    // Build column-name -> upstream sources map for unqualified column lookups (preferring referenced CTEs)
+    let mut col_to_sources: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for ck in &referenced_ctes {
+        if let Some(cols) = cte_projections.get(ck) {
+            for (cname, srcs) in cols {
+                let entry = col_to_sources.entry(cname.to_ascii_lowercase()).or_default();
+                for (nid, scol, _) in srcs {
+                    entry.push((nid.clone(), scol.clone()));
+                }
+            }
+        }
+    }
+    for (unid, _, ucols) in upstream_tables {
+        for c in ucols {
+            col_to_sources
+                .entry(c.to_ascii_lowercase())
+                .or_default()
+                .push(((*unid).to_string(), c.clone()));
+        }
+    }
+
+    // Split SELECT list on top-level commas
+    let items = split_top_level_commas(select_list);
+    for raw_item in items {
+        let mut item = raw_item.trim();
+        // Strip leading DISTINCT / ALL / TOP (N) / TOP N (UTF-8 safe byte prefix checks)
+        loop {
+            let mut changed = false;
+            for prefix in [b"DISTINCT ".as_slice(), b"ALL ".as_slice()] {
+                if item
+                    .as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
+                {
+                    item = item[prefix.len()..].trim();
+                    changed = true;
+                }
+            }
+            if item
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"TOP "))
+                || item
+                    .as_bytes()
+                    .get(..4)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"TOP("))
+            {
+                let rest = item[3..].trim_start();
+                if let Some(after_open) = rest.strip_prefix('(') {
+                    if let Some(close_idx) = after_open.find(')') {
+                        let mut after_top = after_open[close_idx + 1..].trim_start();
+                        if after_top
+                            .as_bytes()
+                            .get(..8)
+                            .is_some_and(|b| b.eq_ignore_ascii_case(b"PERCENT "))
+                        {
+                            after_top = after_top[8..].trim_start();
+                        }
+                        item = after_top;
+                        changed = true;
+                    }
+                } else if let Some(ws_idx) = rest.find(|c: char| c.is_whitespace()) {
+                    let mut after_top = rest[ws_idx..].trim_start();
+                    if after_top
+                        .as_bytes()
+                        .get(..8)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(b"PERCENT "))
+                    {
+                        after_top = after_top[8..].trim_start();
+                    }
+                    item = after_top;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if item.is_empty() {
+            continue;
+        }
+        // Handle `*` or `alias.*`
+        if item == "*" {
+            if !referenced_ctes.is_empty() {
+                for ck in &referenced_ctes {
+                    if let Some(cols) = cte_projections.get(ck) {
+                        for (cname, srcs) in cols {
+                            if view_cols.is_empty() || view_cols.iter().any(|vc| vc.eq_ignore_ascii_case(cname)) {
+                                for (nid, scol, tf) in srcs {
+                                    out.push((nid.clone(), scol.clone(), cname.clone(), tf.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (unid, _, ucols) in upstream_tables {
+                    for uc in ucols {
+                        if view_cols.is_empty() || view_cols.iter().any(|vc| vc.eq_ignore_ascii_case(uc)) {
+                            out.push(((*unid).to_string(), uc.clone(), uc.clone(), "direct".to_string()));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(prefix) = item.strip_suffix(".*") {
+            let alias = strip_sql_ident_quotes(prefix.trim()).to_ascii_lowercase();
+            if let Some(binding) = alias_to_src.get(&alias) {
+                match binding {
+                    SourceBinding::Table(idx) => {
+                        let (unid, _, ucols) = &upstream_tables[*idx];
+                        for uc in ucols {
+                            if view_cols.is_empty() || view_cols.iter().any(|vc| vc.eq_ignore_ascii_case(uc)) {
+                                out.push(((*unid).to_string(), uc.clone(), uc.clone(), "direct".to_string()));
+                            }
+                        }
+                    }
+                    SourceBinding::Cte(ck) => {
+                        if let Some(cols) = cte_projections.get(ck) {
+                            for (cname, srcs) in cols {
+                                if view_cols.is_empty() || view_cols.iter().any(|vc| vc.eq_ignore_ascii_case(cname)) {
+                                    for (nid, scol, tf) in srcs {
+                                        out.push((nid.clone(), scol.clone(), cname.clone(), tf.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let (expr_part, alias_opt) = split_select_alias(item);
+        let expr_trim = expr_part.trim();
+        let simple_ident = parse_simple_qualified_col(expr_trim);
+        let out_col = alias_opt
+            .clone()
+            .or_else(|| simple_ident.as_ref().map(|(_, c)| c.clone()))
+            .unwrap_or_default();
+        if out_col.is_empty() {
+            continue;
+        }
+
+        if let Some((qual_opt, col_name)) = simple_ident {
+            let tf = if alias_opt
+                .as_deref()
+                .map(|a| !a.eq_ignore_ascii_case(&col_name))
+                .unwrap_or(false)
+            {
+                "alias"
+            } else {
+                "direct"
+            };
+            if let Some(q) = qual_opt {
+                if let Some(binding) = alias_to_src.get(&q.to_ascii_lowercase()) {
+                    let resolved = resolve_from_binding(binding, &col_name);
+                    if !resolved.is_empty() {
+                        for (nid, scol) in resolved {
+                            out.push((nid, scol, out_col.clone(), tf.to_string()));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(cands) = col_to_sources.get(&col_name.to_ascii_lowercase()) {
+                if let Some((nid, orig_col)) = cands.first() {
+                    out.push((nid.clone(), orig_col.clone(), out_col, tf.to_string()));
+                }
+            } else if upstream_tables.len() == 1 && referenced_ctes.is_empty() {
+                let (unid, _, _) = &upstream_tables[0];
+                out.push(((*unid).to_string(), col_name, out_col, tf.to_string()));
+            }
+        } else {
+            // Expression like `SUM(s.net_amount - s.discount) AS gross_margin` -> scan for `alias.col` or known column identifiers
+            let mut matched_any = false;
+            for (qual, col_name) in extract_qualified_col_refs_from_expr(expr_trim) {
+                if let Some(binding) = alias_to_src.get(&qual.to_ascii_lowercase()) {
+                    for (nid, scol) in resolve_from_binding(binding, &col_name) {
+                        out.push((nid, scol, out_col.clone(), "expression".to_string()));
+                        matched_any = true;
+                    }
+                }
+            }
+            if !matched_any {
+                for tok in extract_bare_ident_tokens(expr_trim) {
+                    if let Some(cands) = col_to_sources.get(&tok.to_ascii_lowercase()) {
+                        if let Some((nid, orig_col)) = cands.first() {
+                            out.push((nid.clone(), orig_col.clone(), out_col.clone(), "expression".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_sql_comments_for_cols(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let b = sql.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    while i < b.len() {
+        if !in_sq && i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if !in_sq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+            continue;
+        }
+        if b[i] == b'\'' {
+            in_sq = !in_sq;
+        }
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_sql_ident_quotes(s: &str) -> String {
+    let t = s.trim();
+    if (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('"') && t.ends_with('"'))
+        || (t.starts_with('`') && t.ends_with('`'))
+    {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_sql_from_aliases(from_clause: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let toks: Vec<&str> = from_clause
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < toks.len() {
+        let up = toks[i].to_ascii_uppercase();
+        if matches!(up.as_str(), "FROM" | "JOIN") && i + 1 < toks.len() {
+            let tbl_raw = toks[i + 1];
+            if tbl_raw.starts_with('(') {
+                i += 1;
+                continue;
+            }
+            let tbl = tbl_raw
+                .split('.')
+                .map(strip_sql_ident_quotes)
+                .collect::<Vec<_>>()
+                .join(".");
+            let mut alias_idx = i + 2;
+            if alias_idx < toks.len() && toks[alias_idx].eq_ignore_ascii_case("AS") {
+                alias_idx += 1;
+            }
+            if alias_idx < toks.len() {
+                let cand = strip_sql_ident_quotes(toks[alias_idx]);
+                let cu = cand.to_ascii_uppercase();
+                if !cand.is_empty()
+                    && !matches!(
+                        cu.as_str(),
+                        "ON" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "INNER" | "LEFT" | "RIGHT"
+                            | "FULL" | "CROSS" | "OUTER" | "JOIN" | "UNION" | "LIMIT" | "QUALIFY"
+                            | "WINDOW" | "SET" | "WITH" | "USING"
+                    )
+                {
+                    out.push((tbl, cand));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' => in_sq = !in_sq,
+            '(' if !in_sq => depth += 1,
+            ')' if !in_sq => depth = (depth - 1).max(0),
+            ',' if !in_sq && depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn split_select_alias(item: &str) -> (&str, Option<String>) {
+    let trimmed = item.trim();
+    // Look for top-level ` AS <alias>` from the right
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut last_as: Option<usize> = None;
+    let bytes = trimmed.as_bytes();
+    let up = trimmed.to_ascii_uppercase();
+    let up_bytes = up.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_sq = !in_sq;
+        } else if !in_sq {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 && up_bytes.get(i..i + 2) == Some(b"AS") {
+                let prev_ok = i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')');
+                let next_ok = i + 2 < bytes.len() && bytes[i + 2].is_ascii_whitespace();
+                if prev_ok && next_ok {
+                    last_as = Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(pos) = last_as {
+        let alias = strip_sql_ident_quotes(trimmed[pos + 2..].trim());
+        if !alias.is_empty() {
+            return (trimmed[..pos].trim(), Some(alias));
+        }
+    }
+    // Check trailing space-separated alias (e.g. `s.amount total_amount` or `SUM(x) total_x`)
+    let mut last_ws: Option<usize> = None;
+    depth = 0;
+    in_sq = false;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '\'' => in_sq = !in_sq,
+            '(' if !in_sq => depth += 1,
+            ')' if !in_sq => depth = (depth - 1).max(0),
+            c if c.is_whitespace() && !in_sq && depth == 0 => last_ws = Some(idx),
+            _ => {}
+        }
+    }
+    if let Some(ws) = last_ws {
+        let lhs = trimmed[..ws].trim();
+        let rhs = strip_sql_ident_quotes(trimmed[ws..].trim());
+        let ru = rhs.to_ascii_uppercase();
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && !lhs.ends_with(&['+', '-', '*', '/', '=', ',', '('][..])
+            && !matches!(ru.as_str(), "END" | "NULL" | "AND" | "OR" | "THEN" | "ELSE" | "DESC" | "ASC")
+            && rhs.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ' ')
+        {
+            return (lhs, Some(rhs));
+        }
+    }
+    (trimmed, None)
+}
+
+fn parse_simple_qualified_col(expr: &str) -> Option<(Option<String>, String)> {
+    let t = expr.trim();
+    if t.is_empty() || t.contains('(') || t.contains(' ') {
+        // Allow bracketed or double-quoted single identifier containing spaces like `[Net Amount]`
+        if (t.starts_with('[') && t.ends_with(']') && t.matches('[').count() == 1)
+            || (t.starts_with('"') && t.ends_with('"') && t.matches('"').count() == 2)
+        {
+            return Some((None, strip_sql_ident_quotes(t)));
+        }
+        return None;
+    }
+    let parts: Vec<String> = t.split('.').map(strip_sql_ident_quotes).collect();
+    match parts.len() {
+        1 => {
+            let c = &parts[0];
+            if !c.is_empty() && c.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                Some((None, c.clone()))
+            } else {
+                None
+            }
+        }
+        2 => {
+            let (q, c) = (&parts[0], &parts[1]);
+            if !q.is_empty() && !c.is_empty() {
+                Some((Some(q.clone()), c.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_qualified_col_refs_from_expr(expr: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && bytes[i] == b'.' && i > 0 && i + 1 < bytes.len() {
+            // Walk left for qualifier
+            let mut l = i;
+            while l > 0 && (bytes[l - 1].is_ascii_alphanumeric() || bytes[l - 1] == b'_' || bytes[l - 1] == b']' || bytes[l - 1] == b'"' || bytes[l - 1] == b'`' || bytes[l - 1] == b'[') {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < bytes.len() && (bytes[r].is_ascii_alphanumeric() || bytes[r] == b'_' || bytes[r] == b'[' || bytes[r] == b']' || bytes[r] == b'"' || bytes[r] == b'`') {
+                r += 1;
+            }
+            let qual = strip_sql_ident_quotes(&expr[l..i]);
+            let col = strip_sql_ident_quotes(&expr[i + 1..r]);
+            if !qual.is_empty()
+                && !col.is_empty()
+                && !qual.chars().all(|c| c.is_ascii_digit())
+                && !col.chars().all(|c| c.is_ascii_digit())
+            {
+                out.push((qual, col));
+            }
+            i = r;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_bare_ident_tokens(expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    for ch in expr.chars() {
+        if ch == '\'' {
+            in_sq = !in_sq;
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !in_sq && (ch.is_alphanumeric() || ch == '_') {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Measure Killer-style audit across all traced Semantic Models + Reports.
@@ -4628,8 +6034,10 @@ pub fn build_e2e_lineage_full(
 fn compute_unused_model_audit(
     schemas: &[ModelSchema],
     reports_scanned: usize,
-    report_used_measures: &HashSet<String>,
-    report_used_columns: &HashSet<(String, String)>,
+    reports_per_model: &HashMap<String, usize>,
+    unscoped_reports_count: usize,
+    report_used_measures: &HashSet<(Option<String>, String)>,
+    report_used_columns: &HashSet<(Option<String>, String, String)>,
 ) -> Option<UnusedModelAudit> {
     if schemas.is_empty() || schemas.iter().all(|s| s.measures.is_empty() && s.columns.is_empty()) {
         return None;
@@ -4644,6 +6052,30 @@ fn compute_unused_model_audit(
 
     for schema in schemas {
         let model_name = schema.database_name.clone();
+        let model_key = model_name.trim().to_ascii_lowercase();
+        let bare_model_key: Option<String> = model_key
+            .rsplit_once(" / ")
+            .map(|(_, b)| b.trim().to_string())
+            .filter(|b| !b.is_empty() && b != &model_key);
+        let model_reports_scanned = reports_per_model.get(&model_key).copied().unwrap_or(0)
+            + bare_model_key
+                .as_ref()
+                .and_then(|bk| reports_per_model.get(bk).copied())
+                .unwrap_or(0)
+            + unscoped_reports_count;
+        let matches_this_model = |mk_opt: &Option<String>| -> bool {
+            match mk_opt.as_deref() {
+                None => true,
+                Some(k) => k == model_key.as_str() || bare_model_key.as_deref() == Some(k),
+            }
+        };
+        let is_measure_used_in_model_reports = |mlow: &str| -> bool {
+            report_used_measures.contains(&(Some(model_key.clone()), mlow.to_string()))
+                || bare_model_key
+                    .as_ref()
+                    .is_some_and(|bk| report_used_measures.contains(&(Some(bk.clone()), mlow.to_string())))
+                || report_used_measures.contains(&(None, mlow.to_string()))
+        };
         // Build reverse measure dependency graph: measure_low -> referenced measure_lows & (table_low, col_low)
         let mut measure_deps: HashMap<String, Vec<String>> = HashMap::new();
         let mut measure_col_refs: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -4681,16 +6113,14 @@ fn compute_unused_model_audit(
             }
         }
 
-        // Seed used measures:
-        // - When reports were scanned: seed from report-bound measures and propagate backwards through dependencies.
-        // - When 0 reports were scanned: mark measures that are referenced by other measures as "used internally"
-        //   while flagging unreferenced leaf measures clearly as "(no report attached — leaf measure)".
+        // Seed used measures (strictly scoped to THIS model's reports so two models sharing `[Revenue]`
+        // never cross-contaminate each other's Unused Audit! — H07)
         let mut used_m: HashSet<String> = HashSet::new();
         let mut mq: VecDeque<String> = VecDeque::new();
-        if reports_scanned > 0 {
+        if model_reports_scanned > 0 {
             for m in &schema.measures {
                 let mlow = m.name.to_ascii_lowercase();
-                if report_used_measures.contains(&mlow) && used_m.insert(mlow.clone()) {
+                if is_measure_used_in_model_reports(&mlow) && used_m.insert(mlow.clone()) {
                     mq.push_back(mlow);
                 }
             }
@@ -4725,10 +6155,10 @@ fn compute_unused_model_audit(
                     object_type: "measure".to_string(),
                     data_type: "Measure".to_string(),
                     is_hidden: m.is_hidden,
-                    reason: if reports_scanned > 0 {
+                    reason: if model_reports_scanned > 0 {
                         format!(
-                            "Not bound in any visual, tooltip, filter, or conditional format across {} scanned report(s), and not referenced by any used measure.",
-                            reports_scanned
+                            "Not bound in any visual, tooltip, filter, or conditional format across {} scanned report(s) for '{}', and not referenced by any used measure.",
+                            model_reports_scanned, model_name
                         )
                     } else {
                         "Not referenced by any other DAX measure (attach PBIP/.pbix or enable Live Reports to verify visual bindings).".to_string()
@@ -4737,22 +6167,19 @@ fn compute_unused_model_audit(
             }
         }
 
-        // Collect used columns:
-        // 1. Report-bound columns
-        // 2. Relationship key columns (from_table.from_column & to_table.to_column)
-        // 3. Key columns / Sort-by columns
-        // 4. Columns referenced by used measures (or all measures if reports_scanned == 0)
-        // 5. Columns referenced by calculated columns
+        // Collect used columns (scoped strictly to this model's reports — H07)
         let mut used_c: HashSet<(String, String)> = HashSet::new();
-        for (ent, col) in report_used_columns {
-            used_c.insert((ent.clone(), col.clone()));
+        for (mk_opt, ent, col) in report_used_columns {
+            if matches_this_model(mk_opt) {
+                used_c.insert((ent.clone(), col.clone()));
+            }
         }
         for rel in &schema.relationships {
             used_c.insert((rel.from_table.to_ascii_lowercase(), rel.from_column.to_ascii_lowercase()));
             used_c.insert((rel.to_table.to_ascii_lowercase(), rel.to_column.to_ascii_lowercase()));
         }
         for (mlow, cols) in &measure_col_refs {
-            if reports_scanned == 0 || used_m.contains(mlow) {
+            if model_reports_scanned == 0 || used_m.contains(mlow) {
                 for pair in cols {
                     used_c.insert(pair.clone());
                 }
@@ -4794,7 +6221,7 @@ fn compute_unused_model_audit(
                     object_type: "column".to_string(),
                     data_type: c.data_type.clone(),
                     is_hidden: c.is_hidden,
-                    reason: if reports_scanned > 0 {
+                    reason: if model_reports_scanned > 0 {
                         "Not used in any relationship, DAX measure, calculated column, or scanned report visual/filter.".to_string()
                     } else {
                         "Not used in any relationship, DAX measure, or calculated column (attach reports to confirm visual usage).".to_string()
@@ -6023,5 +7450,418 @@ mod tests {
         assert_eq!(audit.unused_measures[0].name, "Unused Legacy KPI");
         assert_eq!(audit.unused_columns.len(), 1);
         assert_eq!(audit.unused_columns[0].name, "Legacy_Orphan_Code");
+    }
+
+    #[test]
+    fn column_level_e2e_lineage_traces_sql_to_view_to_m_rename_to_dax_to_visual() {
+        let sql_nodes = vec![
+            ExternalSqlNode {
+                id: "dbo.fact_orders".into(),
+                schema: "dbo".into(),
+                name: "fact_orders".into(),
+                kind: "TABLE".into(),
+                engine: "fabric".into(),
+                database: "ContosoDW".into(),
+                columns: vec![
+                    "PK order_id (bigint)".into(),
+                    "net_amount (decimal)".into(),
+                    "discount_amt (decimal)".into(),
+                ],
+                ddl: String::new(),
+            },
+            ExternalSqlNode {
+                id: "dbo.vw_sales_kpi".into(),
+                schema: "dbo".into(),
+                name: "vw_sales_kpi".into(),
+                kind: "VIEW".into(),
+                engine: "fabric".into(),
+                database: "ContosoDW".into(),
+                columns: vec![
+                    "order_id (bigint)".into(),
+                    "revenue_usd (decimal)".into(),
+                ],
+                ddl: "CREATE VIEW dbo.vw_sales_kpi AS SELECT f.order_id, (f.net_amount - f.discount_amt) AS revenue_usd FROM dbo.fact_orders f".into(),
+            },
+        ];
+        let sql_edges = vec![ExternalSqlEdge {
+            from_id: "dbo.fact_orders".into(),
+            to_id: "dbo.vw_sales_kpi".into(),
+            kind: "view_ref".into(),
+            label: "reads".into(),
+        }];
+        let schema = ModelSchema {
+            database_name: "Contoso Sales".into(),
+            tables: vec![crate::models::ModelTable {
+                id: "t1".into(),
+                name: "FactSales".into(),
+                description: String::new(),
+                is_hidden: false,
+                is_private: false,
+                data_category: String::new(),
+            }],
+            columns: vec![
+                crate::models::ModelColumn {
+                    id: "c1".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Net Revenue USD".into(),
+                    data_type: "Decimal".into(),
+                    is_hidden: false,
+                    is_key: false,
+                    is_available_in_mdx: true,
+                    column_type: "Data".into(),
+                    summarize_by: "Sum".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    expression: String::new(),
+                },
+            ],
+            measures: vec![
+                crate::models::ModelMeasure {
+                    id: "m1".into(),
+                    table_id: "t1".into(),
+                    table_name: "FactSales".into(),
+                    name: "Total Revenue".into(),
+                    expression: "SUM('FactSales'[Net Revenue USD])".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    description: String::new(),
+                    is_hidden: false,
+                },
+            ],
+            relationships: vec![],
+            partitions: vec![crate::models::ModelPartition {
+                id: "p1".into(),
+                table_name: "FactSales".into(),
+                name: "FactSales".into(),
+                mode: "Import".into(),
+                state: "Ready".into(),
+                query_definition: r#"let Source = Sql.Database("contoso.fabric.microsoft.com", "ContosoDW"), V = Source{[Schema="dbo",Item="vw_sales_kpi"]}[Data], Renamed = Table.RenameColumns(V, {{"revenue_usd", "Net Revenue USD"}}) in Renamed"#.into(),
+            }],
+            calculation_groups: vec![],
+        };
+        let rep = ParsedPbipReport {
+            report_name: "Contoso Executive".into(),
+            model_name: Some("Contoso Sales".into()),
+            pages: vec![ReportPageInfo {
+                page_id: "p1".into(),
+                display_name: "Overview".into(),
+                visibility: "Visible".into(),
+                width: 1280.0,
+                height: 720.0,
+                page_filter_measures: vec![],
+                page_filter_columns: vec![],
+            }],
+            visuals: vec![ReportVisualBinding {
+                page_id: "p1".into(),
+                page_name: "Overview".into(),
+                visual_id: "v1".into(),
+                visual_type: "card".into(),
+                visual_title: "Revenue KPI".into(),
+                is_hidden: false,
+                x: 10.0,
+                y: 10.0,
+                width: 240.0,
+                height: 120.0,
+                measures: vec![ReportFieldBinding {
+                    entity: "FactSales".into(),
+                    property: "Total Revenue".into(),
+                    role: "Values/Axis".into(),
+                }],
+                columns: vec![],
+            }],
+            report_filter_measures: vec![],
+            report_filter_columns: vec![],
+        };
+
+        let g = build_e2e_lineage_v2(
+            &[schema],
+            None,
+            &HashMap::new(),
+            &[rep],
+            &sql_nodes,
+            &sql_edges,
+            &[],
+            &[],
+            &[],
+            Some("fabric".into()),
+            Some("ContosoDW".into()),
+            None,
+        );
+
+        assert!(
+            g.column_lineage.iter().any(|e| {
+                e.from_node_id == "sql:dbo.fact_orders"
+                    && e.from_column.eq_ignore_ascii_case("net_amount")
+                    && e.to_node_id == "sql:dbo.vw_sales_kpi"
+                    && e.to_column.eq_ignore_ascii_case("revenue_usd")
+            }),
+            "Expected SQL Table -> View expression column edge, got: {:?}",
+            g.column_lineage
+        );
+        assert!(
+            g.column_lineage.iter().any(|e| {
+                e.from_node_id == "sql:dbo.vw_sales_kpi"
+                    && e.from_column.eq_ignore_ascii_case("revenue_usd")
+                    && e.to_node_id == "pbi_table:FactSales"
+                    && e.to_column == "Net Revenue USD"
+                    && e.transform == "renamed"
+            }),
+            "Expected View -> Model renamed column edge, got: {:?}",
+            g.column_lineage
+        );
+        assert!(
+            g.column_lineage.iter().any(|e| {
+                e.from_node_id == "pbi_table:FactSales"
+                    && e.from_column == "Net Revenue USD"
+                    && e.to_node_id == "measure:Total Revenue"
+            }),
+            "Expected Model Column -> DAX Measure edge"
+        );
+        assert!(
+            g.column_lineage.iter().any(|e| {
+                e.from_node_id == "measure:Total Revenue"
+                    && e.to_node_id == "visual:p1:v1"
+            }),
+            "Expected DAX Measure -> Visual edge"
+        );
+    }
+
+    #[test]
+    fn sql_view_column_lineage_handles_utf8_ctes_top_n_and_m_brace_names() {
+        let ddl = "CREATE VIEW dbo.vw_eur AS \
+            WITH base AS (SELECT id, €_amount FROM dbo.fact_orders) \
+            SELECT DISTINCT TOP (100) o.€_amount AS [Rev € — Net] FROM dbo.fact_orders o";
+        let up = vec![(
+            "sql:dbo.fact_orders",
+            "dbo.fact_orders",
+            vec!["id".to_string(), "€_amount".to_string()],
+        )];
+        let edges = extract_sql_view_column_lineage(ddl, &up, &["Rev € — Net".to_string()]);
+        assert!(
+            edges.iter().any(|(nid, sc, tc, _)| {
+                nid == "sql:dbo.fact_orders" && sc == "€_amount" && tc == "Rev € — Net"
+            }),
+            "Expected UTF-8 CTE + TOP (100) projection, got: {:?}",
+            edges
+        );
+
+        let m_expr = r#"let R = Table.RenameColumns(Source, {{"raw_col", "Sales {USD}"}}) in R"#;
+        let renames = extract_m_column_renames(m_expr);
+        assert_eq!(renames.get("sales {usd}").map(String::as_str), Some("raw_col"));
+    }
+
+    #[test]
+    fn e2e_codex_p0_regressions_cte_parens_m_renames_multi_model_deep_chain_and_schema() {
+        // 1. H08: CTE alias projection (both aliased `FROM base b` AND unaliased `FROM base`!)
+        let cte_ddl = "CREATE VIEW dbo.vw_rev AS WITH base AS (SELECT s.amount AS net FROM dbo.sales s) SELECT b.net AS revenue FROM base b";
+        let up = vec![("sql:dbo.sales", "dbo.sales", vec!["amount".to_string()])];
+        let cte_edges = extract_sql_view_column_lineage(cte_ddl, &up, &["revenue".to_string()]);
+        assert!(
+            cte_edges.iter().any(|(nid, sc, tc, _)| nid == "sql:dbo.sales" && sc == "amount" && tc == "revenue"),
+            "H08: Expected aliased CTE projection dbo.sales.amount -> revenue, got: {:?}",
+            cte_edges
+        );
+        let unaliased_cte_ddl = "CREATE VIEW dbo.vw_rev2 AS WITH base AS (SELECT amount AS net FROM dbo.sales) SELECT net AS revenue FROM base";
+        let unaliased_edges = extract_sql_view_column_lineage(unaliased_cte_ddl, &up, &["revenue".to_string()]);
+        assert!(
+            unaliased_edges.iter().any(|(nid, sc, tc, _)| nid == "sql:dbo.sales" && sc == "amount" && tc == "revenue"),
+            "H08: Expected unaliased CTE projection dbo.sales.amount -> revenue, got: {:?}",
+            unaliased_edges
+        );
+
+        // 2. H09: Columns containing parentheses (`Revenue (AUD)`, `Revenue (USD)`) must stay distinct!
+        let meta = vec![
+            "Revenue (AUD) (decimal) — Local currency".to_string(),
+            "Revenue (USD) (decimal)".to_string(),
+        ];
+        let extracted = extract_column_names_from_metadata(&meta);
+        assert_eq!(extracted, vec!["Revenue (AUD)", "Revenue (USD)"]);
+
+        // 3. H10: Multi-step sequential M `Table.RenameColumns` composes transitively `raw -> mid -> final`
+        let chained_m = r#"let
+            S1 = Table.RenameColumns(Source, {{"raw_amt", "mid_amt"}}),
+            S2 = Table.RenameColumns(S1, {{"mid_amt", "Final Amount"}})
+        in S2"#;
+        let chained = extract_m_column_renames(chained_m);
+        assert_eq!(chained.get("final amount").map(String::as_str), Some("raw_amt"));
+        assert!(!chained.contains_key("mid_amt"));
+
+        // 4. H07: Multi-model Unused Audit scopes `[Revenue]` per model so Finance report never marks Sales `[Revenue]` as used
+        use crate::models::{ModelColumn, ModelMeasure, ModelPartition, ModelTable};
+        let mk_model = |name: &str, part_sql: &str| ModelSchema {
+            database_name: name.to_string(),
+            tables: vec![ModelTable {
+                id: "t1".into(),
+                name: "FactSales".into(),
+                description: String::new(),
+                is_hidden: false,
+                data_category: String::new(),
+                is_private: false,
+            }],
+            columns: vec![ModelColumn {
+                id: "c1".into(),
+                table_id: "t1".into(),
+                table_name: "FactSales".into(),
+                name: "Revenue (AUD)".into(),
+                data_type: "decimal".into(),
+                column_type: "Data".into(),
+                expression: String::new(),
+                format_string: String::new(),
+                display_folder: String::new(),
+                is_hidden: false,
+                is_key: false,
+                is_available_in_mdx: true,
+                summarize_by: "Sum".into(),
+                description: String::new(),
+            }],
+            measures: vec![ModelMeasure {
+                id: "m1".into(),
+                table_id: "t1".into(),
+                table_name: "FactSales".into(),
+                name: "Revenue".into(),
+                expression: "SUM('FactSales'[Revenue (AUD)])".into(),
+                format_string: String::new(),
+                display_folder: String::new(),
+                is_hidden: false,
+                description: String::new(),
+            }],
+            partitions: vec![ModelPartition {
+                id: "p1".into(),
+                table_name: "FactSales".into(),
+                name: "FactSales".into(),
+                mode: "import".into(),
+                query_definition: part_sql.to_string(),
+                state: "Ready".into(),
+            }],
+            ..Default::default()
+        };
+        let fin_model = mk_model(
+            "Finance",
+            r#"let Source = Sql.Database("srv", "dw"), T = Source{[Schema="staging",Item="Orders"]}[Data] in T"#,
+        );
+        let sales_model = mk_model("Sales", "");
+        let dbo_orders = ExternalSqlNode {
+            id: "dw:dbo.orders".into(),
+            engine: "sql_server".into(),
+            database: "dw".into(),
+            schema: "dbo".into(),
+            name: "Orders".into(),
+            kind: "TABLE".into(),
+            ddl: String::new(),
+            columns: vec!["Revenue (AUD) (decimal)".into()],
+        };
+        let fin_report = ParsedPbipReport {
+            report_name: "Finance Board".into(),
+            model_name: Some("Finance".into()),
+            pages: vec![ReportPageInfo {
+                page_id: "p1".into(),
+                display_name: "Summary".into(),
+                visibility: "Visible".into(),
+                width: 1280.0,
+                height: 720.0,
+                page_filter_measures: vec![],
+                page_filter_columns: vec![],
+            }],
+            visuals: vec![ReportVisualBinding {
+                page_id: "p1".into(),
+                page_name: "Summary".into(),
+                visual_id: "v1".into(),
+                visual_type: "card".into(),
+                visual_title: "Revenue KPI".into(),
+                is_hidden: false,
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                measures: vec![ReportFieldBinding {
+                    entity: "FactSales".into(),
+                    property: "Revenue".into(),
+                    role: "Values/Axis".into(),
+                }],
+                columns: vec![],
+            }],
+            report_filter_measures: vec![],
+            report_filter_columns: vec![],
+        };
+        let g = build_e2e_lineage_v2(
+            &[fin_model, sales_model],
+            Some("WS"),
+            &HashMap::new(),
+            &[fin_report],
+            &[dbo_orders],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some("Revenue"),
+        );
+        // H12: Ambiguous focus `"Revenue"` across 2 models must emit deterministic ambiguity warning
+        assert!(
+            g.warnings.iter().any(|w| w.contains("matched 2 nodes") && w.contains("deterministically focused")),
+            "H12: Expected focus ambiguity warning, got: {:?}",
+            g.warnings
+        );
+        // H06: Finance partition explicitly asked for `staging.Orders`, so it must NOT bind to `sql:dw:dbo.orders`!
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "sql:dw:dbo.orders" && e.to_id == "pbi_table:Finance:FactSales"),
+            "H06: Explicit schema staging.Orders must NOT falsely bind to dbo.Orders"
+        );
+        // H07: Finance.[Revenue] is used, while Sales.[Revenue] remains unused!
+        let audit = g.unused_audit.expect("unused audit present");
+        assert!(
+            !audit.unused_measures.iter().any(|u| u.model_name == "Finance" && u.name == "Revenue"),
+            "H07: Finance.[Revenue] should be marked USED"
+        );
+        assert!(
+            audit.unused_measures.iter().any(|u| u.model_name == "Sales" && u.name == "Revenue"),
+            "H07: Sales.[Revenue] must remain UNUSED when only Finance report binds [Revenue]"
+        );
+
+        // 5. H11: Deep lineage > 14 hops (18-hop view chain) must reach hop 0 when focused on hop 18!
+        let mut chain_nodes = Vec::new();
+        let mut chain_edges = Vec::new();
+        for i in 0..=18 {
+            chain_nodes.push(ExternalSqlNode {
+                id: format!("dw:dbo.t_{}", i),
+                engine: "sql_server".into(),
+                database: "dw".into(),
+                schema: "dbo".into(),
+                name: format!("t_{}", i),
+                kind: if i == 0 { "TABLE" } else { "VIEW" }.into(),
+                ddl: String::new(),
+                columns: vec![],
+            });
+            if i > 0 {
+                chain_edges.push(ExternalSqlEdge {
+                    from_id: format!("dw:dbo.t_{}", i - 1),
+                    to_id: format!("dw:dbo.t_{}", i),
+                    kind: "view_reads".into(),
+                    label: "reads".into(),
+                });
+            }
+        }
+        let deep = build_e2e_lineage_v2(
+            &[],
+            None,
+            &HashMap::new(),
+            &[],
+            &chain_nodes,
+            &chain_edges,
+            &[],
+            &[],
+            &[],
+            Some("sql_server".into()),
+            Some("dw".into()),
+            Some("sql:dw:dbo.t_18"),
+        );
+        assert!(
+            deep.nodes.iter().any(|n| n.id == "sql:dw:dbo.t_0"),
+            "H11: 18-hop deep chain must reach hop 0 without 14-hop cutoff (got {} nodes)",
+            deep.nodes.len()
+        );
     }
 }

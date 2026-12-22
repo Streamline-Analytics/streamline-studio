@@ -7,10 +7,10 @@
 //! marker file exists beside the running executable, non-secret config files are stored in
 //! `<exe_dir>/data/` instead of the OS application data directory.
 
-use crate::models::{AuthMode, ConnectionProfile, SavedSnippet};
+use crate::models::{AuthMode, ConnectionProfile, ExplorerOrder, SavedSnippet};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const KEYRING_SERVICE: &str = "com.streamline-analytics.studio";
@@ -155,12 +155,87 @@ fn needs_access_token(auth: &AuthMode) -> bool {
     )
 }
 
-fn load_connections_unlocked() -> Vec<ConnectionProfile> {
-    let path = store_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+struct StoreFileLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for StoreFileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Cross-process advisory lock coordinating Desktop (Tauri) and VS Code/Cursor RPC sidecar
+/// so concurrent edits to `connections.json` / `explorer_order.json` never overwrite each other (H18).
+fn acquire_store_file_lock() -> Result<StoreFileLockGuard, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating config dir for lock: {}", e))?;
+    let lock_path = dir.join(".store.lock");
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return Ok(StoreFileLockGuard { lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recover stale locks left by crashed processes (> 60s old) via atomic rename-aside
+                // so two racing waiters can never delete a freshly acquired lockfile (H18).
+                if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() > std::time::Duration::from_secs(60) {
+                            let stale_tmp = dir.join(format!(".store.lock.stale.{}", uuid::Uuid::new_v4()));
+                            if std::fs::rename(&lock_path, &stale_tmp).is_ok() {
+                                let _ = std::fs::remove_file(&stale_tmp);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    return Err("Timed out waiting for concurrent Streamline Studio store lock.".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("Failed acquiring store lock: {}", e)),
+        }
+    }
+}
+
+/// Strict connection loader used by all mutating paths (C04):
+/// - Missing file (`NotFound`) returns `Ok(Vec::new())`.
+/// - Unreadable or malformed JSON returns `Err(...)` so mutations NEVER wipe existing profiles!
+fn try_load_connections_from_path(path: &Path) -> Result<Vec<ConnectionProfile>, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to read symlinked connections.json.".to_string());
+        }
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Refusing to modify connections.json because the existing file could not be read: {}",
+                e
+            ));
+        }
     };
-    let mut conns: Vec<ConnectionProfile> = serde_json::from_str(&text).unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conns: Vec<ConnectionProfile> = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "Refusing to modify connections.json because it contains invalid JSON (backup/fix the file first): {}",
+            e
+        )
+    })?;
     for c in &mut conns {
         if c.password.is_empty() && needs_password(&c.auth_mode) {
             if let Some(pw) = load_secret(&c.id, "password") {
@@ -195,12 +270,17 @@ fn load_connections_unlocked() -> Vec<ConnectionProfile> {
             }
         }
     }
-    conns
+    Ok(conns)
+}
+
+fn try_load_connections_unlocked() -> Result<Vec<ConnectionProfile>, String> {
+    try_load_connections_from_path(&store_path())
 }
 
 pub fn load_connections() -> Vec<ConnectionProfile> {
     let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    load_connections_unlocked()
+    let _flock = acquire_store_file_lock().ok();
+    try_load_connections_unlocked().unwrap_or_default()
 }
 
 fn save_connections_unlocked(conns: &[ConnectionProfile]) -> Result<(), String> {
@@ -241,8 +321,30 @@ fn save_connections_unlocked(conns: &[ConnectionProfile]) -> Result<(), String> 
         sanitized.push(clean);
     }
 
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlinked connections.json.".to_string());
+        }
+    }
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("Failed serializing connections: {}", e))?;
+    // Retain a recoverable last-known-good backup before atomic replacement (C04; refuse symlinks!)
+    if path.exists() {
+        let bak_path = path.with_extension("json.bak");
+        let bak_is_symlink = std::fs::symlink_metadata(&bak_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !bak_is_symlink {
+            let bak_tmp = path.with_extension(format!("json.bak.{}.tmp", uuid::Uuid::new_v4()));
+            if std::fs::copy(&path, &bak_tmp).is_ok() {
+                if std::fs::rename(&bak_tmp, &bak_path).is_err() {
+                    let _ = std::fs::remove_file(&bak_tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&bak_tmp);
+            }
+        }
+    }
     let tmp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp_path, json)
         .map_err(|e| format!("Failed writing temp connections.json: {}", e))?;
@@ -255,18 +357,32 @@ fn save_connections_unlocked(conns: &[ConnectionProfile]) -> Result<(), String> 
 
 pub fn save_connections(conns: &[ConnectionProfile]) -> Result<(), String> {
     let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = acquire_store_file_lock()?;
     save_connections_unlocked(conns)
 }
 
 /// Atomically upsert a connection profile, cleaning up obsolete Keychain secrets
 /// when `auth_mode`/`ssh_enabled` changes and evicting stale per-profile Entra cache
 /// when `group`, `tenant_id`, or `username` changes.
-pub fn upsert_connection(mut profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
+pub fn upsert_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
+    upsert_connection_with_options(profile, false)
+}
+
+/// Atomically upsert a connection profile with optional full clearing of prior Keychain secrets
+/// AFTER validating `connections.json` and BEFORE saving newly supplied credentials.
+pub fn upsert_connection_with_options(
+    mut profile: ConnectionProfile,
+    clear_existing_secrets: bool,
+) -> Result<Vec<ConnectionProfile>, String> {
     let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = acquire_store_file_lock()?;
     if profile.id.trim().is_empty() {
         profile.id = uuid::Uuid::new_v4().to_string();
     }
-    let mut conns = load_connections_unlocked();
+    let mut conns = try_load_connections_unlocked()?;
+    if clear_existing_secrets {
+        delete_secrets(&profile.id);
+    }
     if let Some(existing) = conns.iter_mut().find(|c| c.id == profile.id) {
         // Delete obsolete secrets if auth_mode or ssh_enabled turned them off
         if needs_password(&existing.auth_mode) && !needs_password(&profile.auth_mode) && profile.password.is_empty() {
@@ -309,7 +425,8 @@ pub fn upsert_connection(mut profile: ConnectionProfile) -> Result<Vec<Connectio
 /// also removes the shared Entra refresh tokens and cached access tokens.
 pub fn remove_connection(id: &str) -> Result<Vec<ConnectionProfile>, String> {
     let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut conns = load_connections_unlocked();
+    let _flock = acquire_store_file_lock()?;
+    let mut conns = try_load_connections_unlocked()?;
     let removed = conns.iter().find(|c| c.id == id).cloned();
     conns.retain(|c| c.id != id);
     delete_secrets(id);
@@ -351,6 +468,154 @@ pub fn remove_connection(id: &str) -> Result<Vec<ConnectionProfile>, String> {
 
 fn snippets_path() -> PathBuf {
     data_dir().join("snippets.json")
+}
+
+fn explorer_order_path() -> PathBuf {
+    data_dir().join("explorer_order.json")
+}
+
+const MAX_EXPLORER_ORDER_BYTES: usize = 256 * 1024;
+
+/// Strict explorer_order.json loader for mutating paths: only NotFound returns Default;
+/// malformed JSON / symlinks / read errors fail explicitly so existing order is never wiped (C04/M16).
+fn try_load_explorer_order_unlocked() -> Result<ExplorerOrder, String> {
+    use std::io::Read;
+    let path = explorer_order_path();
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to read symlinked explorer_order.json.".to_string());
+        }
+    }
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExplorerOrder::default()),
+        Err(e) => return Err(format!("Failed reading explorer_order.json: {}", e)),
+    };
+    let mut text = String::new();
+    let n = file
+        .take((MAX_EXPLORER_ORDER_BYTES + 1) as u64)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Failed reading explorer_order.json: {}", e))?;
+    if n > MAX_EXPLORER_ORDER_BYTES {
+        return Err("explorer_order.json exceeds 256 KB safety cap.".to_string());
+    }
+    if text.trim().is_empty() {
+        return Ok(ExplorerOrder::default());
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| format!("Corrupt explorer_order.json (refusing to overwrite): {}", e))
+}
+
+/// Load custom Object Explorer folder & per-folder connection ordering (shared by Desktop, VS Code & Cursor).
+fn load_explorer_order_unlocked() -> ExplorerOrder {
+    try_load_explorer_order_unlocked().unwrap_or_default()
+}
+
+pub fn load_explorer_order() -> ExplorerOrder {
+    let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = acquire_store_file_lock().ok();
+    load_explorer_order_unlocked()
+}
+
+fn save_explorer_order_unlocked(order: &ExplorerOrder) -> Result<(), String> {
+    if order.folder_order.len() > 500 {
+        return Err("Too many folders in explorer order (max 500).".to_string());
+    }
+    let total_conns: usize = order.connection_order.values().map(|v| v.len()).sum();
+    if order.connection_order.len() > 500 || total_conns > 2000 {
+        return Err("Too many connections in explorer order (max 2000).".to_string());
+    }
+    let path = explorer_order_path();
+    if let Some(parent) = path.parent() {
+        if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() {
+                return Err("Refusing to write explorer_order.json into symlinked config directory.".to_string());
+            }
+        }
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating config dir: {}", e))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlinked explorer_order.json.".to_string());
+        }
+    }
+    let json = serde_json::to_string_pretty(order)
+        .map_err(|e| format!("Failed serializing explorer order: {}", e))?;
+    if json.len() > MAX_EXPLORER_ORDER_BYTES {
+        return Err("Explorer order payload exceeds 256 KB safety cap.".to_string());
+    }
+    let tmp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_path, json)
+        .map_err(|e| format!("Failed writing temp explorer_order.json: {}", e))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing explorer_order.json: {}", rename_err));
+    }
+    Ok(())
+}
+
+/// Atomically persist custom Object Explorer folder & per-folder connection ordering.
+pub fn save_explorer_order(order: &ExplorerOrder) -> Result<(), String> {
+    let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = acquire_store_file_lock()?;
+    save_explorer_order_unlocked(order)
+}
+
+/// Transactionally rename or ungroup an Object Explorer folder across ALL connections AND `explorer_order.json`
+/// under a single cross-process lock (M16, H18). Never leaves half-renamed folders on failure.
+pub fn rename_connection_group(
+    old_group: &str,
+    new_group: &str,
+) -> Result<(Vec<ConnectionProfile>, ExplorerOrder), String> {
+    let _guard = CONNECTIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = acquire_store_file_lock()?;
+    let old_clean = old_group.trim();
+    let new_clean = new_group.trim();
+    let orig_conns = try_load_connections_unlocked()?;
+    let mut conns = orig_conns.clone();
+    for c in &mut conns {
+        if c.group.trim() == old_clean {
+            c.group = new_clean.to_string();
+            crate::entra_sso::clear_cached_token(&c.id);
+        }
+    }
+    let mut order = try_load_explorer_order_unlocked()?;
+    if new_clean.is_empty() {
+        order.folder_order.retain(|f| f != old_clean);
+        if let Some(moved) = order.connection_order.remove(old_clean) {
+            let entry = order.connection_order.entry(String::new()).or_default();
+            for id in moved {
+                if !entry.contains(&id) {
+                    entry.push(id);
+                }
+            }
+        }
+    } else {
+        let mut next_folders: Vec<String> = Vec::new();
+        for f in &order.folder_order {
+            let mapped = if f == old_clean { new_clean } else { f.as_str() };
+            if !next_folders.iter().any(|x| x == mapped) {
+                next_folders.push(mapped.to_string());
+            }
+        }
+        order.folder_order = next_folders;
+        if let Some(moved) = order.connection_order.remove(old_clean) {
+            let entry = order.connection_order.entry(new_clean.to_string()).or_default();
+            for id in moved {
+                if !entry.contains(&id) {
+                    entry.push(id);
+                }
+            }
+        }
+    }
+    save_connections_unlocked(&conns)?;
+    if let Err(order_err) = save_explorer_order_unlocked(&order) {
+        // Roll back connections.json so a failed order write never leaves half-renamed state (M16)
+        let _ = save_connections_unlocked(&orig_conns);
+        return Err(order_err);
+    }
+    Ok((conns, order))
 }
 
 fn starter_snippets() -> Vec<SavedSnippet> {
@@ -430,5 +695,31 @@ mod tests {
             delete_secrets(test_id);
             assert_eq!(load_secret(test_id, "password"), None);
         }
+    }
+
+    #[test]
+    fn refuses_mutation_on_malformed_connections_json() {
+        let dir = std::env::temp_dir().join(format!("streamline-store-c04-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connections.json");
+        std::fs::write(&path, "{ invalid json !!!").unwrap();
+        let res = try_load_connections_from_path(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "Malformed connections.json MUST error instead of returning empty vec");
+        let err_msg = res.unwrap_err().to_ascii_lowercase();
+        assert!(
+            err_msg.contains("corrupt") || err_msg.contains("parse") || err_msg.contains("invalid") || err_msg.contains("refusing"),
+            "Unexpected error message: {}",
+            err_msg
+        );
+    }
+
+    #[test]
+    fn missing_connections_json_returns_empty_ok() {
+        let dir = std::env::temp_dir().join(format!("streamline-store-missing-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("connections.json");
+        let res = try_load_connections_from_path(&path);
+        assert!(res.is_ok());
+        assert!(res.unwrap().is_empty());
     }
 }

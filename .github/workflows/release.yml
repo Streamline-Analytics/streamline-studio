@@ -13,7 +13,48 @@ env:
   CARGO_BUILD_JOBS: 2
 
 jobs:
+  verify-version-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag & manifest version parity
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          def read_cargo_ver(path):
+              txt = open(path, encoding="utf-8").read()
+              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.M)
+              assert m, f"Missing version in {path}"
+              return m.group(1)
+
+          versions = {
+              "package.json": json.load(open("package.json", encoding="utf-8"))["version"],
+              "vscode-extension/package.json": json.load(open("vscode-extension/package.json", encoding="utf-8"))["version"],
+              "src-tauri/tauri.conf.json": json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"],
+              "src-tauri/Cargo.toml": read_cargo_ver("src-tauri/Cargo.toml"),
+              "crates/streamline-core/Cargo.toml": read_cargo_ver("crates/streamline-core/Cargo.toml"),
+              "crates/streamline-dax/Cargo.toml": read_cargo_ver("crates/streamline-dax/Cargo.toml"),
+              "crates/streamline-cli/Cargo.toml": read_cargo_ver("crates/streamline-cli/Cargo.toml"),
+          }
+          unique = set(versions.values())
+          if len(unique) != 1:
+              print("Version parity mismatch across manifests:", versions, file=sys.stderr)
+              sys.exit(1)
+          ver = next(iter(unique))
+          ref = os.environ.get("GITHUB_REF", "")
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/v") and tag != f"v{ver}":
+              print(f"Release tag '{tag}' does not match manifest version 'v{ver}'", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified version parity across all 7 manifests: v{ver}")
+          PY
+
   build-macos:
+    needs: [verify-version-parity]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,16 +124,21 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-arm64.vsix -p "$VSCE_PAT" || true
-            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-x64.vsix -p "$VSCE_PAT" || true
+            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-arm64.vsix -p "$VSCE_PAT"
+            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-x64.vsix -p "$VSCE_PAT"
+          else
+            echo "::notice::VSCE_PAT not configured; skipped VS Code Marketplace publish for macOS."
           fi
           if [ -n "$OVSX_PAT" ]; then
             npx -y ovsx create-namespace streamline-analytics -p "$OVSX_PAT" || true
-            npx -y ovsx publish streamline-studio-darwin-arm64.vsix -p "$OVSX_PAT" || true
-            npx -y ovsx publish streamline-studio-darwin-x64.vsix -p "$OVSX_PAT" || true
+            npx -y ovsx publish streamline-studio-darwin-arm64.vsix -p "$OVSX_PAT"
+            npx -y ovsx publish streamline-studio-darwin-x64.vsix -p "$OVSX_PAT"
+          else
+            echo "::notice::OVSX_PAT not configured; skipped Open VSX publish for macOS."
           fi
 
   build-windows:
+    needs: [verify-version-parity]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -191,13 +237,15 @@ jobs:
         run: |
           if ($env:VSCE_PAT) {
             npx -y @vscode/vsce publish --packagePath streamline-studio-win32-x64.vsix -p $env:VSCE_PAT
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if ($env:OVSX_PAT) {
             npx -y ovsx publish streamline-studio-win32-x64.vsix -p $env:OVSX_PAT
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-        continue-on-error: true
 
   build-windows-arm64:
+    needs: [verify-version-parity]
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
@@ -297,13 +345,15 @@ jobs:
         run: |
           if ($env:VSCE_PAT) {
             npx -y @vscode/vsce publish --packagePath streamline-studio-win32-arm64.vsix -p $env:VSCE_PAT
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if ($env:OVSX_PAT) {
             npx -y ovsx publish streamline-studio-win32-arm64.vsix -p $env:OVSX_PAT
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-        continue-on-error: true
 
   build-linux:
+    needs: [verify-version-parity]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -391,13 +441,14 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-x64.vsix -p "$VSCE_PAT" || true
+            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-x64.vsix -p "$VSCE_PAT"
           fi
           if [ -n "$OVSX_PAT" ]; then
-            npx -y ovsx publish streamline-studio-linux-x64.vsix -p "$OVSX_PAT" || true
+            npx -y ovsx publish streamline-studio-linux-x64.vsix -p "$OVSX_PAT"
           fi
 
   build-linux-arm64:
+    needs: [verify-version-parity]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
@@ -484,10 +535,10 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-arm64.vsix -p "$VSCE_PAT" || true
+            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-arm64.vsix -p "$VSCE_PAT"
           fi
           if [ -n "$OVSX_PAT" ]; then
-            npx -y ovsx publish streamline-studio-linux-arm64.vsix -p "$OVSX_PAT" || true
+            npx -y ovsx publish streamline-studio-linux-arm64.vsix -p "$OVSX_PAT"
           fi
 
   update-homebrew:

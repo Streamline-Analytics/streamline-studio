@@ -336,7 +336,7 @@ pub fn run_bpa(
                     rule_id: "PERF_CALC_COLUMN_LARGE_TABLE".into(),
                     rule_name: "Avoid DAX calculated columns on fact/data tables".into(),
                     category: "Performance".into(),
-                    severity: "warning".into(),
+                    severity: if rows >= 100_000 { "warning" } else { "info" }.into(),
                     object_type: "Column".into(),
                     object_name: obj.clone(),
                     message: if rows > 0 {
@@ -345,7 +345,7 @@ pub fn run_bpa(
                             rows
                         )
                     } else {
-                        "DAX calculated column materializes at refresh time with sub-optimal compression.".into()
+                        "DAX calculated column materializes at refresh time with sub-optimal compression (row count unavailable offline).".into()
                     },
                     recommendation: "Move the calculation upstream to SQL / Warehouse / Power Query or convert to a DAX measure.".into(),
                 });
@@ -824,23 +824,13 @@ pub fn run_bpa(
         }
     }
 
-    // Rule 32: MAINT_DUPLICATE_MEASURE_EXPR
+    // Rule 32: MAINT_DUPLICATE_MEASURE_EXPR (M13: preserve string literals verbatim while normalizing code & stripping comments)
     let mut expr_groups: HashMap<String, Vec<String>> = HashMap::new();
     for m in &measures {
-        let norm: String = strip_dax_comments_and_literals(&m.expression)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        let raw_norm: String = m
-            .expression
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        if !norm.is_empty() && raw_norm.len() >= 12 {
+        let code_norm = normalize_dax_for_duplicate_check(&m.expression);
+        if code_norm.len() >= 12 {
             expr_groups
-                .entry(raw_norm)
+                .entry(code_norm)
                 .or_default()
                 .push(format!("'{}'[{}]", m.table_name, m.name));
         }
@@ -1084,6 +1074,98 @@ pub fn exceeds_fail_threshold(report: &BpaReport, fail_on: &str) -> Result<bool,
         "info" => report.error_count > 0 || report.warning_count > 0 || report.info_count > 0,
         _ => false,
     })
+}
+
+/// Normalize a DAX expression for duplicate detection while preserving string literals (`"..."`)
+/// verbatim (case and whitespace inside string literals are kept intact; comments and outer
+/// whitespace/casing differences are normalized — M13).
+fn normalize_dax_for_duplicate_check(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    let mut pending_space = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Double-quoted DAX string literal: preserve verbatim including escaped ""
+        if b == b'"' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = expr[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        // Single-quoted table identifier `'Table Name'`: normalize outer case, keep content
+        if b == b'\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = expr[i..].chars().next().unwrap();
+                out.push(ch.to_ascii_lowercase());
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        // Line comments: `--` or `//`
+        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+        {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        // Block comment: `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            pending_space = true;
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out.trim().to_string()
 }
 
 fn parse_severity_rank(s: &str) -> Option<u8> {
@@ -1496,5 +1578,93 @@ mod tests {
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
         assert_eq!(report.health_score, 100);
+    }
+
+    #[test]
+    fn bpa_duplicate_check_preserves_string_literals_and_offline_calc_col_is_info() {
+        let schema = ModelSchema {
+            database_name: "Strings".into(),
+            tables: vec![ModelTable {
+                id: "t1".into(),
+                name: "Sales".into(),
+                description: "Facts".into(),
+                is_hidden: false,
+                data_category: String::new(),
+                is_private: false,
+            }],
+            columns: vec![
+                ModelColumn {
+                    id: "c1".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "Region".into(),
+                    data_type: "string".into(),
+                    column_type: "Data".into(),
+                    expression: String::new(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    is_key: false,
+                    is_available_in_mdx: true,
+                    summarize_by: "None".into(),
+                    description: "Region".into(),
+                },
+                ModelColumn {
+                    id: "c2".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "CalcFlag".into(),
+                    data_type: "string".into(),
+                    column_type: "Calculated".into(),
+                    expression: "IF('Sales'[Region] = \"US\", \"Domestic\", \"Intl\")".into(),
+                    format_string: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    is_key: false,
+                    is_available_in_mdx: true,
+                    summarize_by: "None".into(),
+                    description: "Calculated offline".into(),
+                },
+            ],
+            measures: vec![
+                ModelMeasure {
+                    id: "m1".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "US Count".into(),
+                    expression: "CALCULATE(COUNTROWS('Sales'), 'Sales'[Region] = \"US\")".into(),
+                    format_string: "#,0".into(),
+                    display_folder: "KPI".into(),
+                    is_hidden: false,
+                    description: "US".into(),
+                },
+                ModelMeasure {
+                    id: "m2".into(),
+                    table_id: "t1".into(),
+                    table_name: "Sales".into(),
+                    name: "EU Count".into(),
+                    expression: "CALCULATE(COUNTROWS('Sales'), 'Sales'[Region] = \"EU\")".into(),
+                    format_string: "#,0".into(),
+                    display_folder: "KPI".into(),
+                    is_hidden: false,
+                    description: "EU".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let rep = run_bpa(Some(&schema), None, "tmdl", None);
+        assert!(
+            !rep.findings.iter().any(|f| f.rule_id == "MAINT_DUPLICATE_MEASURE_EXPR"),
+            "M13: Measures differing only in string literal \"US\" vs \"EU\" must NOT be flagged as duplicates!"
+        );
+        let calc_finding = rep
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "PERF_CALC_COLUMN_LARGE_TABLE")
+            .expect("Expected offline calc column finding");
+        assert_eq!(
+            calc_finding.severity, "info",
+            "M14: Offline calculated column without row stats should be info, not warning"
+        );
     }
 }

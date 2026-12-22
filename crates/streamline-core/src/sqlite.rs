@@ -173,7 +173,15 @@ pub fn execute_query(
             result_sets: vec![],
             messages: vec![QueryMessage {
                 level: "info".to_string(),
-                text: format!("SQLite EXPLAIN QUERY PLAN generated in {} ms.", elapsed),
+                text: format!(
+                    "SQLite EXPLAIN QUERY PLAN generated in {} ms{}.",
+                    elapsed,
+                    if actual_plan {
+                        " (estimated plan only — SQLite does not support runtime EXPLAIN ANALYZE)"
+                    } else {
+                        ""
+                    }
+                ),
                 line: None,
             }],
             execution_ms: elapsed,
@@ -186,8 +194,8 @@ pub fn execute_query(
         });
     }
 
-    let upper = trimmed.to_ascii_uppercase();
-    let single_query = !trimmed.trim_end_matches(';').contains(';');
+    let upper = crate::ai::strip_leading_sql_comments(trimmed).to_ascii_uppercase();
+    let single_query = !crate::ai::has_multiple_sql_statements(trimmed);
     let returns_rows = upper.starts_with("SELECT")
         || upper.starts_with("WITH")
         || upper.starts_with("PRAGMA")
@@ -365,6 +373,17 @@ mod tests {
 
         let res = execute_query(&profile, "SELECT name FROM vw_users", 100, false, false).unwrap();
         assert_eq!(res.result_sets[0].rows[0][0].as_deref(), Some("Luke"));
+
+        // M23: Semicolon inside quoted string must NOT misclassify SELECT as multi-statement batch
+        let semi = execute_query(&profile, "SELECT 'North;South' AS region;", 100, false, false).unwrap();
+        assert_eq!(semi.result_sets.len(), 1);
+        assert_eq!(semi.result_sets[0].rows[0][0].as_deref(), Some("North;South"));
+
+        // M24: Zero-row SELECT must still return column headers
+        let empty = execute_query(&profile, "SELECT id, name FROM users WHERE 1 = 0", 100, false, false).unwrap();
+        assert_eq!(empty.result_sets.len(), 1);
+        assert_eq!(empty.result_sets[0].columns.len(), 2);
+        assert_eq!(empty.result_sets[0].rows.len(), 0);
 
         let plan = execute_query(&profile, "SELECT * FROM users WHERE id = 1", 100, true, false).unwrap();
         assert!(plan.plan_tree.is_some());

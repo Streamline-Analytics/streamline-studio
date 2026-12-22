@@ -32,8 +32,39 @@ import {
   ShieldCheck,
   History,
   Workflow,
+  GripVertical,
+  LogIn,
 } from "lucide-react";
-import { ColumnItem, ConnectionProfile, ObjectItem } from "../types";
+import { ColumnItem, ConnectionProfile, ExplorerOrder, ObjectItem } from "../types";
+
+function isAuthExpiredText(msg: string): boolean {
+  const low = msg.toLowerCase();
+  return (
+    low.includes("sso token") ||
+    low.includes("sso session") ||
+    low.includes("aws sso login") ||
+    low.includes("token expired") ||
+    low.includes("expired token") ||
+    low.includes("expiredtoken") ||
+    low.includes("token has expired") ||
+    low.includes("has been expired") ||
+    low.includes("requestexpired") ||
+    low.includes("missing or expired") ||
+    low.includes("unauthorized") ||
+    low.includes("http 401") ||
+    low.includes("401 unauthorized") ||
+    low.includes("invalid_grant") ||
+    low.includes("invalid_token") ||
+    low.includes("interaction_required") ||
+    low.includes("login_required") ||
+    low.includes("aadsts") ||
+    low.includes("re-authenticate") ||
+    low.includes("sign-in was cancelled") ||
+    low.includes("sign in again") ||
+    low.includes("session expired") ||
+    low.includes("390114")
+  );
+}
 
 interface Props {
   width: number;
@@ -45,7 +76,7 @@ interface Props {
   onEditConnection: (conn: ConnectionProfile) => void;
   onDeleteConnection: (id: string) => void;
   onMoveConnectionToGroup?: (conn: ConnectionProfile, group: string) => Promise<void> | void;
-  onRenameGroup?: (oldGroup: string, newGroup: string) => Promise<void> | void;
+  onRenameGroup?: (oldGroup: string, newGroup: string) => Promise<ExplorerOrder | void> | ExplorerOrder | void;
   onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onProfileObject?: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
@@ -59,11 +90,12 @@ interface Props {
   onBpaDatabase?: (conn: ConnectionProfile, db: string) => void;
   onRefreshHistoryDatabase?: (conn: ConnectionProfile, db: string) => void;
   onLineageMeasure?: (conn: ConnectionProfile, db: string, measureName?: string) => void;
-  onE2eTrace?: (conn: ConnectionProfile, db: string, focusObj?: string) => void;
+  onE2eTrace?: (conn: ConnectionProfile, db: string, focusObj?: string, autoAttachSql?: boolean) => void;
   onDatabasesLoaded?: (connId: string, dbs: string[]) => void;
   onSelectDatabase?: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
   onSchemaLoaded?: (objects: ObjectItem[]) => void;
+  onToast?: (msg: string) => void;
 }
 
 type ContextTarget =
@@ -113,6 +145,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   onSelectDatabase,
   onCopyText,
   onSchemaLoaded,
+  onToast,
 }) => {
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -148,8 +181,73 @@ export const ObjectExplorer: React.FC<Props> = ({
   });
   const [folderPrompt, setFolderPrompt] = useState<FolderPromptState | null>(null);
   const [folderInput, setFolderInput] = useState("");
-  const [dragConnId, setDragConnId] = useState<string | null>(null);
-  const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+
+  // v1.1.0 Persistent custom Explorer ordering + Pointer-based Drag-and-Drop (rock-solid on macOS WKWebView, Windows & Linux!)
+  const [explorerOrder, setExplorerOrder] = useState<ExplorerOrder>({
+    folder_order: [],
+    connection_order: {},
+  });
+  const explorerOrderRef = useRef<ExplorerOrder>(explorerOrder);
+  explorerOrderRef.current = explorerOrder;
+
+  type DragState =
+    | { kind: "folder"; folderName: string; x: number; y: number }
+    | { kind: "conn"; connId: string; connName: string; x: number; y: number };
+  type DropIndicator =
+    | { kind: "folder_pos"; folderName: string; position: "before" | "after" }
+    | { kind: "folder_into"; folderName: string }
+    | { kind: "conn_pos"; connId: string; group: string; position: "before" | "after" }
+    | { kind: "ungrouped" };
+
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
+  const didPointerDragRef = useRef(false);
+  const pointerCleanupRef = useRef<(() => void) | null>(null);
+  const dragResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectionsRef = useRef<ConnectionProfile[]>(connections);
+  connectionsRef.current = connections;
+  const folderNamesRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    invoke<ExplorerOrder>("get_explorer_order")
+      .then((ord) => {
+        if (ord && typeof ord === "object") {
+          setExplorerOrder({
+            folder_order: Array.isArray(ord.folder_order) ? ord.folder_order : [],
+            connection_order:
+              ord.connection_order && typeof ord.connection_order === "object"
+                ? ord.connection_order
+                : {},
+          });
+        }
+      })
+      .catch(() => {
+        // default ordering
+      });
+    return () => {
+      pointerCleanupRef.current?.();
+      pointerCleanupRef.current = null;
+      if (dragResetTimerRef.current) {
+        clearTimeout(dragResetTimerRef.current);
+        dragResetTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const persistOrder = async (next: ExplorerOrder): Promise<boolean> => {
+    const prev = explorerOrderRef.current;
+    setExplorerOrder(next);
+    explorerOrderRef.current = next;
+    try {
+      await invoke("save_explorer_order", { order: next });
+      return true;
+    } catch (e) {
+      setExplorerOrder(prev);
+      explorerOrderRef.current = prev;
+      onToast?.(`Failed saving explorer order: ${String(e)}`);
+      return false;
+    }
+  };
 
   useEffect(() => {
     try {
@@ -168,13 +266,273 @@ export const ObjectExplorer: React.FC<Props> = ({
   }, [collapsedFolders]);
 
   const folderNames = useMemo(() => {
+    // M18: Include explorerOrder.folder_order so empty folders persisted in explorer_order.json
+    // sync two-way between Desktop, VS Code, and Cursor!
     const set = new Set<string>(customFolders.map((f) => f.trim()).filter(Boolean));
+    for (const f of explorerOrder.folder_order || []) {
+      const clean = (f || "").trim();
+      if (clean) set.add(clean);
+    }
     for (const c of connections) {
       const g = (c.group || "").trim();
       if (g) set.add(g);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [connections, customFolders]);
+    const all = Array.from(set);
+    const rank = new Map<string, number>();
+    explorerOrder.folder_order.forEach((name, idx) => rank.set(name, idx));
+    return all.sort((a, b) => {
+      const ra = rank.has(a) ? rank.get(a)! : Number.MAX_SAFE_INTEGER;
+      const rb = rank.has(b) ? rank.get(b)! : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return a.localeCompare(b);
+    });
+  }, [connections, customFolders, explorerOrder.folder_order]);
+  folderNamesRef.current = folderNames;
+
+  const sortConnsInGroup = (
+    list: ConnectionProfile[],
+    groupKey: string,
+    ordOverride?: ExplorerOrder
+  ): ConnectionProfile[] => {
+    const ord = ordOverride ?? explorerOrderRef.current;
+    const orderIds = ord.connection_order[groupKey] || [];
+    if (orderIds.length === 0) return list;
+    const rank = new Map<string, number>();
+    orderIds.forEach((id, idx) => rank.set(id, idx));
+    return [...list].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id)! : Number.MAX_SAFE_INTEGER;
+      const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return 0;
+    });
+  };
+
+  const startPointerDrag = (
+    e: React.PointerEvent,
+    payload: { kind: "folder"; folderName: string } | { kind: "conn"; conn: ConnectionProfile }
+  ) => {
+    if (e.button !== 0) return;
+    // M17: Ignore a second pointer while a drag is already active instead of hijacking/cancelling pointer #1
+    if (pointerCleanupRef.current) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest(".tree-actions, button, input")) return;
+
+    if (dragResetTimerRef.current) {
+      clearTimeout(dragResetTimerRef.current);
+      dragResetTimerRef.current = null;
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const activePointerId = e.pointerId;
+    let active = false;
+    let prevUserSelect = "";
+    let latestDrop: DropIndicator | null = null;
+
+    const hitTest = (cx: number, cy: number): DropIndicator | null => {
+      const els = document.elementsFromPoint(cx, cy);
+      if (payload.kind === "folder") {
+        for (const el of els) {
+          const fNode = (el as HTMLElement).closest?.("[data-explorer-folder-header]") as HTMLElement | null;
+          if (fNode) {
+            const fname = fNode.dataset.explorerFolderHeader || "";
+            if (fname === payload.folderName) return null;
+            if (fname) {
+              const rect = fNode.getBoundingClientRect();
+              const pos: "before" | "after" = cy < rect.top + rect.height / 2 ? "before" : "after";
+              return { kind: "folder_pos", folderName: fname, position: pos };
+            }
+          }
+        }
+        return null;
+      }
+
+      // Dragging a connection: check conn row -> folder container -> ungrouped tree
+      for (const el of els) {
+        const cNode = (el as HTMLElement).closest?.("[data-explorer-conn-id]") as HTMLElement | null;
+        if (cNode) {
+          const cid = cNode.dataset.explorerConnId || "";
+          const grp = cNode.dataset.explorerConnGroup ?? "";
+          if (cid === payload.conn.id) return null;
+          if (cid) {
+            const rect = cNode.getBoundingClientRect();
+            const pos: "before" | "after" = cy < rect.top + rect.height / 2 ? "before" : "after";
+            return { kind: "conn_pos", connId: cid, group: grp, position: pos };
+          }
+        }
+      }
+      for (const el of els) {
+        const fWrap = (el as HTMLElement).closest?.("[data-explorer-folder-drop]") as HTMLElement | null;
+        if (fWrap) {
+          const fname = fWrap.dataset.explorerFolderDrop || "";
+          if (fname) return { kind: "folder_into", folderName: fname };
+        }
+      }
+      for (const el of els) {
+        if ((el as HTMLElement).dataset?.explorerUngrouped === "true") {
+          return { kind: "ungrouped" };
+        }
+      }
+      return null;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!active && Math.hypot(dx, dy) < 6) return;
+      if (!active) {
+        active = true;
+        didPointerDragRef.current = true;
+        prevUserSelect = document.body.style.userSelect;
+        document.body.style.userSelect = "none";
+      }
+      setDragState(
+        payload.kind === "folder"
+          ? { kind: "folder", folderName: payload.folderName, x: ev.clientX, y: ev.clientY }
+          : { kind: "conn", connId: payload.conn.id, connName: payload.conn.name, x: ev.clientX, y: ev.clientY }
+      );
+      latestDrop = hitTest(ev.clientX, ev.clientY);
+      setDropIndicator(latestDrop);
+    };
+
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onKeyDown);
+      pointerCleanupRef.current = null;
+      if (active) {
+        document.body.style.userSelect = prevUserSelect;
+      }
+      setDragState(null);
+      setDropIndicator(null);
+      if (active) {
+        // Clear drag-click suppression after the synthetic click tick
+        dragResetTimerRef.current = setTimeout(() => {
+          didPointerDragRef.current = false;
+          dragResetTimerRef.current = null;
+        }, 60);
+      }
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      finish();
+    };
+
+    const onWindowBlur = () => {
+      finish();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        finish();
+      }
+    };
+
+    const onUp = async (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      const drop = latestDrop;
+      const wasActive = active;
+      finish();
+      if (!wasActive || !drop) return;
+
+      const curOrd = explorerOrderRef.current;
+      const latestConns = connectionsRef.current;
+      const latestFolders = folderNamesRef.current;
+      if (payload.kind === "folder" && drop.kind === "folder_pos") {
+        const list = latestFolders.filter((f) => f !== payload.folderName);
+        const idx = list.indexOf(drop.folderName);
+        if (idx >= 0) {
+          const insertAt = drop.position === "before" ? idx : idx + 1;
+          list.splice(insertAt, 0, payload.folderName);
+          persistOrder({
+            folder_order: list,
+            connection_order: curOrd.connection_order,
+          });
+        }
+      } else if (payload.kind === "conn") {
+        const dragged = payload.conn;
+        const oldGroup = (dragged.group || "").trim();
+        if (drop.kind === "folder_into") {
+          const targetGroup = drop.folderName;
+          if (oldGroup === targetGroup) return;
+          setCollapsedFolders((prev) => ({ ...prev, [targetGroup]: false }));
+          if (onMoveConnectionToGroup) {
+            try {
+              await onMoveConnectionToGroup(dragged, targetGroup);
+            } catch {
+              return;
+            }
+          }
+          const nextMap = { ...curOrd.connection_order };
+          nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
+          const targetConns = sortConnsInGroup(
+            latestConns.filter((c) => (c.group || "").trim() === targetGroup && c.id !== dragged.id),
+            targetGroup,
+            curOrd
+          ).map((c) => c.id);
+          targetConns.push(dragged.id);
+          nextMap[targetGroup] = targetConns;
+          persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
+        } else if (drop.kind === "conn_pos") {
+          const targetGroup = drop.group.trim();
+          if (targetGroup) {
+            setCollapsedFolders((prev) => ({ ...prev, [targetGroup]: false }));
+          }
+          if (oldGroup !== targetGroup && onMoveConnectionToGroup) {
+            try {
+              await onMoveConnectionToGroup(dragged, targetGroup);
+            } catch {
+              return;
+            }
+          }
+          const nextMap = { ...curOrd.connection_order };
+          if (oldGroup !== targetGroup) {
+            nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
+          }
+          const siblings = sortConnsInGroup(
+            latestConns.filter((c) => (c.group || "").trim() === targetGroup && c.id !== dragged.id),
+            targetGroup,
+            curOrd
+          ).map((c) => c.id);
+          const tIdx = siblings.indexOf(drop.connId);
+          const insertAt = tIdx >= 0 ? (drop.position === "before" ? tIdx : tIdx + 1) : siblings.length;
+          siblings.splice(insertAt, 0, dragged.id);
+          nextMap[targetGroup] = siblings;
+          persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
+        } else if (drop.kind === "ungrouped") {
+          if (oldGroup) {
+            if (onMoveConnectionToGroup) {
+              try {
+                await onMoveConnectionToGroup(dragged, "");
+              } catch {
+                return;
+              }
+            }
+            const nextMap = { ...curOrd.connection_order };
+            nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
+            const ungroupedIds = sortConnsInGroup(
+              latestConns.filter((c) => !(c.group || "").trim() && c.id !== dragged.id),
+              "",
+              curOrd
+            ).map((c) => c.id);
+            ungroupedIds.push(dragged.id);
+            nextMap[""] = ungroupedIds;
+            persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
+          }
+        }
+      }
+    };
+
+    pointerCleanupRef.current = finish;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onKeyDown);
+  };
 
   const toggleConnFolder = (name: string) => {
     setCollapsedFolders((prev) => ({ ...prev, [name]: !prev[name] }));
@@ -189,14 +547,54 @@ export const ObjectExplorer: React.FC<Props> = ({
       return;
     }
     if (folderPrompt.mode === "new") {
-      setCustomFolders((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
-      setCollapsedFolders((prev) => ({ ...prev, [clean]: false }));
       if (folderPrompt.conn && onMoveConnectionToGroup) {
-        await onMoveConnectionToGroup(folderPrompt.conn, clean);
+        const oldG = (folderPrompt.conn.group || "").trim();
+        try {
+          await onMoveConnectionToGroup(folderPrompt.conn, clean);
+        } catch {
+          setFolderPrompt(null);
+          setFolderInput("");
+          return;
+        }
+        const curOrd = explorerOrderRef.current;
+        const nextMap = { ...curOrd.connection_order };
+        nextMap[oldG] = (nextMap[oldG] || []).filter((id) => id !== folderPrompt.conn!.id);
+        nextMap[clean] = [...(nextMap[clean] || []).filter((id) => id !== folderPrompt.conn!.id), folderPrompt.conn.id];
+        await persistOrder({
+          folder_order: curOrd.folder_order.includes(clean)
+            ? curOrd.folder_order
+            : [...curOrd.folder_order, clean],
+          connection_order: nextMap,
+        });
+        setCustomFolders((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+        setCollapsedFolders((prev) => ({ ...prev, [clean]: false }));
+      } else {
+        // M15 & M18: Persist empty folders to explorer_order.json FIRST; only update local state if write succeeds
+        const curOrd = explorerOrderRef.current;
+        const ok = curOrd.folder_order.includes(clean)
+          ? true
+          : await persistOrder({
+              folder_order: [...curOrd.folder_order, clean],
+              connection_order: curOrd.connection_order,
+            });
+        if (ok) {
+          setCustomFolders((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+          setCollapsedFolders((prev) => ({ ...prev, [clean]: false }));
+        }
       }
     } else if (folderPrompt.mode === "rename") {
       const oldName = folderPrompt.oldName;
       if (clean !== oldName) {
+        let returnedOrder: ExplorerOrder | void = undefined;
+        if (onRenameGroup) {
+          try {
+            returnedOrder = await onRenameGroup(oldName, clean);
+          } catch {
+            setFolderPrompt(null);
+            setFolderInput("");
+            return;
+          }
+        }
         setCustomFolders((prev) => {
           const next = prev.filter((f) => f !== oldName);
           return next.includes(clean) ? next : [...next, clean];
@@ -207,8 +605,21 @@ export const ObjectExplorer: React.FC<Props> = ({
           delete next[oldName];
           return next;
         });
-        if (onRenameGroup) {
-          await onRenameGroup(oldName, clean);
+        if (returnedOrder) {
+          // M16: Use the authoritative ExplorerOrder returned atomically by Rust rename_connection_group
+          setExplorerOrder(returnedOrder);
+          explorerOrderRef.current = returnedOrder;
+        } else {
+          const curOrd = explorerOrderRef.current;
+          const nextFolderOrder = Array.from(
+            new Set(curOrd.folder_order.map((f) => (f === oldName ? clean : f)))
+          );
+          const nextMap = { ...curOrd.connection_order };
+          if (nextMap[oldName]) {
+            nextMap[clean] = Array.from(new Set([...(nextMap[clean] || []), ...nextMap[oldName]]));
+            delete nextMap[oldName];
+          }
+          await persistOrder({ folder_order: nextFolderOrder, connection_order: nextMap });
         }
       }
     }
@@ -217,9 +628,31 @@ export const ObjectExplorer: React.FC<Props> = ({
   };
 
   const handleUngroupFolder = async (folderName: string) => {
-    setCustomFolders((prev) => prev.filter((f) => f !== folderName));
+    let returnedOrder: ExplorerOrder | void = undefined;
     if (onRenameGroup) {
-      await onRenameGroup(folderName, "");
+      try {
+        returnedOrder = await onRenameGroup(folderName, "");
+      } catch {
+        return;
+      }
+    }
+    setCustomFolders((prev) => prev.filter((f) => f !== folderName));
+    if (returnedOrder) {
+      // M16: Use the authoritative ExplorerOrder returned atomically by Rust rename_connection_group
+      setExplorerOrder(returnedOrder);
+      explorerOrderRef.current = returnedOrder;
+    } else {
+      const curOrd = explorerOrderRef.current;
+      const nextMap = { ...curOrd.connection_order };
+      const movedIds = nextMap[folderName] || [];
+      delete nextMap[folderName];
+      if (movedIds.length > 0) {
+        nextMap[""] = Array.from(new Set([...(nextMap[""] || []), ...movedIds]));
+      }
+      await persistOrder({
+        folder_order: curOrd.folder_order.filter((f) => f !== folderName),
+        connection_order: nextMap,
+      });
     }
   };
 
@@ -259,6 +692,9 @@ export const ObjectExplorer: React.FC<Props> = ({
     const key = `conn:${conn.id}`;
     const willOpen = forceReload || !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (!willOpen) {
+      setErrors((er) => (er[key] ? { ...er, [key]: "" } : er));
+    }
     if (willOpen && (forceReload || !databases[conn.id])) {
       setLoading((l) => ({ ...l, [key]: true }));
       setErrors((er) => ({ ...er, [key]: "" }));
@@ -291,6 +727,9 @@ export const ObjectExplorer: React.FC<Props> = ({
     const key = `db:${conn.id}:${db}`;
     const willOpen = forceOpen || !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (!willOpen) {
+      setErrors((er) => (er[key] ? { ...er, [key]: "" } : er));
+    }
     if (willOpen && (forceOpen || !objects[key])) {
       setLoading((l) => ({ ...l, [key]: true }));
       setErrors((er) => ({ ...er, [key]: "" }));
@@ -434,20 +873,10 @@ export const ObjectExplorer: React.FC<Props> = ({
 
       <div
         className="sidebar-tree"
-        onDragOver={(e) => {
-          if (dragConnId) {
-            e.preventDefault();
-          }
-        }}
-        onDrop={(e) => {
-          if (!dragConnId) return;
-          e.preventDefault();
-          const dragged = connections.find((c) => c.id === dragConnId);
-          setDragConnId(null);
-          setDragOverFolder(null);
-          if (dragged && (dragged.group || "").trim() && onMoveConnectionToGroup) {
-            void onMoveConnectionToGroup(dragged, "");
-          }
+        data-explorer-ungrouped="true"
+        style={{
+          outline:
+            dropIndicator?.kind === "ungrouped" ? "1px dashed var(--accent-sql)" : undefined,
         }}
       >
         {connections.length === 0 && folderNames.length === 0 && (
@@ -461,21 +890,28 @@ export const ObjectExplorer: React.FC<Props> = ({
             const cKey = `conn:${conn.id}`;
             const cOpen = !!expanded[cKey];
             const dbs = databases[conn.id] || [];
+            const connGroup = (conn.group || "").trim();
+            const isBeingDragged = dragState?.kind === "conn" && dragState.connId === conn.id;
+            const dropPos =
+              dropIndicator?.kind === "conn_pos" && dropIndicator.connId === conn.id
+                ? dropIndicator.position
+                : null;
             return (
               <div key={conn.id} style={nested ? { paddingLeft: 12 } : undefined}>
                 <div
                   className={`tree-row ${activeConnectionId === conn.id ? "active" : ""}`}
-                  draggable={!!onMoveConnectionToGroup}
-                  onDragStart={(e) => {
-                    setDragConnId(conn.id);
-                    e.dataTransfer.effectAllowed = "move";
-                    e.dataTransfer.setData("text/plain", conn.id);
+                  data-explorer-conn-id={conn.id}
+                  data-explorer-conn-group={connGroup}
+                  style={{
+                    opacity: isBeingDragged ? 0.45 : 1,
+                    borderTop: dropPos === "before" ? "2px solid var(--accent-sql)" : undefined,
+                    borderBottom: dropPos === "after" ? "2px solid var(--accent-sql)" : undefined,
                   }}
-                  onDragEnd={() => {
-                    setDragConnId(null);
-                    setDragOverFolder(null);
+                  onPointerDown={(e) => startPointerDrag(e, { kind: "conn", conn })}
+                  onClick={() => {
+                    if (didPointerDragRef.current) return;
+                    toggleConn(conn);
                   }}
-                  onClick={() => toggleConn(conn)}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -524,40 +960,36 @@ export const ObjectExplorer: React.FC<Props> = ({
                   Connecting...
                 </div>
               )}
-              {errors[cKey] && (
+              {cOpen && errors[cKey] && (
                 <div style={{ padding: "4px 24px", fontSize: 11, color: "var(--accent-red)", wordBreak: "break-word" }}>
                   <div>{errors[cKey]}</div>
-                  {conn.engine === "athena" &&
-                    conn.auth_mode === "aws_profile" &&
-                    errors[cKey].toLowerCase().includes("sso") && (
-                      <button
-                        className="btn"
-                        style={{
-                          marginTop: 6,
-                          height: 24,
-                          fontSize: 11,
-                          borderColor: "rgba(249, 115, 22, 0.55)",
-                          color: "var(--accent-athena)",
-                        }}
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          setLoading((l) => ({ ...l, [cKey]: true }));
-                          setErrors((er) => ({ ...er, [cKey]: "" }));
-                          try {
-                            await invoke<string>("aws_sso_login", {
-                              awsProfile: conn.aws_profile || "default",
-                            });
-                            await toggleConn(conn, true);
-                          } catch (err) {
-                            setErrors((er) => ({ ...er, [cKey]: String(err) }));
-                          } finally {
-                            setLoading((l) => ({ ...l, [cKey]: false }));
-                          }
-                        }}
-                      >
-                        Sign in with AWS SSO ({conn.aws_profile || "default"})
-                      </button>
-                    )}
+                  {isAuthExpiredText(errors[cKey]) && (
+                    <button
+                      className="btn"
+                      style={{
+                        marginTop: 6,
+                        height: 24,
+                        fontSize: 11,
+                        borderColor: "var(--accent-warn)",
+                        color: "var(--accent-warn)",
+                      }}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        setLoading((l) => ({ ...l, [cKey]: true }));
+                        setErrors((er) => ({ ...er, [cKey]: "" }));
+                        try {
+                          await invoke<string>("reauthenticate_connection", { profile: conn });
+                          await toggleConn(conn, true);
+                        } catch (err) {
+                          setErrors((er) => ({ ...er, [cKey]: String(err) }));
+                        } finally {
+                          setLoading((l) => ({ ...l, [cKey]: false }));
+                        }
+                      }}
+                    >
+                      <LogIn size={11} /> Sign In &amp; Retry
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -755,9 +1187,36 @@ export const ObjectExplorer: React.FC<Props> = ({
                           Loading objects...
                         </div>
                       )}
-                      {errors[dbKey] && (
-                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--accent-red)" }}>
-                          {errors[dbKey]}
+                      {dbOpen && errors[dbKey] && (
+                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--accent-red)", wordBreak: "break-word" }}>
+                          <div>{errors[dbKey]}</div>
+                          {isAuthExpiredText(errors[dbKey]) && (
+                            <button
+                              className="btn"
+                              style={{
+                                marginTop: 6,
+                                height: 24,
+                                fontSize: 11,
+                                borderColor: "var(--accent-warn)",
+                                color: "var(--accent-warn)",
+                              }}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setLoading((l) => ({ ...l, [dbKey]: true }));
+                                setErrors((er) => ({ ...er, [dbKey]: "" }));
+                                try {
+                                  await invoke<string>("reauthenticate_connection", { profile: conn });
+                                  await toggleDb(conn, db, true);
+                                } catch (err) {
+                                  setErrors((er) => ({ ...er, [dbKey]: String(err) }));
+                                } finally {
+                                  setLoading((l) => ({ ...l, [dbKey]: false }));
+                                }
+                              }}
+                            >
+                              <LogIn size={11} /> Sign In &amp; Retry
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -964,55 +1423,56 @@ export const ObjectExplorer: React.FC<Props> = ({
             );
           };
 
-          const ungrouped = connections.filter((c) => !(c.group || "").trim());
+          const ungrouped = sortConnsInGroup(
+            connections.filter((c) => !(c.group || "").trim()),
+            ""
+          );
           return (
             <>
               {folderNames.map((fname) => {
-                const members = connections.filter((c) => (c.group || "").trim() === fname);
+                const members = sortConnsInGroup(
+                  connections.filter((c) => (c.group || "").trim() === fname),
+                  fname
+                );
                 const isOpen = !!q || !collapsedFolders[fname];
-                const isDropTarget = dragOverFolder === fname;
+                const isDropInto = dropIndicator?.kind === "folder_into" && dropIndicator.folderName === fname;
+                const folderDropPos =
+                  dropIndicator?.kind === "folder_pos" && dropIndicator.folderName === fname
+                    ? dropIndicator.position
+                    : null;
+                const isDraggingFolder = dragState?.kind === "folder" && dragState.folderName === fname;
                 return (
                   <div
                     key={`folder:${fname}`}
-                    onDragOver={(e) => {
-                      if (!dragConnId) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (dragOverFolder !== fname) setDragOverFolder(fname);
-                    }}
-                    onDragLeave={(e) => {
-                      e.stopPropagation();
-                      if (e.currentTarget.contains(e.relatedTarget as Node)) return;
-                      if (dragOverFolder === fname) setDragOverFolder(null);
-                    }}
-                    onDrop={(e) => {
-                      if (!dragConnId) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const dragged = connections.find((c) => c.id === dragConnId);
-                      setDragConnId(null);
-                      setDragOverFolder(null);
-                      if (dragged && (dragged.group || "").trim() !== fname && onMoveConnectionToGroup) {
-                        setCollapsedFolders((prev) => ({ ...prev, [fname]: false }));
-                        void onMoveConnectionToGroup(dragged, fname);
-                      }
+                    data-explorer-folder-drop={fname}
+                    style={{
+                      opacity: isDraggingFolder ? 0.45 : 1,
+                      borderTop: folderDropPos === "before" ? "2px solid var(--accent-sql)" : undefined,
+                      borderBottom: folderDropPos === "after" ? "2px solid var(--accent-sql)" : undefined,
                     }}
                   >
                     <div
                       className="tree-row"
+                      data-explorer-folder-header={fname}
                       style={{
                         fontWeight: 700,
-                        background: isDropTarget ? "rgba(56, 189, 248, 0.16)" : undefined,
-                        outline: isDropTarget ? "1px dashed var(--accent-sql)" : undefined,
+                        background: isDropInto ? "rgba(56, 189, 248, 0.16)" : undefined,
+                        outline: isDropInto ? "1px dashed var(--accent-sql)" : undefined,
                         borderRadius: 6,
                       }}
-                      onClick={() => toggleConnFolder(fname)}
+                      onPointerDown={(e) => startPointerDrag(e, { kind: "folder", folderName: fname })}
+                      onClick={() => {
+                        if (didPointerDragRef.current) return;
+                        toggleConnFolder(fname);
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
                         setCtxMenu({ kind: "folder", x: e.clientX, y: e.clientY, folderName: fname });
                       }}
+                      title="Drag folder to reorder · Drop connections here to group"
                     >
+                      <GripVertical size={11} style={{ color: "var(--text-muted)", opacity: 0.55, flexShrink: 0 }} />
                       {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       {isOpen ? (
                         <FolderOpen size={13} color="var(--accent-sql)" />
@@ -1038,6 +1498,41 @@ export const ObjectExplorer: React.FC<Props> = ({
               })}
 
               {ungrouped.map((c) => renderConnection(c, false))}
+
+              {dragState && (
+                <div
+                  style={{
+                    position: "fixed",
+                    left: dragState.x + 12,
+                    top: dragState.y + 10,
+                    zIndex: 9999,
+                    pointerEvents: "none",
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--accent-sql)",
+                    boxShadow: "0 6px 20px rgba(0,0,0,0.25)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    color: "var(--text-primary)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  {dragState.kind === "folder" ? (
+                    <>
+                      <Folder size={12} color="var(--accent-sql)" />
+                      <span>{dragState.folderName}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Database size={12} color="var(--accent-sql)" />
+                      <span>{dragState.connName}</span>
+                    </>
+                  )}
+                </div>
+              )}
             </>
           );
         })()}
@@ -1088,10 +1583,21 @@ export const ObjectExplorer: React.FC<Props> = ({
                       <button
                         key={f}
                         className="ctx-item"
-                        onClick={() => {
+                        onClick={async () => {
+                          const targetConn = ctxMenu.conn;
+                          const oldG = (targetConn.group || "").trim();
                           setCollapsedFolders((prev) => ({ ...prev, [f]: false }));
-                          void onMoveConnectionToGroup(ctxMenu.conn, f);
                           setCtxMenu(null);
+                          try {
+                            await onMoveConnectionToGroup(targetConn, f);
+                          } catch {
+                            return;
+                          }
+                          const curOrd = explorerOrderRef.current;
+                          const nextMap = { ...curOrd.connection_order };
+                          nextMap[oldG] = (nextMap[oldG] || []).filter((id) => id !== targetConn.id);
+                          nextMap[f] = [...(nextMap[f] || []).filter((id) => id !== targetConn.id), targetConn.id];
+                          persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
                         }}
                       >
                         <FolderInput size={12} /> Move to &ldquo;{f}&rdquo;
@@ -1110,9 +1616,20 @@ export const ObjectExplorer: React.FC<Props> = ({
                   {(ctxMenu.conn.group || "").trim() && (
                     <button
                       className="ctx-item"
-                      onClick={() => {
-                        void onMoveConnectionToGroup(ctxMenu.conn, "");
+                      onClick={async () => {
+                        const targetConn = ctxMenu.conn;
+                        const oldG = (targetConn.group || "").trim();
                         setCtxMenu(null);
+                        try {
+                          await onMoveConnectionToGroup(targetConn, "");
+                        } catch {
+                          return;
+                        }
+                        const curOrd = explorerOrderRef.current;
+                        const nextMap = { ...curOrd.connection_order };
+                        nextMap[oldG] = (nextMap[oldG] || []).filter((id) => id !== targetConn.id);
+                        nextMap[""] = [...(nextMap[""] || []).filter((id) => id !== targetConn.id), targetConn.id];
+                        persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
                       }}
                     >
                       <Folder size={12} /> Remove from Folder
@@ -1239,6 +1756,17 @@ export const ObjectExplorer: React.FC<Props> = ({
                   }}
                 >
                   <GitBranch size={12} /> Measure Dependency Graph
+                </button>
+              )}
+              {onE2eTrace && ctxMenu.conn.engine === "power_bi" && (
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    onE2eTrace(ctxMenu.conn, ctxMenu.db, undefined, true);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Workflow size={12} /> Trace Model End-to-End (Auto-Attach SQL)
                 </button>
               )}
               {onE2eTrace && (

@@ -258,13 +258,11 @@ pub fn interactive_sign_in(
     Ok(creds)
 }
 
-/// Obtain valid AWS STS credentials for this connection:
-/// 1. In-memory cached STS role credentials if fresh
-/// 2. Silent `GetRoleCredentials` using the connection's Keychain SSO access token
-/// 3. Interactive browser OIDC device flow if SSO token is missing or expired
-pub fn get_role_credentials(
+/// Silently obtain valid AWS STS credentials from in-memory cache or Keychain SSO token ONLY
+/// (never opens a browser window). Used by background lineage collectors so expired SSO sessions
+/// surface an inline `Sign In & Retry` button instead of blocking on interactive popups.
+pub fn try_get_role_credentials_silent(
     profile_id: &str,
-    sso_start_url: &str,
     sso_region: &str,
     account_id: &str,
     role_name: &str,
@@ -305,6 +303,23 @@ pub fn get_role_credentials(
         }
     }
 
+    Err("AWS SSO token is missing or expired; sign in again.".to_string())
+}
+
+/// Obtain valid AWS STS credentials for this connection:
+/// 1. In-memory cached STS role credentials if fresh
+/// 2. Silent `GetRoleCredentials` using the connection's Keychain SSO access token
+/// 3. Interactive browser OIDC device flow if SSO token is missing or expired
+pub fn get_role_credentials(
+    profile_id: &str,
+    sso_start_url: &str,
+    sso_region: &str,
+    account_id: &str,
+    role_name: &str,
+) -> Result<AwsRoleCredentials, String> {
+    if let Ok(creds) = try_get_role_credentials_silent(profile_id, sso_region, account_id, role_name) {
+        return Ok(creds);
+    }
     interactive_sign_in(profile_id, sso_start_url, sso_region, account_id, role_name)
 }
 

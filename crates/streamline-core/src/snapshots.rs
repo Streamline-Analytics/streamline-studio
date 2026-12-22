@@ -316,10 +316,15 @@ pub fn load_snapshot_by_id(id: &str) -> Result<ModelDriftSnapshot, String> {
 /// Compare two snapshots (or saved baseline vs live snapshot) to detect memory bloat & schema/DAX drift.
 pub fn diff_snapshots(before: &ModelDriftSnapshot, after: &ModelDriftSnapshot) -> ModelDriftDiff {
     let size_delta = signed_delta_u64(after.total_size_bytes, before.total_size_bytes);
-    let size_delta_pct = if before.total_size_bytes > 0 {
-        (size_delta as f64 / before.total_size_bytes as f64) * 100.0
+    let size_delta_pct = if before.total_size_bytes == 0 {
+        if after.total_size_bytes == 0 {
+            0.0
+        } else {
+            100.0
+        }
     } else {
-        0.0
+        let pct = (size_delta as f64 / before.total_size_bytes as f64) * 100.0;
+        (pct * 100.0).round() / 100.0
     };
     let bpa_score_delta = match (before.bpa_health_score, after.bpa_health_score) {
         (Some(b), Some(a)) => Some(a as i16 - b as i16),

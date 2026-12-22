@@ -603,9 +603,14 @@ pub async fn execute_query(
             QueryMessage {
                 level: "info".to_string(),
                 text: format!(
-                    "Databricks {} [{}]",
+                    "Databricks {} [{}]{}",
                     if actual_plan { "EXPLAIN COST" } else { "EXPLAIN FORMATTED" },
-                    stmt_id
+                    stmt_id,
+                    if actual_plan {
+                        " (estimated cost & table statistics — Spark SQL EXPLAIN does not execute or return runtime row counts)"
+                    } else {
+                        ""
+                    }
                 ),
                 line: None,
             },
@@ -627,7 +632,7 @@ pub async fn execute_query(
                 Some(raw_plan)
             },
             plan_tree,
-            plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
+            plan_mode: Some(if actual_plan { "cost_estimated" } else { "estimated" }.to_string()),
             missing_indexes: Vec::new(), server_timings: None, dax_plan: None,
         });
     }

@@ -30,21 +30,38 @@ pub async fn collect_vertipaq_report(
     let started = Instant::now();
     let schema = dmv::load_model_schema(client).await?;
 
-    let storage_tables = query_dmv(client, "SELECT * FROM $SYSTEM.DISCOVER_STORAGE_TABLES")
-        .await
-        .unwrap_or_default();
-    let storage_cols = query_dmv(
+    let mut storage_dmv_errors: Vec<String> = Vec::new();
+    let storage_tables = match query_dmv(client, "SELECT * FROM $SYSTEM.DISCOVER_STORAGE_TABLES").await {
+        Ok(rows) => rows,
+        Err(e) => {
+            storage_dmv_errors.push(format!("DISCOVER_STORAGE_TABLES: {}", e));
+            Vec::new()
+        }
+    };
+    let storage_cols = match query_dmv(
         client,
         "SELECT * FROM $SYSTEM.DISCOVER_STORAGE_TABLE_COLUMNS",
     )
     .await
-    .unwrap_or_default();
-    let storage_segments = query_dmv(
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            storage_dmv_errors.push(format!("DISCOVER_STORAGE_TABLE_COLUMNS: {}", e));
+            Vec::new()
+        }
+    };
+    let storage_segments = match query_dmv(
         client,
         "SELECT * FROM $SYSTEM.DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS",
     )
     .await
-    .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            storage_dmv_errors.push(format!("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS: {}", e));
+            Vec::new()
+        }
+    };
 
     let mut report = build_vertipaq_report(
         &schema,
@@ -55,39 +72,56 @@ pub async fn collect_vertipaq_report(
         started.elapsed().as_millis() as u64,
     );
 
-    // Optional opt-in batched RI violation checks when `read_stats_from_data` is enabled
+    // M12: Surface storage DMV failures explicitly so incomplete 0-byte memory stats are never mistaken for real savings
+    if !storage_dmv_errors.is_empty() {
+        report.diagnostics.push(VertiPaqDiagnostic {
+            severity: "warning".to_string(),
+            category: "Storage DMV".to_string(),
+            object: schema.database_name.clone(),
+            message: format!(
+                "Incomplete VertiPaq storage metrics: {} storage DMV query(ies) failed ({}). Reported memory sizes may be partial or 0 bytes.",
+                storage_dmv_errors.len(),
+                storage_dmv_errors.join("; ")
+            ),
+            recommendation: "Verify XMLA/Workspace Admin permissions for $SYSTEM.DISCOVER_STORAGE_* DMVs and re-run VertiPaq Analyzer.".to_string(),
+        });
+    }
+
+    // M11: Iterate through ALL relationships in batches of `stats_column_batch_size` (never stop after batch 1!)
     if options.read_stats_from_data && !report.relationships.is_empty() {
         let batch_cap = options.stats_column_batch_size.clamp(1, 50);
-        for rel in report.relationships.iter_mut().take(batch_cap) {
-            if rel.from_table.is_empty()
-                || rel.from_column.is_empty()
-                || rel.to_table.is_empty()
-                || rel.to_column.is_empty()
-            {
-                continue;
-            }
-            let dax = format!(
-                "EVALUATE ROW(\"Missing\", COUNTROWS(EXCEPT(VALUES('{}'[{}]), VALUES('{}'[{}]))))",
-                rel.from_table.replace('\'', "''"),
-                rel.from_column.replace(']', "]]"),
-                rel.to_table.replace('\'', "''"),
-                rel.to_column.replace(']', "]]")
-            );
-            if let Ok(sets) = client.execute_statement(&dax, 1).await {
-                if let Some(val) = sets
-                    .first()
-                    .and_then(|rs| rs.rows.first())
-                    .and_then(|r| r.first())
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| s.parse::<u64>().ok())
+        for batch in report.relationships.chunks_mut(batch_cap) {
+            for rel in batch.iter_mut() {
+                if rel.from_table.is_empty()
+                    || rel.from_column.is_empty()
+                    || rel.to_table.is_empty()
+                    || rel.to_column.is_empty()
                 {
-                    rel.missing_keys = val;
-                    if let Some(tbl) = report
-                        .tables
-                        .iter_mut()
-                        .find(|t| t.table_name.eq_ignore_ascii_case(&rel.from_table))
+                    continue;
+                }
+                let dax = format!(
+                    "EVALUATE ROW(\"Missing\", COUNTROWS(EXCEPT(VALUES('{}'[{}]), VALUES('{}'[{}]))))",
+                    rel.from_table.replace('\'', "''"),
+                    rel.from_column.replace(']', "]]"),
+                    rel.to_table.replace('\'', "''"),
+                    rel.to_column.replace(']', "]]")
+                );
+                if let Ok(sets) = client.execute_statement(&dax, 1).await {
+                    if let Some(val) = sets
+                        .first()
+                        .and_then(|rs| rs.rows.first())
+                        .and_then(|r| r.first())
+                        .and_then(|c| c.as_deref())
+                        .and_then(|s| s.parse::<u64>().ok())
                     {
-                        tbl.ri_violations = tbl.ri_violations.saturating_add(val);
+                        rel.missing_keys = val;
+                        if let Some(tbl) = report
+                            .tables
+                            .iter_mut()
+                            .find(|t| t.table_name.eq_ignore_ascii_case(&rel.from_table))
+                        {
+                            tbl.ri_violations = tbl.ri_violations.saturating_add(val);
+                        }
                     }
                 }
             }

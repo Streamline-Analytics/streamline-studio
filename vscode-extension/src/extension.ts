@@ -430,6 +430,104 @@ export function activate(context: vscode.ExtensionContext): void {
     return ed;
   };
 
+  const executeCapturedSql = async (
+    targetDocUri: string,
+    conn: ConnectionProfile,
+    db: string,
+    sql: string,
+    planMode: "none" | "estimated" | "actual",
+    isDax: boolean,
+    allowAuthRetry: boolean
+  ): Promise<void> => {
+    const maxRows = vscode.workspace.getConfiguration("streamline").get<number>("maxRows", 5000);
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Streamline (${conn.name}${db ? ` · ${db}` : ""}): ${
+          planMode === "estimated"
+            ? isDax
+              ? "Capturing DAX Query Plan..."
+              : "Generating Estimated Plan..."
+            : planMode === "actual"
+            ? isDax
+              ? "Capturing DAX Server Timings..."
+              : "Generating Actual Plan..."
+            : isDax
+            ? "Executing DAX..."
+            : "Executing SQL..."
+        }`,
+      },
+      async () => {
+        try {
+          const payload = await rpc.call<QueryResultPayload>("execute_query", {
+            profile: conn,
+            database: db || conn.database || null,
+            sql,
+            maxRows,
+            estimatedPlan: planMode === "estimated",
+            actualPlan: planMode === "actual",
+          });
+          await results.show(
+            `${conn.name}${db ? ` · ${db}` : ""}`,
+            payload,
+            targetDocUri
+          );
+          if (planMode === "none") {
+            recordHistory({
+              timestamp: new Date().toISOString(),
+              connectionName: conn.name,
+              database: db || conn.database || "",
+              sql: sql.trim(),
+              executionMs: payload.execution_ms,
+              rows: payload.result_sets?.[0]?.total_rows_read ?? 0,
+            });
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (
+            allowAuthRetry &&
+            /sso token|sso session|aws sso login|token expired|expired token|expiredtoken|token has expired|has been expired|requestexpired|missing or expired|unauthorized|http 401|401 unauthorized|invalid_grant|invalid_token|interaction_required|login_required|aadsts|re-authenticate|sign-in was cancelled|sign in again|session expired|390114/i.test(
+              errMsg
+            )
+          ) {
+            const pick = await vscode.window.showErrorMessage(
+              `Streamline Auth Error (${conn.name}): ${errMsg}`,
+              `Sign In to ${conn.name} & Retry`
+            );
+            if (pick) {
+              try {
+                const msg = await vscode.window.withProgress(
+                  {
+                    location: vscode.ProgressLocation.Notification,
+                    title: `Signing in to ${conn.name}...`,
+                  },
+                  () => rpc.call<string>("reauthenticate_connection", { profile: conn })
+                );
+                vscode.window.showInformationMessage(msg);
+                const docStillOpen = vscode.workspace.textDocuments.some(
+                  (d) => d.uri.toString() === targetDocUri && !d.isClosed
+                );
+                if (!docStillOpen) {
+                  vscode.window.showInformationMessage(
+                    `Signed in to ${conn.name}. Originating editor was closed, so the previous query was not auto-replayed.`
+                  );
+                  return;
+                }
+                await executeCapturedSql(targetDocUri, conn, db, sql, planMode, isDax, false);
+              } catch (reErr) {
+                vscode.window.showErrorMessage(
+                  `Sign-in failed: ${reErr instanceof Error ? reErr.message : String(reErr)}`
+                );
+              }
+            }
+          } else {
+            vscode.window.showErrorMessage(`Streamline SQL Error: ${errMsg}`);
+          }
+        }
+      }
+    );
+  };
+
   const runActiveEditorSql = async (planMode: "none" | "estimated" | "actual") => {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
@@ -476,55 +574,14 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
     }
-    const maxRows = vscode.workspace.getConfiguration("streamline").get<number>("maxRows", 5000);
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Streamline (${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""}): ${
-          planMode === "estimated"
-            ? isDax
-              ? "Capturing DAX Query Plan..."
-              : "Generating Estimated Plan..."
-            : planMode === "actual"
-            ? isDax
-              ? "Capturing DAX Server Timings..."
-              : "Generating Actual Plan..."
-            : isDax
-            ? "Executing DAX..."
-            : "Executing SQL..."
-        }`,
-      },
-      async () => {
-        try {
-          const payload = await rpc.call<QueryResultPayload>("execute_query", {
-            profile: ctx.conn,
-            database: ctx.db || ctx.conn.database || null,
-            sql,
-            maxRows,
-            estimatedPlan: planMode === "estimated",
-            actualPlan: planMode === "actual",
-          });
-          await results.show(
-            `${ctx.conn.name}${ctx.db ? ` · ${ctx.db}` : ""}`,
-            payload,
-            editor.document.uri.toString()
-          );
-          if (planMode === "none") {
-            recordHistory({
-              timestamp: new Date().toISOString(),
-              connectionName: ctx.conn.name,
-              database: ctx.db || ctx.conn.database || "",
-              sql: sql.trim(),
-              executionMs: payload.execution_ms,
-              rows: payload.result_sets?.[0]?.total_rows_read ?? 0,
-            });
-          }
-        } catch (err) {
-          vscode.window.showErrorMessage(
-            `Streamline SQL Error: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      }
+    await executeCapturedSql(
+      editor.document.uri.toString(),
+      ctx.conn,
+      ctx.db,
+      sql,
+      planMode,
+      isDax,
+      true
     );
   };
 
@@ -542,6 +599,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const treeView = vscode.window.createTreeView("streamline.explorer", {
     treeDataProvider: explorer,
+    dragAndDropController: explorer,
     showCollapseAll: true,
   });
 
@@ -1452,13 +1510,60 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage("No Streamline query history yet.");
         return;
       }
+      const TIME_MODE_KEY = "streamline.timeDisplayMode";
+      const timeMode = context.globalState.get<"local" | "utc">(TIME_MODE_KEY, "local");
+      const historyFmt = (() => {
+        try {
+          return new Intl.DateTimeFormat(undefined, {
+            year: "numeric",
+            month: "short",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            timeZoneName: "short",
+          });
+        } catch {
+          return null;
+        }
+      })();
+      const parseHistoryUtc = (raw: string): Date | null => {
+        const s = String(raw || "").trim();
+        if (!s) return null;
+        if (/^-?\d{10,13}$/.test(s)) {
+          const num = Number(s);
+          if (Number.isFinite(num)) {
+            const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
+            return Number.isNaN(d.getTime()) ? null : d;
+          }
+        }
+        let norm = s
+          .replace(/\s+UTC$/i, "Z")
+          .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)/, "$1T$2");
+        if (
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(norm) &&
+          !/(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(norm)
+        ) {
+          norm += "Z";
+        }
+        const d = new Date(norm);
+        return Number.isNaN(d.getTime()) ? null : d;
+      };
+      const fmtHistoryTime = (raw: string) => {
+        const d = parseHistoryUtc(raw);
+        if (!d) return raw;
+        if (timeMode === "utc") {
+          return `${d.toISOString().slice(0, 19).replace("T", " ")} UTC`;
+        }
+        return historyFmt ? historyFmt.format(d) : d.toLocaleString();
+      };
       const picked = await vscode.window.showQuickPick(
         list.map((h) => ({
           label: h.sql.replace(/\s+/g, " ").slice(0, 90),
           description: `${h.connectionName}${h.database ? ` · ${h.database}` : ""} · ${h.rows} rows · ${(
             h.executionMs / 1000
           ).toFixed(2)}s`,
-          detail: h.timestamp,
+          detail: fmtHistoryTime(h.timestamp),
           entry: h,
         })),
         { placeHolder: "Select a recent query to open in a SQL editor" }
@@ -1783,9 +1888,17 @@ export function activate(context: vscode.ExtensionContext): void {
               maxEvents: 150,
               filterToModel: true,
             });
-            openAllQueriesPanel(events, db || conn!.database, (dax) => {
-              void openBoundSqlEditor(dax, conn, db || conn!.database, "traced_query");
-            });
+            openAllQueriesPanel(
+              events,
+              db || conn!.database,
+              (dax) => {
+                void openBoundSqlEditor(dax, conn, db || conn!.database, "traced_query");
+              },
+              context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
+              (mode) => {
+                void context.globalState.update("streamline.timeDisplayMode", mode);
+              }
+            );
           } catch (err) {
             vscode.window.showErrorMessage(
               `All Queries Trace failed: ${err instanceof Error ? err.message : String(err)}`
@@ -2087,7 +2200,14 @@ export function activate(context: vscode.ExtensionContext): void {
               database: db || conn!.database,
               top: 20,
             });
-            openRefreshHistoryPanel(db || conn!.database || conn!.name, items);
+            openRefreshHistoryPanel(
+              db || conn!.database || conn!.name,
+              items,
+              context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
+              (mode) => {
+                void context.globalState.update("streamline.timeDisplayMode", mode);
+              }
+            );
           } catch (err) {
             vscode.window.showErrorMessage(
               `Refresh History failed: ${err instanceof Error ? err.message : String(err)}`
@@ -2363,6 +2483,11 @@ export function activate(context: vscode.ExtensionContext): void {
       const layerPicks = await vscode.window.showQuickPick(
         [
           {
+            label: "Auto-Attach Referenced SQL Sources",
+            description: "Automatically resolve & attach saved SQL connections referenced by Semantic Model partitions",
+            id: "auto_attach_sql",
+          },
+          {
             label: "Live Power BI / Fabric Service Reports",
             description: "Discover live reports bound to traced models (PBIR getDefinition + .pbix fallback)",
             id: "live_reports",
@@ -2395,6 +2520,7 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       if (layerPicks === undefined) return;
       const pickedLayerIds = new Set(layerPicks.map((p) => p.id));
+      const autoAttachSql = pickedLayerIds.has("auto_attach_sql");
       const includeLiveReports = pickedLayerIds.has("live_reports");
       const includeUpstreamCode = pickedLayerIds.has("upstream_code");
       const forceRefreshCache = pickedLayerIds.has("refresh_cache");
@@ -2427,227 +2553,480 @@ export function activate(context: vscode.ExtensionContext): void {
           });
       if (focus === undefined) return;
 
-      await vscode.window.withProgress(
-        {
-          location: vscode.ProgressLocation.Notification,
-          title: focus.trim()
-            ? `Tracing End-to-End Lineage for ${focus.trim()}...`
-            : "Tracing End-to-End Cross-Stack Lineage...",
-          cancellable: true,
-        },
-        async (_progress, cancelToken) => {
-          try {
-            const rpcPromise = rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
-              profile: tmdlPath || pbiSources.length > 0 ? null : pbiConn,
-              database: tmdlPath || pbiSources.length > 0 ? null : pbiDb || pbiConn?.database || null,
-              pbiSources: tmdlPath || pbiSources.length === 0 ? null : pbiSources,
-              tmdlPath,
-              reportPath,
-              sqlSources,
-              sqlMaxObjects: 80,
-              focusNode: focus.trim() || null,
-              includeLiveReports,
-              includeUpstreamCode,
-              forceRefreshCache,
-              repoPath,
-            });
-            const graph = await new Promise<E2eLineageGraph | null>((resolve, reject) => {
-              const sub = cancelToken.onCancellationRequested(() => {
-                sub.dispose();
-                rpc.call("dax_e2e_lineage_stop", {}).catch(() => {});
-                resolve(null);
+      const runAndShowE2eTrace = async (overrideForceRefresh: boolean): Promise<void> => {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: focus.trim()
+              ? `Tracing End-to-End Lineage for ${focus.trim()}...`
+              : "Tracing End-to-End Cross-Stack Lineage...",
+            cancellable: true,
+          },
+          async (_progress, cancelToken) => {
+            try {
+              const rpcPromise = rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
+                profile: tmdlPath || pbiSources.length > 0 ? null : pbiConn,
+                database: tmdlPath || pbiSources.length > 0 ? null : pbiDb || pbiConn?.database || null,
+                pbiSources: tmdlPath || pbiSources.length === 0 ? null : pbiSources,
+                tmdlPath,
+                reportPath,
+                sqlSources,
+                sqlMaxObjects: 80,
+                focusNode: focus.trim() || null,
+                includeLiveReports,
+                includeUpstreamCode,
+                forceRefreshCache: overrideForceRefresh || forceRefreshCache,
+                autoAttachSql,
+                repoPath,
               });
-              rpcPromise.then(
-                (g) => {
+              const graph = await new Promise<E2eLineageGraph | null>((resolve, reject) => {
+                const sub = cancelToken.onCancellationRequested(() => {
                   sub.dispose();
-                  resolve(g);
-                },
-                (err) => {
-                  sub.dispose();
-                  reject(err);
-                }
-              );
-            });
-            if (!graph || cancelToken.isCancellationRequested) {
-              vscode.window.showInformationMessage("End-to-End Lineage trace cancelled.");
-              return;
-            }
-            const resolveE2eMeasureTarget = (node: E2eLineageGraph["nodes"][number]) => {
-              const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
-              const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
-              let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph.model_name;
-              let tableName = "";
-              if (parts.length >= 2) {
-                targetModel = parts[0];
-                tableName = parts[1];
-              } else if (parts.length === 1) {
-                tableName = parts[0];
-              }
-              const suffix = `:${rawName}`;
-              if (
-                parts.length < 2 &&
-                node.id.startsWith("measure:") &&
-                node.id.endsWith(suffix) &&
-                node.id.length > "measure:".length + suffix.length
-              ) {
-                targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
-              }
-              let targetPbiConn: ConnectionProfile | null = pbiConn;
-              if (targetModel.includes(" / ")) {
-                const slashIdx = targetModel.indexOf(" / ");
-                const wsName = targetModel.slice(0, slashIdx).trim();
-                const realModel = targetModel.slice(slashIdx + 3).trim();
-                const foundWs =
-                  pbiSources.find((s) => s.profile.name.toLowerCase() === wsName.toLowerCase())?.profile ||
-                  allPbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase()) ||
-                  null;
-                if (foundWs) targetPbiConn = foundWs;
-                if (realModel) targetModel = realModel;
-              }
-              if (!targetPbiConn) {
-                targetPbiConn = pbiSources[0]?.profile || allPbiConns[0] || null;
-              }
-              return { rawName, tableName: tableName || "Measures", targetModel, targetPbiConn };
-            };
-
-            openE2eLineagePanel(graph, {
-              hasSqlSources: sqlSources.length > 0,
-              attachedSqlDbs: sqlSources
-                .map((s) => (s.database || s.profile.database || s.profile.name || "").trim().toLowerCase())
-                .filter(Boolean),
-              hasPbiConnection: !!(pbiConn || pbiSources.length > 0 || allPbiConns.length > 0),
-              onExportHtmlPack: async () => {
-                const saveUri = await vscode.window.showSaveDialog({
-                  defaultUri: vscode.Uri.file(
-                    path.join(
-                      os.homedir(),
-                      `${(graph.title || "streamline-lineage").replace(/[^a-zA-Z0-9._-]+/g, "_")}.html`
-                    )
-                  ),
-                  filters: { "Offline Interactive HTML": ["html"] },
-                  title: "Save Offline Interactive Lineage & Audit HTML Pack",
+                  rpc.call("dax_e2e_lineage_stop", {}).catch(() => {});
+                  resolve(null);
                 });
-                if (!saveUri) return;
-                const res = await rpc.call<{ bytes: number }>("dax_export_e2e_html_pack", {
-                  graph,
-                  outputPath: saveUri.fsPath,
-                });
-                vscode.window.showInformationMessage(
-                  `Exported Offline HTML Lineage Pack (${(res.bytes / 1024).toFixed(1)} KB) -> ${saveUri.fsPath}`
-                );
-              },
-              onEditMeasure: async (node) => {
-                const { rawName, tableName, targetModel, targetPbiConn } = resolveE2eMeasureTarget(node);
-                openMeasureAuthoringPanel({
-                  targetLabel: tmdlPath ? tmdlPath : `${targetPbiConn?.name || "Power BI"} / ${targetModel}`,
-                  mode: tmdlPath ? "tmdl" : "xmla",
-                  initialSpec: {
-                    table_name: tableName,
-                    measure_name: rawName,
-                    expression: node.detail_code || "",
-                    description: node.description || "",
-                    format_string: "",
-                    display_folder: "",
+                rpcPromise.then(
+                  (g) => {
+                    sub.dispose();
+                    resolve(g);
                   },
-                  onFormatDax: async (expr) =>
-                    rpc.call<string>("dax_format", { query: expr }),
-                  onPreview: async (spec) =>
-                    rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
-                      profile: tmdlPath ? null : targetPbiConn,
-                      database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
-                      tmdlPath,
-                      spec,
-                    }),
-                  onApply: async (spec) =>
-                    rpc.call<MeasureEditApplyResult>("dax_apply_measure_edit", {
-                      profile: tmdlPath ? null : targetPbiConn,
-                      database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
-                      tmdlPath,
-                      spec,
-                    }),
-                });
-              },
-              onOpenOrRun: async (node, autoRun) => {
-                if (node.stage === "dax_measure") {
+                  (err) => {
+                    sub.dispose();
+                    reject(err);
+                  }
+                );
+              });
+              if (!graph || cancelToken.isCancellationRequested) {
+                vscode.window.showInformationMessage("End-to-End Lineage trace cancelled.");
+                return;
+              }
+              const resolveE2eMeasureTarget = (node: E2eLineageGraph["nodes"][number]) => {
+                const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
+                const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+                let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph.model_name;
+                let tableName = "";
+                if (parts.length >= 2) {
+                  targetModel = parts[0];
+                  tableName = parts[1];
+                } else if (parts.length === 1) {
+                  tableName = parts[0];
+                }
+                const suffix = `:${rawName}`;
+                if (
+                  parts.length < 2 &&
+                  node.id.startsWith("measure:") &&
+                  node.id.endsWith(suffix) &&
+                  node.id.length > "measure:".length + suffix.length
+                ) {
+                  targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
+                }
+                let targetPbiConn: ConnectionProfile | null = pbiConn;
+                if (targetModel.includes(" / ")) {
+                  const slashIdx = targetModel.indexOf(" / ");
+                  const wsName = targetModel.slice(0, slashIdx).trim();
+                  const realModel = targetModel.slice(slashIdx + 3).trim();
+                  const foundWs =
+                    pbiSources.find((s) => s.profile.name.toLowerCase() === wsName.toLowerCase())?.profile ||
+                    allPbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase()) ||
+                    null;
+                  if (foundWs) targetPbiConn = foundWs;
+                  if (realModel) targetModel = realModel;
+                }
+                if (!targetPbiConn) {
+                  targetPbiConn = pbiSources[0]?.profile || allPbiConns[0] || null;
+                }
+                return { rawName, tableName: tableName || "Measures", targetModel, targetPbiConn };
+              };
+
+              const autoAttachedCount = graph.auto_attached_sql_sources?.length ?? 0;
+              openE2eLineagePanel(graph, {
+                hasSqlSources: sqlSources.length > 0 || autoAttachedCount > 0,
+                attachedSqlDbs:
+                  autoAttachedCount > 0
+                    ? []
+                    : sqlSources
+                        .map((s) => (s.database || s.profile.database || s.profile.name || "").trim().toLowerCase())
+                        .filter(Boolean),
+                hasPbiConnection: !!(pbiConn || pbiSources.length > 0 || allPbiConns.length > 0),
+                onReauthAndRetry: async (connId, connName) => {
+                  const savedConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+                  const targetConn =
+                    savedConns.find((c) => c.id === connId) ??
+                    savedConns.find((c) => c.name === connName) ??
+                    null;
+                  if (!targetConn) {
+                    vscode.window.showWarningMessage(`Could not find saved connection '${connName || connId}'.`);
+                    return;
+                  }
+                  try {
+                    const msg = await vscode.window.withProgress(
+                      {
+                        location: vscode.ProgressLocation.Notification,
+                        title: `Signing in to ${targetConn.name}...`,
+                      },
+                      () => rpc.call<string>("reauthenticate_connection", { profile: targetConn })
+                    );
+                    vscode.window.showInformationMessage(msg);
+                    await runAndShowE2eTrace(true);
+                  } catch (reErr) {
+                    vscode.window.showErrorMessage(`Sign-in failed: ${String(reErr)}`);
+                  }
+                },
+                onExportHtmlPack: async () => {
+                  const saveUri = await vscode.window.showSaveDialog({
+                    defaultUri: vscode.Uri.file(
+                      path.join(
+                        os.homedir(),
+                        `${(graph.title || "streamline-lineage").replace(/[^a-zA-Z0-9._-]+/g, "_")}.html`
+                      )
+                    ),
+                    filters: { "Offline Interactive HTML": ["html"] },
+                    title: "Save Offline Interactive Lineage & Audit HTML Pack",
+                  });
+                  if (!saveUri) return;
+                  const res = await rpc.call<{ bytes: number }>("dax_export_e2e_html_pack", {
+                    graph,
+                    outputPath: saveUri.fsPath,
+                  });
+                  vscode.window.showInformationMessage(
+                    `Exported Offline HTML Lineage Pack (${(res.bytes / 1024).toFixed(1)} KB) -> ${saveUri.fsPath}`
+                  );
+                },
+                onEditMeasure: async (node) => {
                   const { rawName, tableName, targetModel, targetPbiConn } = resolveE2eMeasureTarget(node);
-                  const expr = (node.detail_code || "").trim();
-                  const safeMeasure = rawName.replace(/\]/g, "]]");
-                  const safeLabel = rawName.replace(/"/g, '""');
-                  const safeTable = (tableName || "Measures").replace(/'/g, "''");
-                  const daxQuery = expr
-                    ? `DEFINE\n    MEASURE '${safeTable}'[${safeMeasure}] =\n        ${expr.replace(/\n/g, "\n        ")}\n\nEVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`
-                    : `EVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`;
-                  if (targetPbiConn) {
+                  const { spec: hydrated, measures: existingMeasures } = await hydrateMeasureEditSpec(rpc, {
+                    tmdlPath,
+                    profile: tmdlPath ? null : targetPbiConn,
+                    database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
+                    tableName,
+                    measureName: rawName,
+                    fallbackExpression: node.detail_code || "",
+                    fallbackDescription: node.description || "",
+                  });
+                  openMeasureAuthoringPanel({
+                    targetLabel: tmdlPath ? tmdlPath : `${targetPbiConn?.name || "Power BI"} / ${targetModel}`,
+                    mode: tmdlPath ? "tmdl" : "xmla",
+                    initialSpec: hydrated,
+                    existingMeasures,
+                    onFormatDax: async (expr) =>
+                      rpc.call<string>("dax_format", { query: expr }),
+                    onPreview: async (spec) =>
+                      rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
+                        profile: tmdlPath ? null : targetPbiConn,
+                        database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
+                        tmdlPath,
+                        spec,
+                      }),
+                    onApply: async (spec) =>
+                      rpc.call<MeasureEditApplyResult>("dax_apply_measure_edit", {
+                        profile: tmdlPath ? null : targetPbiConn,
+                        database: tmdlPath ? null : targetModel || targetPbiConn?.database || null,
+                        tmdlPath,
+                        spec,
+                      }),
+                  });
+                },
+                onOpenOrRun: async (node, autoRun) => {
+                  if (node.stage === "dax_measure") {
+                    const { rawName, tableName, targetModel, targetPbiConn } = resolveE2eMeasureTarget(node);
+                    const expr = (node.detail_code || "").trim();
+                    const safeMeasure = rawName.replace(/\]/g, "]]");
+                    const safeLabel = rawName.replace(/"/g, '""');
+                    const safeTable = (tableName || "Measures").replace(/'/g, "''");
+                    const daxQuery = expr
+                      ? `DEFINE\n    MEASURE '${safeTable}'[${safeMeasure}] =\n        ${expr.replace(/\n/g, "\n        ")}\n\nEVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`
+                      : `EVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`;
+                    if (targetPbiConn) {
+                      await openBoundSqlEditor(
+                        daxQuery,
+                        targetPbiConn,
+                        targetModel || targetPbiConn.database || "",
+                        rawName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                      );
+                      if (autoRun) {
+                        await runActiveEditorSql("none");
+                      }
+                    } else {
+                      const doc = await vscode.workspace.openTextDocument({
+                        language: "dax",
+                        content: daxQuery,
+                      });
+                      await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+                    }
+                    return;
+                  }
+
+                  if (node.stage === "sql_view" || node.stage === "sql_table") {
+                    const subAfterDot = (node.subtitle || "").includes(" · ")
+                      ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
+                      : "";
+                    const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                    const subParts = cleanedSub.split(".");
+                    const dbHint = subParts[0]?.trim() || "";
+                    const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                    const matchedSrc = dbHint
+                      ? sqlSources.find(
+                          (s) =>
+                            (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
+                            dbHint.toLowerCase()
+                        )
+                      : sqlSources[0];
+                    let targetConn: ConnectionProfile | null = matchedSrc?.profile ?? null;
+                    if (!targetConn && (autoAttachedCount > 0 || sqlSources.length === 0)) {
+                      const savedConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+                      const nonPbi = savedConns.filter((c) => c.engine !== "power_bi");
+                      const engHint = (node.engine || "").toLowerCase();
+                      targetConn =
+                        nonPbi.find(
+                          (c) =>
+                            dbHint &&
+                            (c.database || "").toLowerCase() === dbHint.toLowerCase() &&
+                            (!engHint || c.engine.toLowerCase() === engHint)
+                        ) ??
+                        nonPbi.find(
+                          (c) => dbHint && (c.database || "").toLowerCase() === dbHint.toLowerCase()
+                        ) ??
+                        nonPbi.find((c) => engHint && c.engine.toLowerCase() === engHint) ??
+                        null;
+                    }
+                    const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
+                    const cleanName = node.label.trim();
+                    const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
+                    const sqlText = autoRun
+                      ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
+                        ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
+                        : `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`
+                      : node.detail_code || `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`;
+                    await openBoundSqlEditor(
+                      sqlText,
+                      targetConn,
+                      targetDb,
+                      cleanName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                    );
+                    if (autoRun && canAutoRunSql) {
+                      await runActiveEditorSql("none");
+                    }
+                    return;
+                  }
+
+                  const doc = await vscode.workspace.openTextDocument({
+                    language: "sql",
+                    content: node.detail_code || "",
+                  });
+                  await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+                },
+              });
+            } catch (err) {
+              vscode.window.showErrorMessage(
+                `End-to-End Lineage failed: ${err instanceof Error ? err.message : String(err)}`
+              );
+            }
+          }
+        );
+      };
+      await runAndShowE2eTrace(false);
+    }),
+
+    vscode.commands.registerCommand("streamline.daxTraceModelAutoSql", async (arg?: ExplorerNode) => {
+      if (!arg || arg.kind !== "database" || arg.conn.engine !== "power_bi") {
+        await vscode.commands.executeCommand("streamline.daxE2eLineage", arg);
+        return;
+      }
+      const pbiConn = arg.conn;
+      const pbiDb = arg.db;
+      const runAutoSqlTrace = async (overrideForceRefresh: boolean): Promise<void> => {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Tracing ${pbiDb} End-to-End (Auto-Attaching SQL Sources, Notebooks & Live Reports)...`,
+            cancellable: true,
+          },
+          async (_progress, cancelToken) => {
+            try {
+              const rpcPromise = rpc.call<E2eLineageGraph>("dax_e2e_lineage", {
+                profile: pbiConn,
+                database: pbiDb,
+                sqlSources: [],
+                sqlMaxObjects: 80,
+                includeLiveReports: true,
+                includeUpstreamCode: true,
+                autoAttachSql: true,
+                forceRefreshCache: overrideForceRefresh,
+              });
+              const graph = await new Promise<E2eLineageGraph | null>((resolve, reject) => {
+                const sub = cancelToken.onCancellationRequested(() => {
+                  sub.dispose();
+                  rpc.call("dax_e2e_lineage_stop", {}).catch(() => {});
+                  resolve(null);
+                });
+                rpcPromise.then(
+                  (g) => {
+                    sub.dispose();
+                    resolve(g);
+                  },
+                  (err) => {
+                    sub.dispose();
+                    reject(err);
+                  }
+                );
+              });
+              if (!graph || cancelToken.isCancellationRequested) {
+                vscode.window.showInformationMessage("End-to-End Lineage trace cancelled.");
+                return;
+              }
+              const resolveAutoMeasureTarget = (node: E2eLineageGraph["nodes"][number]) => {
+                const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
+                const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+                const tableName = parts.length >= 2 ? parts[1] : parts[0] || "Measures";
+                return { rawName, tableName, targetModel: pbiDb, targetPbiConn: pbiConn };
+              };
+              openE2eLineagePanel(graph, {
+                hasSqlSources: (graph.auto_attached_sql_sources?.length ?? 0) > 0,
+                hasPbiConnection: true,
+                onReauthAndRetry: async (connId, connName) => {
+                  const savedConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+                  const targetConn =
+                    savedConns.find((c) => c.id === connId) ??
+                    savedConns.find((c) => c.name === connName) ??
+                    null;
+                  if (!targetConn) {
+                    vscode.window.showWarningMessage(`Could not find saved connection '${connName || connId}'.`);
+                    return;
+                  }
+                  try {
+                    const msg = await vscode.window.withProgress(
+                      {
+                        location: vscode.ProgressLocation.Notification,
+                        title: `Signing in to ${targetConn.name}...`,
+                      },
+                      () => rpc.call<string>("reauthenticate_connection", { profile: targetConn })
+                    );
+                    vscode.window.showInformationMessage(msg);
+                    await runAutoSqlTrace(true);
+                  } catch (reErr) {
+                    vscode.window.showErrorMessage(`Sign-in failed: ${String(reErr)}`);
+                  }
+                },
+                onEditMeasure: async (node) => {
+                  const { rawName, tableName, targetModel, targetPbiConn } = resolveAutoMeasureTarget(node);
+                  const { spec: hydrated, measures: existingMeasures } = await hydrateMeasureEditSpec(rpc, {
+                    tmdlPath: null,
+                    profile: targetPbiConn,
+                    database: targetModel,
+                    tableName,
+                    measureName: rawName,
+                    fallbackExpression: node.detail_code || "",
+                    fallbackDescription: node.description || "",
+                  });
+                  openMeasureAuthoringPanel({
+                    targetLabel: `${targetPbiConn.name} / ${targetModel}`,
+                    mode: "xmla",
+                    initialSpec: hydrated,
+                    existingMeasures,
+                    onFormatDax: async (expr) => rpc.call<string>("dax_format", { query: expr }),
+                    onPreview: async (spec) =>
+                      rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
+                        profile: targetPbiConn,
+                        database: targetModel,
+                        tmdlPath: null,
+                        spec,
+                      }),
+                    onApply: async (spec) =>
+                      rpc.call<MeasureEditApplyResult>("dax_apply_measure_edit", {
+                        profile: targetPbiConn,
+                        database: targetModel,
+                        tmdlPath: null,
+                        spec,
+                      }),
+                  });
+                },
+                onOpenOrRun: async (node, autoRun) => {
+                  if (node.stage === "dax_measure") {
+                    const { rawName, tableName, targetModel, targetPbiConn } = resolveAutoMeasureTarget(node);
+                    const expr = (node.detail_code || "").trim();
+                    const safeMeasure = rawName.replace(/\]/g, "]]");
+                    const safeLabel = rawName.replace(/"/g, '""');
+                    const safeTable = (tableName || "Measures").replace(/'/g, "''");
+                    const daxQuery = expr
+                      ? `DEFINE\n    MEASURE '${safeTable}'[${safeMeasure}] =\n        ${expr.replace(/\n/g, "\n        ")}\n\nEVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`
+                      : `EVALUATE\n    ROW("${safeLabel}", [${safeMeasure}])\n`;
                     await openBoundSqlEditor(
                       daxQuery,
                       targetPbiConn,
-                      targetModel || targetPbiConn.database || "",
+                      targetModel,
                       rawName.replace(/[^a-zA-Z0-9._-]/g, "_")
                     );
-                    if (autoRun) {
-                      await runActiveEditorSql("none");
-                    }
-                  } else {
-                    const doc = await vscode.workspace.openTextDocument({
-                      language: "dax",
-                      content: daxQuery,
-                    });
-                    await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+                    if (autoRun) await runActiveEditorSql("none");
+                    return;
                   }
-                  return;
-                }
-
-                if (node.stage === "sql_view" || node.stage === "sql_table") {
-                  // Match the attached SQL source by database name from subtitle (e.g. "FABRIC · SilverLakehouse.dbo")
-                  const subAfterDot = (node.subtitle || "").includes(" · ")
-                    ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
-                    : "";
-                  const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
-                  const subParts = cleanedSub.split(".");
-                  const dbHint = subParts[0]?.trim() || "";
-                  const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
-                  const matchedSrc = dbHint
-                    ? sqlSources.find(
-                        (s) =>
-                          (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
-                          dbHint.toLowerCase()
+                  if (node.stage === "sql_view" || node.stage === "sql_table") {
+                    const subAfterDot = (node.subtitle || "").includes(" · ")
+                      ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
+                      : "";
+                    const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                    const subParts = cleanedSub.split(".");
+                    const dbHint = subParts[0]?.trim() || "";
+                    const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
+                    const savedConns = await rpc.call<ConnectionProfile[]>("get_connections").catch(() => []);
+                    const nonPbi = savedConns.filter((c) => c.engine !== "power_bi");
+                    const engHint = (node.engine || "").toLowerCase();
+                    const targetConn =
+                      nonPbi.find(
+                        (c) =>
+                          dbHint &&
+                          (c.database || "").toLowerCase() === dbHint.toLowerCase() &&
+                          (!engHint || c.engine.toLowerCase() === engHint)
+                      ) ??
+                      nonPbi.find((c) => dbHint && (c.database || "").toLowerCase() === dbHint.toLowerCase()) ??
+                      nonPbi.find((c) => engHint && c.engine.toLowerCase() === engHint) ??
+                      null;
+                    const targetDb = dbHint || targetConn?.database || "";
+                    const cleanName = node.label.trim();
+                    const sqlText = autoRun
+                      ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
+                        ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
+                        : `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`
+                      : node.detail_code || `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`;
+                    await openBoundSqlEditor(sqlText, targetConn, targetDb, cleanName.replace(/[^a-zA-Z0-9._-]/g, "_"));
+                    if (autoRun && targetConn) await runActiveEditorSql("none");
+                    return;
+                  }
+                  const doc = await vscode.workspace.openTextDocument({
+                    language: "sql",
+                    content: node.detail_code || "",
+                  });
+                  await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+                },
+                onExportHtmlPack: async () => {
+                  const saveUri = await vscode.window.showSaveDialog({
+                    defaultUri: vscode.Uri.file(
+                      path.join(
+                        os.homedir(),
+                        `${(graph.title || "streamline-lineage").replace(/[^a-zA-Z0-9._-]+/g, "_")}.html`
                       )
-                    : sqlSources[0];
-                  const targetConn = matchedSrc?.profile ?? null;
-                  const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
-                  const cleanName = node.label.trim();
-                  const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
-                  const sqlText = autoRun
-                    ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
-                      ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
-                      : `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`
-                    : node.detail_code || `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`;
-                  await openBoundSqlEditor(
-                    sqlText,
-                    targetConn,
-                    targetDb,
-                    cleanName.replace(/[^a-zA-Z0-9._-]/g, "_")
+                    ),
+                    filters: { "Offline Interactive HTML": ["html"] },
+                    title: "Save Offline Interactive Lineage & Audit HTML Pack",
+                  });
+                  if (!saveUri) return;
+                  const res = await rpc.call<{ bytes: number }>("dax_export_e2e_html_pack", {
+                    graph,
+                    outputPath: saveUri.fsPath,
+                  });
+                  vscode.window.showInformationMessage(
+                    `Exported Offline HTML Lineage Pack (${(res.bytes / 1024).toFixed(1)} KB) -> ${saveUri.fsPath}`
                   );
-                  if (autoRun && canAutoRunSql) {
-                    await runActiveEditorSql("none");
-                  }
-                  return;
-                }
-
-                const doc = await vscode.workspace.openTextDocument({
-                  language: "sql",
-                  content: node.detail_code || "",
-                });
-                await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
-              },
-            });
-          } catch (err) {
-            vscode.window.showErrorMessage(
-              `End-to-End Lineage failed: ${err instanceof Error ? err.message : String(err)}`
-            );
+                },
+              });
+            } catch (err) {
+              vscode.window.showErrorMessage(
+                `Trace Model End-to-End failed: ${err instanceof Error ? err.message : String(err)}`
+              );
+            }
           }
-        }
-      );
+        );
+      };
+      await runAutoSqlTrace(false);
     }),
 
     vscode.commands.registerCommand("streamline.daxEditMeasure", async (arg?: ExplorerNode | vscode.Uri) => {
@@ -2662,7 +3041,15 @@ export function activate(context: vscode.ExtensionContext): void {
       } else if (arg && "conn" in arg && arg.conn.engine === "power_bi") {
         pbiConn = arg.conn;
         pbiDb = "db" in arg ? arg.db : arg.conn.database;
-        if (arg.kind === "object") initialTable = arg.obj.name;
+        if (arg.kind === "object") {
+          if (arg.obj.kind === "FUNCTION") {
+            // H02: Measures folder nodes have kind="object", obj.kind="FUNCTION", obj.schema=table, obj.name=measure
+            initialTable = arg.obj.schema;
+            initialMeasure = arg.obj.name.replace(/^\[/, "").replace(/\]$/, "");
+          } else {
+            initialTable = arg.obj.name;
+          }
+        }
         if (arg.kind === "column") {
           initialTable = arg.obj.name;
           initialMeasure = arg.col.name.replace(/^\[/, "").replace(/\]$/, "");
@@ -2710,17 +3097,20 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
 
+      const { spec: hydrated, measures: existingMeasures } = await hydrateMeasureEditSpec(rpc, {
+        tmdlPath,
+        profile: tmdlPath ? null : pbiConn,
+        database: tmdlPath ? null : pbiDb || pbiConn?.database || null,
+        tableName: initialTable,
+        measureName: initialMeasure,
+        fallbackExpression: "",
+        fallbackDescription: "",
+      });
       openMeasureAuthoringPanel({
         targetLabel: tmdlPath || `${pbiConn?.name || "Power BI"} / ${pbiDb}`,
         mode: tmdlPath ? "tmdl" : "xmla",
-        initialSpec: {
-          table_name: initialTable,
-          measure_name: initialMeasure,
-          expression: "",
-          description: "",
-          format_string: "",
-          display_folder: "",
-        },
+        initialSpec: hydrated,
+        existingMeasures,
         onFormatDax: async (expr) => rpc.call<string>("dax_format", { query: expr }),
         onPreview: async (spec) =>
           rpc.call<MeasureEditPreview>("dax_preview_measure_edit", {
@@ -2812,7 +3202,15 @@ export function activate(context: vscode.ExtensionContext): void {
               afterId: sameModelSnaps[0].id,
             });
           }
-          showDriftSnapshotsPanel(snap.model_name, sameModelSnaps, diff);
+          showDriftSnapshotsPanel(
+            snap.model_name,
+            sameModelSnaps,
+            diff,
+            context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
+            (mode) => {
+              void context.globalState.update("streamline.timeDisplayMode", mode);
+            }
+          );
           return;
         }
         const snaps = await rpc.call<ModelDriftSnapshot[]>("dax_list_snapshots", {});
@@ -2827,7 +3225,15 @@ export function activate(context: vscode.ExtensionContext): void {
             afterId: sameModelSnaps[0].id,
           });
         }
-        showDriftSnapshotsPanel(targetModel || "All Models", sameModelSnaps, diff);
+        showDriftSnapshotsPanel(
+          targetModel || "All Models",
+          sameModelSnaps,
+          diff,
+          context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
+          (mode) => {
+            void context.globalState.update("streamline.timeDisplayMode", mode);
+          }
+        );
       } catch (err) {
         vscode.window.showErrorMessage(`Drift Snapshots failed: ${String(err)}`);
       }
@@ -3110,19 +3516,27 @@ export function activate(context: vscode.ExtensionContext): void {
             params.database = input.database ? String(input.database) : conn.database || "";
           }
           const graph = await rpc.call<MeasureLineageGraph>("dax_measure_lineage", params);
+          const retainedNodes = graph.nodes.slice(0, 150);
+          const retainedIds = new Set(retainedNodes.map((n) => n.id));
+          const inducedEdges = graph.edges.filter(
+            (e) => retainedIds.has(e.from_id) && retainedIds.has(e.to_id)
+          );
           const compact = {
             ...graph,
-            nodes: graph.nodes.slice(0, 150).map((n) => ({
+            nodes: retainedNodes.map((n) => ({
               ...n,
               expression:
                 n.expression && n.expression.length > 500
                   ? `${n.expression.slice(0, 500)}…`
                   : n.expression,
             })),
-            edges: graph.edges.slice(0, 300),
+            edges: inducedEdges.slice(0, 300),
             total_nodes_count: graph.nodes.length,
             total_edges_count: graph.edges.length,
-            truncated: graph.nodes.length > 150 || graph.edges.length > 300,
+            truncated:
+              graph.nodes.length > 150 ||
+              inducedEdges.length > 300 ||
+              graph.edges.length > inducedEdges.length,
           };
           return wrapText(JSON.stringify(compact, null, 2));
         },
@@ -3153,6 +3567,7 @@ export function activate(context: vscode.ExtensionContext): void {
             sqlMaxObjects: 80,
             includeLiveReports: Boolean(input.include_live_reports),
             includeUpstreamCode: Boolean(input.include_upstream_code),
+            autoAttachSql: Boolean(input.auto_attach_sql),
             forceRefreshCache: Boolean(input.force_refresh_cache),
             repoPath: input.repo_path ? String(input.repo_path) : null,
           };
@@ -3212,13 +3627,22 @@ export function activate(context: vscode.ExtensionContext): void {
             params.sqlSources = sqlSources;
           }
           const graph = await rpc.call<E2eLineageGraph>("dax_e2e_lineage", params);
+          const retainedNodes = graph.nodes.slice(0, 150);
+          const retainedIds = new Set(retainedNodes.map((n) => n.id));
+          const inducedEdges = graph.edges.filter(
+            (e) => retainedIds.has(e.from_id) && retainedIds.has(e.to_id)
+          );
+          const allColLineage = Array.isArray(graph.column_lineage) ? graph.column_lineage : [];
+          const inducedColLineage = allColLineage.filter(
+            (ce) => retainedIds.has(ce.from_node_id) && retainedIds.has(ce.to_node_id)
+          );
           const compact = {
             ...graph,
             mermaid:
               graph.mermaid && graph.mermaid.length > 16000
                 ? `${graph.mermaid.slice(0, 16000)}\n%% (truncated)`
                 : graph.mermaid,
-            nodes: graph.nodes.slice(0, 150).map((n) => ({
+            nodes: retainedNodes.map((n) => ({
               ...n,
               detail_code:
                 n.detail_code && n.detail_code.length > 500
@@ -3226,10 +3650,17 @@ export function activate(context: vscode.ExtensionContext): void {
                   : n.detail_code,
               metadata: Array.isArray(n.metadata) ? n.metadata.slice(0, 20) : [],
             })),
-            edges: graph.edges.slice(0, 300),
+            edges: inducedEdges.slice(0, 300),
+            column_lineage: inducedColLineage.slice(0, 500),
             total_nodes_count: graph.nodes.length,
             total_edges_count: graph.edges.length,
-            truncated: graph.nodes.length > 150 || graph.edges.length > 300,
+            total_column_lineage_count: allColLineage.length,
+            truncated:
+              graph.nodes.length > 150 ||
+              inducedEdges.length > 300 ||
+              graph.edges.length > inducedEdges.length ||
+              allColLineage.length > 500 ||
+              allColLineage.length > inducedColLineage.length,
           };
           return wrapText(JSON.stringify(compact, null, 2));
         },
@@ -3302,6 +3733,72 @@ export function activate(context: vscode.ExtensionContext): void {
       void runUpdateCheck(true);
     }, 4000);
   }
+}
+
+interface HydratedMeasureItem {
+  table_name: string;
+  name: string;
+  expression?: string;
+  description?: string;
+  format_string?: string;
+  display_folder?: string;
+  is_hidden?: boolean;
+}
+
+async function hydrateMeasureEditSpec(
+  rpc: StreamlineRpcClient,
+  opts: {
+    tmdlPath: string | null;
+    profile: ConnectionProfile | null;
+    database: string | null;
+    tableName: string;
+    measureName: string;
+    fallbackExpression: string;
+    fallbackDescription: string;
+  }
+): Promise<{ spec: MeasureEditSpec; measures: HydratedMeasureItem[] }> {
+  const base: MeasureEditSpec = {
+    table_name: opts.tableName,
+    measure_name: opts.measureName,
+    expression: opts.fallbackExpression,
+    description: opts.fallbackDescription,
+    format_string: "",
+    display_folder: "",
+    is_hidden: false,
+  };
+  if (!opts.tmdlPath && !opts.profile) return { spec: base, measures: [] };
+  try {
+    const res = await rpc.call<{
+      found?: HydratedMeasureItem | null;
+      measures?: HydratedMeasureItem[];
+    }>("dax_get_measure_details", {
+      tmdlPath: opts.tmdlPath,
+      profile: opts.tmdlPath ? null : opts.profile,
+      database: opts.tmdlPath ? null : opts.database,
+      tableName: opts.tableName,
+      measureName: opts.measureName,
+    });
+    const list = Array.isArray(res?.measures) ? res.measures : [];
+    const m = res?.found;
+    if (m) {
+      return {
+        spec: {
+          table_name: m.table_name || base.table_name,
+          measure_name: m.name || base.measure_name,
+          expression: m.expression ?? base.expression,
+          description: m.description ?? base.description,
+          format_string: m.format_string ?? "",
+          display_folder: m.display_folder ?? "",
+          is_hidden: Boolean(m.is_hidden),
+        },
+        measures: list,
+      };
+    }
+    return { spec: base, measures: list };
+  } catch {
+    // Fall back to base metadata if schema lookup fails
+  }
+  return { spec: base, measures: [] };
 }
 
 export function deactivate(): void {

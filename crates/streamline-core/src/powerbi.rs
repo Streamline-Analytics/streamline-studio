@@ -1697,11 +1697,46 @@ pub async fn build_e2e_lineage_with_options(
     options: &crate::models::E2eTraceOptions,
 ) -> Result<streamline_dax::models::E2eLineageGraph, String> {
     if options.force_refresh_cache {
+        clear_schema_cache();
         clear_live_report_cache();
         crate::upstream_lineage::clear_upstream_cache();
     }
     // 1. Load Semantic Model schema(s) + shared expressions (single model, ALL models in 1..24 workspaces, PBIP/TMDL, or SQL-only)
     let mut extra_warnings: Vec<String> = Vec::new();
+    let mut auth_expired_hints: Vec<streamline_dax::models::AuthExpiredHint> = Vec::new();
+    let mut seen_auth_expired: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let record_auth_hint = |prof: &ConnectionProfile,
+                            err: &str,
+                            hints: &mut Vec<streamline_dax::models::AuthExpiredHint>,
+                            seen: &mut std::collections::HashSet<String>| {
+        if !crate::dispatcher::is_auth_expired_error(err) {
+            return;
+        }
+        let dedupe_key = if !prof.id.trim().is_empty() {
+            prof.id.clone()
+        } else {
+            prof.name.clone()
+        };
+        if !seen.insert(dedupe_key) {
+            return;
+        }
+        let eng_str = serde_json::to_value(&prof.engine)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| format!("{:?}", prof.engine).to_ascii_lowercase());
+        let auth_str = serde_json::to_value(&prof.auth_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| format!("{:?}", prof.auth_mode).to_ascii_lowercase());
+        hints.push(streamline_dax::models::AuthExpiredHint {
+            conn_id: prof.id.clone(),
+            conn_name: prof.name.clone(),
+            engine: eng_str,
+            auth_mode: auth_str,
+            aws_profile: prof.aws_profile.clone(),
+            message: err.to_string(),
+        });
+    };
     let mut workspace_label: Option<String> = None;
     let (schemas, shared_exprs, auto_report_root) = if let Some(tp) = tmdl_path
         .map(str::trim)
@@ -1758,6 +1793,7 @@ pub async fn build_e2e_lineage_with_options(
                     if warmed_identities.insert(id_key.clone()) {
                         if let Err(e) = resolve_token(p).await {
                             failed_identities.insert(id_key);
+                            record_auth_hint(p, &e, &mut auth_expired_hints, &mut seen_auth_expired);
                             extra_warnings.push(format!(
                                 "Entra SSO sign-in failed for '{}': {}",
                                 p.name, e
@@ -1828,6 +1864,7 @@ pub async fn build_e2e_lineage_with_options(
                         }
                     }
                     Err(e) => {
+                        record_auth_hint(&prof, &e, &mut auth_expired_hints, &mut seen_auth_expired);
                         extra_warnings.push(format!("Skipped workspace '{}': {}", prof.name, e));
                     }
                 }
@@ -1887,26 +1924,26 @@ pub async fn build_e2e_lineage_with_options(
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, p_clone, mdb) in target_models {
                 let sem_clone = sem.clone();
-                let ws_name = p_clone.name.clone();
                 join_set.spawn(async move {
                     let _permit = sem_clone.acquire_owned().await.ok();
                     let res = load_schema(&p_clone, &mdb).await;
-                    (idx, ws_name, mdb, res)
+                    (idx, p_clone, mdb, res)
                 });
             }
             let mut loaded: Vec<(usize, streamline_dax::models::ModelSchema)> = Vec::new();
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok((idx, ws_name, _mdb, Ok(mut sch))) => {
+                    Ok((idx, prof, _mdb, Ok(mut sch))) => {
                         if multi_ws {
-                            sch.database_name = format!("{} / {}", ws_name, sch.database_name);
+                            sch.database_name = format!("{} / {}", prof.name, sch.database_name);
                         }
                         loaded.push((idx, sch));
                     }
-                    Ok((_idx, ws_name, mdb, Err(err))) => {
+                    Ok((_idx, prof, mdb, Err(err))) => {
+                        record_auth_hint(&prof, &err, &mut auth_expired_hints, &mut seen_auth_expired);
                         extra_warnings.push(format!(
                             "Skipped '{}' in '{}': {}",
-                            mdb, ws_name, err
+                            mdb, prof.name, err
                         ));
                     }
                     Err(err) => {
@@ -1985,17 +2022,37 @@ pub async fn build_e2e_lineage_with_options(
         extra_warnings.extend(live_warns);
     }
 
-    // 3. Optionally expand 1..=16 upstream Tier 1 / Tier 2 SQL Workspaces / Lakehouses / Databases
+    // 3. Optionally auto-attach matching saved SQL connections referenced by Semantic Model partitions (v1.1.0),
+    //    then expand 1..=16 upstream Tier 1 / Tier 2 SQL Workspaces / Lakehouses / Databases.
+    let mut effective_sql_sources: Vec<crate::models::SqlLineageSource> = sql_sources.to_vec();
+    let mut auto_attached_sql_sources: Vec<String> = Vec::new();
+    if options.auto_attach_sql && !schemas.is_empty() {
+        let pbi_groups: std::collections::HashSet<String> = pbi_sources
+            .iter()
+            .map(|p| p.profile.group.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let (matched_srcs, matched_labels, attach_warnings) = resolve_matching_sql_sources_for_schemas(
+            &schemas,
+            &shared_exprs,
+            &effective_sql_sources,
+            &pbi_groups,
+        );
+        effective_sql_sources.extend(matched_srcs);
+        auto_attached_sql_sources.extend(matched_labels);
+        extra_warnings.extend(attach_warnings);
+    }
+
     let mut sql_nodes: Vec<streamline_dax::models::ExternalSqlNode> = Vec::new();
     let mut sql_edges: Vec<streamline_dax::models::ExternalSqlEdge> = Vec::new();
     let mut sql_engines_seen: Vec<String> = Vec::new();
     let mut sql_dbs_seen: Vec<String> = Vec::new();
 
-    let capped_sources = &sql_sources[..sql_sources.len().min(16)];
-    if sql_sources.len() > 16 {
+    let capped_sources = &effective_sql_sources[..effective_sql_sources.len().min(16)];
+    if effective_sql_sources.len() > 16 {
         extra_warnings.push(format!(
             "Capped upstream SQL sources to first 16 (requested {}).",
-            sql_sources.len()
+            effective_sql_sources.len()
         ));
     }
     let multi_source = capped_sources.len() > 1;
@@ -2356,6 +2413,7 @@ pub async fn build_e2e_lineage_with_options(
                         failed_sql_identities.insert(skey.clone());
                     }
                 }
+                record_auth_hint(sprof, &err, &mut auth_expired_hints, &mut seen_auth_expired);
                 extra_warnings.push(format!(
                     "SQL lineage expansion on '{}' ({}) failed: {}",
                     sprof.name, db_label, err
@@ -2386,18 +2444,30 @@ pub async fn build_e2e_lineage_with_options(
 
     let mut upstream_nodes: Vec<streamline_dax::models::ExternalUpstreamNode> = Vec::new();
     let mut upstream_edges: Vec<streamline_dax::models::ExternalUpstreamEdge> = Vec::new();
+    let mut external_column_edges: Vec<streamline_dax::models::ExternalColumnLineageEdge> = Vec::new();
+    let mut runtime_lineage_sources: Vec<String> = Vec::new();
+    let mut push_runtime_src = |label: String| {
+        if !label.trim().is_empty() && !runtime_lineage_sources.contains(&label) {
+            runtime_lineage_sources.push(label);
+        }
+    };
 
-    // 4a. Universal Local Repo Folder attach (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)
+    // 4a. Universal Local Repo Folder attach (.ipynb, .py PySpark/DLT, .sql dbt/scripts,
+    //     pipeline-content.json, dbt target/manifest.json, OpenLineage JSON/NDJSON)
     if let Some(rp) = options.repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let rp_owned = rp.to_string();
         match tokio::task::spawn_blocking(move || {
-            streamline_dax::upstream_parser::scan_local_repo_upstream(Path::new(&rp_owned))
+            streamline_dax::upstream_parser::scan_local_repo_upstream_with_runtime(Path::new(&rp_owned))
         })
         .await
         {
-            Ok(Ok((ns, es))) => {
+            Ok(Ok((ns, es, cs, rsrcs))) => {
                 upstream_nodes.extend(ns);
                 upstream_edges.extend(es);
+                external_column_edges.extend(cs);
+                for rs in rsrcs {
+                    push_runtime_src(rs);
+                }
             }
             Ok(Err(e)) => extra_warnings.push(format!("Local repo scan failed: {}", e)),
             Err(e) => extra_warnings.push(format!("Local repo scan task failed: {}", e)),
@@ -2502,7 +2572,41 @@ pub async fn build_e2e_lineage_with_options(
             .await;
             upstream_nodes.extend(ns);
             upstream_edges.extend(es);
+            for w in &ws {
+                record_auth_hint(&src.profile, w, &mut auth_expired_hints, &mut seen_auth_expired);
+            }
             extra_warnings.extend(ws);
+
+            // v1.1.0 Runtime Catalog & Query-History Lineage Merger (Databricks Unity Catalog,
+            // Snowflake ACCOUNT_USAGE.ACCESS_HISTORY, BigQuery Dataplex, Fabric & AWS S3 OpenLineage)
+            // M05: Pass exact SQL table names for THIS source database (not split word fragments or schemas)
+            let mut exact_table_names: Vec<String> = Vec::new();
+            let mut seen_exact_tbls: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for sn in &hint_nodes {
+                let db_ok = sn.database.trim().is_empty()
+                    || db_lbl.trim().is_empty()
+                    || sn.database.eq_ignore_ascii_case(db_lbl);
+                let nm = sn.name.trim();
+                if db_ok && !nm.is_empty() && seen_exact_tbls.insert(nm.to_ascii_lowercase()) {
+                    exact_table_names.push(nm.to_string());
+                }
+            }
+            let rt = crate::upstream_lineage::collect_runtime_catalog_lineage(
+                &src.profile,
+                db_lbl,
+                &exact_table_names,
+            )
+            .await;
+            upstream_nodes.extend(rt.nodes);
+            upstream_edges.extend(rt.edges);
+            external_column_edges.extend(rt.column_edges);
+            for w in &rt.warnings {
+                record_auth_hint(&src.profile, w, &mut auth_expired_hints, &mut seen_auth_expired);
+            }
+            extra_warnings.extend(rt.warnings);
+            for rs in rt.runtime_sources {
+                push_runtime_src(rs);
+            }
         }
         for psrc in pbi_sources.iter().take(16) {
             let (ns, es, ws) = crate::upstream_lineage::collect_upstream_for_profile_with_hints(
@@ -2513,11 +2617,14 @@ pub async fn build_e2e_lineage_with_options(
             .await;
             upstream_nodes.extend(ns);
             upstream_edges.extend(es);
+            for w in &ws {
+                record_auth_hint(&psrc.profile, w, &mut auth_expired_hints, &mut seen_auth_expired);
+            }
             extra_warnings.extend(ws);
         }
     }
 
-    let mut graph = streamline_dax::e2e_lineage::build_e2e_lineage_full(
+    let mut graph = streamline_dax::e2e_lineage::build_e2e_lineage_v2(
         &schemas,
         workspace_label.as_deref(),
         &shared_exprs,
@@ -2526,12 +2633,253 @@ pub async fn build_e2e_lineage_with_options(
         &sql_edges,
         &upstream_nodes,
         &upstream_edges,
+        &external_column_edges,
         sql_engine_out,
         sql_db_out,
         focus_node,
     );
+    graph.auto_attached_sql_sources = auto_attached_sql_sources;
+    graph.runtime_lineage_sources = runtime_lineage_sources;
+    graph.auth_expired_connections = auth_expired_hints;
     graph.warnings.extend(extra_warnings);
     Ok(graph)
+}
+
+/// Match DirectLake / Power Query M server & database references from Semantic Model partitions
+/// against saved SQL / Lakehouse / Warehouse connections (`store::load_connections()`) so
+/// One-Click "Trace From Model" automatically attaches all upstream SQL sources!
+fn parse_host_and_port(raw: &str) -> (String, Option<u16>) {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if stripped.is_empty() {
+        return (String::new(), None);
+    }
+    // Support SQL Server `host,1433` or standard `host:port`
+    if let Some((h, p_str)) = stripped.rsplit_once(',') {
+        if let Ok(p) = p_str.trim().parse::<u16>() {
+            return (h.trim().to_ascii_lowercase(), Some(p));
+        }
+    }
+    if let Some((h, p_str)) = stripped.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(p) = p_str.trim().parse::<u16>() {
+                return (h.trim().to_ascii_lowercase(), Some(p));
+            }
+        }
+    }
+    (stripped.to_ascii_lowercase(), None)
+}
+
+fn resolve_matching_sql_sources_for_schemas(
+    schemas: &[streamline_dax::models::ModelSchema],
+    shared_exprs: &HashMap<String, String>,
+    existing_sql_sources: &[crate::models::SqlLineageSource],
+    pbi_groups: &std::collections::HashSet<String>,
+) -> (Vec<crate::models::SqlLineageSource>, Vec<String>, Vec<String>) {
+    let saved = crate::store::load_connections();
+    resolve_matching_sql_sources_from_profiles(
+        schemas,
+        shared_exprs,
+        existing_sql_sources,
+        pbi_groups,
+        &saved,
+    )
+}
+
+fn resolve_matching_sql_sources_from_profiles(
+    schemas: &[streamline_dax::models::ModelSchema],
+    shared_exprs: &HashMap<String, String>,
+    existing_sql_sources: &[crate::models::SqlLineageSource],
+    pbi_groups: &std::collections::HashSet<String>,
+    saved: &[ConnectionProfile],
+) -> (Vec<crate::models::SqlLineageSource>, Vec<String>, Vec<String>) {
+    if saved.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut already_keys: std::collections::HashSet<(String, String)> = existing_sql_sources
+        .iter()
+        .map(|s| {
+            let db = if !s.database.trim().is_empty() {
+                s.database.trim()
+            } else {
+                s.profile.database.trim()
+            };
+            (s.profile.id.to_ascii_lowercase(), db.to_ascii_lowercase())
+        })
+        .collect();
+
+    let mut refs: Vec<streamline_dax::e2e_lineage::PartitionSourceRef> = Vec::new();
+    for s in schemas {
+        for p in &s.partitions {
+            refs.extend(streamline_dax::e2e_lineage::extract_partition_sources(
+                &p.query_definition,
+                &p.mode,
+                shared_exprs,
+            ));
+        }
+    }
+
+    let engine_matches = |ref_eng: &str, prof_eng: &crate::models::EngineKind| -> bool {
+        match ref_eng {
+            "fabric" => matches!(prof_eng, crate::models::EngineKind::Fabric | crate::models::EngineKind::SqlServer),
+            "sql_server" | "sql" => matches!(prof_eng, crate::models::EngineKind::SqlServer | crate::models::EngineKind::Fabric),
+            "databricks" => matches!(prof_eng, crate::models::EngineKind::Databricks),
+            "snowflake" => matches!(prof_eng, crate::models::EngineKind::Snowflake),
+            "athena" => matches!(prof_eng, crate::models::EngineKind::Athena),
+            "postgres" => matches!(prof_eng, crate::models::EngineKind::Postgres),
+            "bigquery" => matches!(prof_eng, crate::models::EngineKind::Bigquery),
+            "mysql" => matches!(prof_eng, crate::models::EngineKind::Mysql),
+            "clickhouse" => matches!(prof_eng, crate::models::EngineKind::Clickhouse),
+            "trino" => matches!(prof_eng, crate::models::EngineKind::Trino),
+            "duckdb" => matches!(prof_eng, crate::models::EngineKind::Duckdb),
+            "sqlite" => matches!(prof_eng, crate::models::EngineKind::Sqlite),
+            _ => false,
+        }
+    };
+
+    let mut matched_out: Vec<crate::models::SqlLineageSource> = Vec::new();
+    let mut labels_out: Vec<String> = Vec::new();
+    let mut warnings_out: Vec<String> = Vec::new();
+    let mut seen_ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for r in &refs {
+        if matches!(
+            r.engine.as_str(),
+            "power_bi_model" | "dataflow" | "excel" | "csv" | "parquet" | "json" | "xml" | "file"
+                | "folder" | "adls" | "sharepoint" | "odata" | "web_api" | "dataverse"
+                | "salesforce" | "enter_data"
+        ) {
+            continue;
+        }
+        let (r_host, r_port) = parse_host_and_port(&r.host);
+        let r_db = r.database.trim().to_string();
+        let r_db_low = r_db.to_ascii_lowercase();
+
+        // Score every saved non-PowerBI connection; detect ambiguous ties instead of guessing (H04)
+        let mut best_score = i32::MIN;
+        let mut best_candidates: Vec<(&ConnectionProfile, String)> = Vec::new();
+        for c in saved {
+            if c.engine == crate::models::EngineKind::PowerBi {
+                continue;
+            }
+            if !engine_matches(&r.engine, &c.engine) {
+                continue;
+            }
+            let (c_host, c_host_port) = parse_host_and_port(&c.host);
+            let c_port = c_host_port.or_else(|| if c.port > 0 { Some(c.port) } else { None });
+            if let (Some(rp), Some(cp)) = (r_port, c_port) {
+                if rp != cp {
+                    continue;
+                }
+            }
+            let (c_acct, _) = parse_host_and_port(&c.account);
+            let c_proj = c.project_id.trim().to_ascii_lowercase();
+            let c_db_low = c.database.trim().to_ascii_lowercase();
+            let c_grp_low = c.group.trim().to_ascii_lowercase();
+            let same_folder = !c_grp_low.is_empty() && pbi_groups.contains(&c_grp_low);
+
+            let host_matches_boundary = |a: &str, b: &str| -> bool {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && (a == b
+                        || a.starts_with(&format!("{}.", b))
+                        || b.starts_with(&format!("{}.", a)))
+            };
+
+            let c_primary_host = if !c_host.is_empty() {
+                c_host.as_str()
+            } else if !c_acct.is_empty() {
+                c_acct.as_str()
+            } else {
+                c_proj.as_str()
+            };
+
+            let host_matched = !r_host.is_empty()
+                && (host_matches_boundary(&c_host, &r_host)
+                    || host_matches_boundary(&c_acct, &r_host)
+                    || (!c_proj.is_empty() && c_proj == r_host));
+
+            // Hard reject cross-client / different-server collisions when both sides specify a host/account/project
+            if !r_host.is_empty() && !c_primary_host.is_empty() && !host_matched {
+                continue;
+            }
+
+            let mut score = 0i32;
+            if host_matched {
+                score += 100;
+            }
+            if r_port.is_some() && r_port == c_port {
+                score += 20;
+            }
+            if !r_db_low.is_empty() && !c_db_low.is_empty() && c_db_low == r_db_low {
+                score += 60;
+            }
+            if same_folder {
+                score += 40;
+            }
+            // When the M partition reference has no host (e.g. Athena catalog or DirectLake lakehouse name),
+            // require same folder when the PBI workspace belongs to a folder, preventing cross-client leakage.
+            if r_host.is_empty() && !pbi_groups.is_empty() && !same_folder {
+                continue;
+            }
+            if score >= 100 || (r_host.is_empty() && pbi_groups.is_empty() && score >= 60) {
+                let target_db = if !r_db.is_empty() {
+                    r_db.clone()
+                } else {
+                    c.database.clone()
+                };
+                if score > best_score {
+                    best_score = score;
+                    best_candidates.clear();
+                    best_candidates.push((c, target_db));
+                } else if score == best_score {
+                    best_candidates.push((c, target_db));
+                }
+            }
+        }
+
+        if best_candidates.len() > 1 {
+            let names: Vec<String> = best_candidates.iter().map(|(p, _)| p.name.clone()).collect();
+            let amb_key = format!("{}|{}|{}", r_host, r_db_low, names.join(","));
+            if seen_ambiguous.insert(amb_key) {
+                warnings_out.push(format!(
+                    "Auto-Attach SQL skipped ambiguous source '{}{}' — matched multiple saved connections equally ({}). Attach the desired SQL connection explicitly.",
+                    if r_host.is_empty() { r.engine.as_str() } else { r_host.as_str() },
+                    if r_db.is_empty() { String::new() } else { format!("/{}", r_db) },
+                    names.join(", ")
+                ));
+            }
+            continue;
+        }
+
+        if let Some((prof, target_db)) = best_candidates.into_iter().next() {
+            let key = (prof.id.to_ascii_lowercase(), target_db.to_ascii_lowercase());
+            if already_keys.insert(key) {
+                let lbl = if target_db.trim().is_empty() {
+                    prof.name.clone()
+                } else {
+                    format!("{} ({})", prof.name, target_db)
+                };
+                labels_out.push(lbl);
+                matched_out.push(crate::models::SqlLineageSource {
+                    profile: prof.clone(),
+                    database: target_db,
+                });
+                if matched_out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    (matched_out, labels_out, warnings_out)
 }
 
 /// Targeted live Power BI / Fabric Service report discovery for traced semantic models.
@@ -2736,4 +3084,68 @@ async fn discover_live_service_reports(
     }
 
     (reports_out, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_sql_profile(id: &str, name: &str, host: &str, port: u16, db: &str, group: &str) -> ConnectionProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "engine": "sql_server",
+            "host": host,
+            "port": port,
+            "database": db,
+            "group": group,
+            "auth_mode": "entra_sso"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn auto_attach_sql_refuses_ambiguous_tie_and_enforces_port_matching() {
+        let schema = streamline_dax::models::ModelSchema {
+            database_name: "Sales".to_string(),
+            partitions: vec![streamline_dax::models::ModelPartition {
+                id: "p1".to_string(),
+                table_name: "FactSales".to_string(),
+                name: "FactSales".to_string(),
+                mode: "import".to_string(),
+                query_definition: r#"let Source = Sql.Database("db.example.com:1434", "Warehouse"), T = Source{[Schema="dbo",Item="FactSales"]}[Data] in T"#.to_string(),
+                state: "Ready".to_string(),
+            }],
+            ..Default::default()
+        };
+        let groups = std::collections::HashSet::from(["client a".to_string()]);
+        // Port mismatch must be rejected
+        let wrong_port = make_sql_profile("p1", "WrongPort", "db.example.com", 1433, "Warehouse", "Client A");
+        let (matched, _, warns) = resolve_matching_sql_sources_from_profiles(
+            &[schema.clone()],
+            &HashMap::new(),
+            &[],
+            &groups,
+            &[wrong_port],
+        );
+        assert!(matched.is_empty(), "Port mismatch must not auto-attach: {:?}", matched);
+        assert!(warns.is_empty());
+
+        // Ambiguous equal-score tie must NOT arbitrarily pick index 0; it must emit a warning
+        let c1 = make_sql_profile("p2", "Prod SQL (Svc 1)", "db.example.com", 1434, "Warehouse", "Client A");
+        let c2 = make_sql_profile("p3", "Prod SQL (Svc 2)", "db.example.com", 1434, "Warehouse", "Client A");
+        let (matched2, _, warns2) = resolve_matching_sql_sources_from_profiles(
+            &[schema],
+            &HashMap::new(),
+            &[],
+            &groups,
+            &[c1, c2],
+        );
+        assert!(matched2.is_empty(), "Ambiguous tie must refuse arbitrary auto-attach");
+        assert!(
+            warns2.iter().any(|w| w.contains("ambiguous") && w.contains("Prod SQL (Svc 1)") && w.contains("Prod SQL (Svc 2)")),
+            "Expected ambiguity warning listing candidates, got: {:?}",
+            warns2
+        );
+    }
 }

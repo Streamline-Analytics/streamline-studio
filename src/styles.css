@@ -129,22 +129,29 @@ html, body, #root {
 }
 
 .dax-ribbon {
-  height: 34px;
+  min-height: 36px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  gap: 6px;
-  overflow-x: auto;
-  overflow-y: hidden;
+  flex-wrap: wrap;
+  padding: 5px 12px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.dax-ribbon .badge {
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
 .dax-ribbon .btn {
   height: 24px;
-  font-size: 11.5px;
-  padding: 0 8px;
+  font-size: 11px;
+  padding: 0 7px;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .brand {

@@ -7,6 +7,7 @@ use crate::models::{
     ActiveSessionItem, ColumnDef, ColumnItem, ConnectionProfile, ObjectItem, PlanOperator,
     QueryMessage, QueryResultPayload, ResultSetGrid,
 };
+use futures_util::StreamExt;
 use mysql_async::{prelude::*, OptsBuilder, Pool, Row, SslOpts, Value as MyVal};
 use serde_json::Value;
 use std::time::Instant;
@@ -445,18 +446,34 @@ pub async fn execute_query(
         })
         .unwrap_or_default();
 
+    // H16: Stream rows stopping immediately after `max_rows` (+ 1 probe row) or 32 MB instead of buffering all rows
+    const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
     let mut out_rows = Vec::new();
     let mut total: usize = 0;
-    let raw_rows: Vec<Row> = result
-        .collect()
+    let mut truncated = false;
+    let mut buffered_bytes: usize = 0;
+    if let Some(mut stream) = result
+        .stream::<Row>()
         .await
-        .map_err(|e| format!("MySQL row fetch failed: {}", e))?;
-    for row in raw_rows {
-        total += 1;
-        if out_rows.len() < max_rows {
-            out_rows.push(row.unwrap().into_iter().map(myval_to_string).collect());
+        .map_err(|e| format!("MySQL row stream failed: {}", e))?
+    {
+        while let Some(row_res) = stream.next().await {
+            let row = row_res.map_err(|e| format!("MySQL row fetch failed: {}", e))?;
+            total += 1;
+            if out_rows.len() >= max_rows || buffered_bytes >= MAX_RESULT_BYTES {
+                truncated = true;
+                break;
+            }
+            let vals: Vec<Option<String>> = row.unwrap().into_iter().map(myval_to_string).collect();
+            for v in &vals {
+                if let Some(ref s) = v {
+                    buffered_bytes = buffered_bytes.saturating_add(s.len());
+                }
+            }
+            out_rows.push(vals);
         }
     }
+    drop(result);
     let affected = conn.affected_rows();
     let _ = pool.disconnect().await;
     let elapsed = start.elapsed().as_millis() as u64;
@@ -466,7 +483,7 @@ pub async fn execute_query(
     } else {
         vec![ResultSetGrid {
             columns: cols,
-            truncated: total > out_rows.len(),
+            truncated: truncated || total > out_rows.len(),
             total_rows_read: total,
             rows: out_rows,
         }]

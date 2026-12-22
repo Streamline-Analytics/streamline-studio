@@ -2,7 +2,8 @@
 //! `streamline` CLI, `streamline mcp`, and the VS Code / Cursor extension sidecar.
 
 use crate::models::{
-    ActiveSessionItem, ColumnItem, ConnectionProfile, EngineKind, ObjectItem, QueryResultPayload,
+    ActiveSessionItem, AuthMode, ColumnItem, ConnectionProfile, EngineKind, ObjectItem,
+    QueryResultPayload,
 };
 use crate::{
     athena, bigquery, clickhouse, databricks, duckdb_engine, mssql, mysql, postgres, powerbi,
@@ -301,5 +302,199 @@ pub async fn kill_session(
         EngineKind::Trino => trino::kill_session(&p, &sid).await,
         EngineKind::Sqlite => Err("Embedded SQLite sessions cannot be killed remotely.".to_string()),
         EngineKind::PowerBi => powerbi::kill_session(&p, database, &sid).await,
+    }
+}
+
+/// Detect whether an error string indicates an expired/missing SSO token or 401 auth failure
+/// so UI surfaces can offer an inline one-click `Sign In & Retry` action.
+pub fn is_auth_expired_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("sso token")
+        || low.contains("sso session")
+        || low.contains("aws sso login")
+        || low.contains("token expired")
+        || low.contains("expired token")
+        || low.contains("expiredtoken")
+        || low.contains("token has expired")
+        || low.contains("has been expired")
+        || low.contains("requestexpired")
+        || low.contains("missing or expired")
+        || low.contains("unauthorized")
+        || low.contains("http 401")
+        || low.contains("401 unauthorized")
+        || low.contains("invalid_grant")
+        || low.contains("invalid_token")
+        || low.contains("interaction_required")
+        || low.contains("login_required")
+        || low.contains("aadsts")
+        || low.contains("re-authenticate")
+        || low.contains("sign-in was cancelled")
+        || low.contains("sign in again")
+        || low.contains("session expired")
+        || low.contains("390114") // Snowflake session token expired
+}
+
+/// Unified one-click interactive re-authentication for any SSO / CLI-backed connection profile.
+/// Works identically from Desktop (Tauri), VS Code / Cursor (RPC), and CLI.
+pub async fn reauthenticate_connection(profile: &ConnectionProfile) -> Result<String, String> {
+    match profile.auth_mode {
+        AuthMode::AwsProfile => {
+            let prof_name = if !profile.aws_profile.trim().is_empty() {
+                profile.aws_profile.trim().to_string()
+            } else {
+                "default".to_string()
+            };
+            if prof_name.is_empty()
+                || prof_name.len() > 128
+                || prof_name.starts_with('-')
+                || !prof_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(format!("Invalid AWS profile name '{}'.", prof_name));
+            }
+            tokio::task::spawn_blocking(move || {
+                let candidates = crate::platform::cli_candidates("aws");
+                let mut last_err = String::new();
+                for bin in &candidates {
+                    match crate::platform::run_cli_output(
+                        bin,
+                        &["sso", "login", "--profile", &prof_name],
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            crate::upstream_lineage::clear_upstream_cache();
+                            return Ok(format!("AWS SSO login succeeded for profile '{}'!", prof_name));
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            last_err = if !stderr.is_empty() { stderr } else { stdout };
+                            break;
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                Err(format!(
+                    "AWS SSO login failed for profile '{}': {}",
+                    prof_name, last_err
+                ))
+            })
+            .await
+            .map_err(|e| format!("AWS SSO task failed: {}", e))?
+        }
+        AuthMode::AwsSso => {
+            let pid = profile.id.clone();
+            let start_url = profile.aws_sso_start_url.clone();
+            let sso_region = if !profile.aws_sso_region.trim().is_empty() {
+                profile.aws_sso_region.clone()
+            } else {
+                profile.aws_region.clone()
+            };
+            let acct = profile.aws_sso_account_id.clone();
+            let role = profile.aws_sso_role_name.clone();
+            let name = profile.name.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::aws_sso::clear_cached_credentials(&pid);
+                if !pid.trim().is_empty() {
+                    crate::store::delete_secret_field(&pid, crate::aws_sso::TAG_AWS_SSO_TOKEN);
+                }
+                crate::aws_sso::interactive_sign_in(&pid, &start_url, &sso_region, &acct, &role)?;
+                crate::upstream_lineage::clear_upstream_cache();
+                Ok(format!("AWS IAM Identity Center sign-in succeeded for '{}'!", name))
+            })
+            .await
+            .map_err(|e| format!("AWS SSO sign-in task failed: {}", e))?
+        }
+        AuthMode::EntraSso => {
+            let (scope, tag) = match profile.engine {
+                EngineKind::PowerBi => (crate::entra_sso::SCOPE_POWERBI, crate::entra_sso::TAG_POWERBI),
+                EngineKind::Databricks => (crate::entra_sso::SCOPE_DATABRICKS, crate::entra_sso::TAG_DATABRICKS),
+                _ => (crate::entra_sso::SCOPE_SQL, crate::entra_sso::TAG_SQL),
+            };
+            crate::entra_sso::clear_tokens_and_keychain_for_group(
+                &profile.id,
+                &profile.group,
+                &profile.tenant_id,
+                &profile.username,
+                tag,
+            );
+            if matches!(profile.engine, EngineKind::PowerBi | EngineKind::Fabric) {
+                crate::entra_sso::clear_tokens_and_keychain_for_group(
+                    &profile.id,
+                    &profile.group,
+                    &profile.tenant_id,
+                    &profile.username,
+                    crate::entra_sso::TAG_FABRIC,
+                );
+                crate::powerbi::clear_powerbi_az_token_cache();
+                crate::powerbi::clear_schema_cache();
+                crate::powerbi::clear_live_report_cache();
+            }
+            crate::upstream_lineage::clear_upstream_cache();
+            let _ = crate::entra_sso::interactive_sign_in_for_group(
+                &profile.id,
+                &profile.group,
+                &profile.tenant_id,
+                &profile.username,
+                scope,
+                tag,
+                true,
+            )
+            .await?;
+            Ok(format!("Microsoft Entra ID sign-in succeeded for '{}'!", profile.name))
+        }
+        AuthMode::AzureCli => {
+            crate::powerbi::clear_powerbi_az_token_cache();
+            crate::powerbi::clear_schema_cache();
+            crate::powerbi::clear_live_report_cache();
+            crate::upstream_lineage::clear_upstream_cache();
+            let name = profile.name.clone();
+            tokio::task::spawn_blocking(move || {
+                let candidates = crate::platform::cli_candidates("az");
+                let mut last_err = String::new();
+                for bin in &candidates {
+                    match crate::platform::run_cli_output(bin, &["login"]) {
+                        Ok(out) if out.status.success() => {
+                            return Ok(format!("Azure CLI sign-in succeeded for '{}'!", name));
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            last_err = if !stderr.is_empty() { stderr } else { stdout };
+                            break;
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                Err(format!("Azure CLI login failed for '{}': {}", name, last_err))
+            })
+            .await
+            .map_err(|e| format!("Azure CLI login task failed: {}", e))?
+        }
+        AuthMode::GoogleSso => {
+            let pid = profile.id.clone();
+            let cid = profile.google_client_id.clone();
+            let csec = profile.google_client_secret.clone();
+            let name = profile.name.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::google_sso::clear_cached_token(&pid);
+                crate::store::delete_secret_field(&pid, "google_refresh_token");
+                crate::google_sso::interactive_google_sso_login(&pid, &cid, &csec)?;
+                crate::upstream_lineage::clear_upstream_cache();
+                Ok(format!("Google Cloud SSO sign-in succeeded for '{}'!", name))
+            })
+            .await
+            .map_err(|e| format!("Google SSO sign-in task failed: {}", e))?
+        }
+        AuthMode::ExternalBrowser if profile.engine == EngineKind::Snowflake => {
+            crate::snowflake::clear_session_cache(&profile.id);
+            crate::snowflake::test_connection(profile).await?;
+            crate::upstream_lineage::clear_upstream_cache();
+            Ok(format!("Snowflake External Browser SSO sign-in succeeded for '{}'!", profile.name))
+        }
+        _ => {
+            // Fallback: test connection directly (e.g. Databricks OAuth CLI / gcloud CLI / token refresh)
+            test_connection(profile).await
+        }
     }
 }

@@ -197,7 +197,7 @@ pub struct ModelCalculationItem {
     pub format_string_expression: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelSchema {
     pub database_name: String,
     pub tables: Vec<ModelTable>,
@@ -1003,6 +1003,54 @@ pub struct E2eLineageEdge {
     pub label: String,
 }
 
+/// Column-to-column lineage edge across SQL tables, SQL views, Semantic Model tables,
+/// DAX measures, and Report visuals (v1.1.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnLineageEdge {
+    pub from_node_id: String,
+    pub from_column: String,
+    pub to_node_id: String,
+    pub to_column: String,
+    /// "direct" | "rename" | "expression" | "measure_ref" | "visual_binding" | "runtime"
+    #[serde(default)]
+    pub transform: String,
+    /// "runtime" | "exact" | "inferred"
+    #[serde(default)]
+    pub confidence: String,
+}
+
+/// Raw external column-to-column lineage edge emitted by runtime catalog collectors
+/// (Databricks `system.access.column_lineage`, Snowflake `ACCESS_HISTORY`, OpenLineage `columnLineage`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternalColumnLineageEdge {
+    #[serde(default)]
+    pub source_db: String,
+    #[serde(default)]
+    pub source_schema: String,
+    pub source_table: String,
+    pub source_column: String,
+    #[serde(default)]
+    pub target_db: String,
+    #[serde(default)]
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+    #[serde(default)]
+    pub transform: String,
+}
+
+/// Structured expired/missing SSO connection hint so UI surfaces can offer one-click `Sign In & Retry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthExpiredHint {
+    pub conn_id: String,
+    pub conn_name: String,
+    pub engine: String,
+    pub auth_mode: String,
+    #[serde(default)]
+    pub aws_profile: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct E2eLineageGraph {
     pub title: String,
@@ -1026,6 +1074,18 @@ pub struct E2eLineageGraph {
     /// Unused Measures & Orphan Columns Audit across all traced models + reports (v0.9.0)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unused_audit: Option<UnusedModelAudit>,
+    /// Column-level end-to-end lineage edges across SQL, Semantic Models, DAX, and Reports (v1.1.0)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_lineage: Vec<ColumnLineageEdge>,
+    /// Labels of saved SQL sources auto-attached from Semantic Model partitions (v1.1.0)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_attached_sql_sources: Vec<String>,
+    /// Runtime catalog lineage sources that contributed verified edges (v1.1.0)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_lineage_sources: Vec<String>,
+    /// Expired/missing SSO connections detected during trace for inline one-click Sign In & Retry (v1.1.0)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_expired_connections: Vec<AuthExpiredHint>,
 }
 
 // ---------------- v1.0.0: Cross-Platform TMDL & Live XMLA Authoring Lite ----------------
@@ -1045,6 +1105,10 @@ pub struct MeasureEditSpec {
     pub display_folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_hidden: Option<bool>,
+    /// Optional optimistic-concurrency fingerprint from `MeasureEditPreview.base_revision`.
+    /// When provided, Apply rejects the edit if the underlying TMDL file or live measure changed since preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,6 +1122,8 @@ pub struct MeasureEditPreview {
     pub unified_diff: String,
     #[serde(default)]
     pub tmsl_payload: String,
+    #[serde(default)]
+    pub base_revision: String,
     pub bpa_before_score: u8,
     pub bpa_after_score: u8,
     pub bpa_new_findings: Vec<BpaFinding>,

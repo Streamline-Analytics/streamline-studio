@@ -718,7 +718,11 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
   .node-card.selected {{ border: 2px solid var(--accent); background: #eff6ff; }}
   .node-card.upstream {{ border-color: var(--green); background: #f0fdf4; }}
   .node-card.downstream {{ border-color: var(--red); background: #fef2f2; }}
+  .node-card.col-hit {{ border: 2px solid #0891b2; background: #ecfeff; }}
   .node-card.dim {{ opacity: 0.22; }}
+  .badge.col-btn {{ cursor: pointer; border: 1px solid #cbd5e1; }}
+  .badge.col-btn:hover {{ border-color: #0891b2; background: #cffafe; color: #155e75; }}
+  .badge.col-active {{ background: #0891b2; color: #fff; border-color: #0891b2; }}
   .node-title {{ font-size: 12.5px; font-weight: 600; word-break: break-word; }}
   .node-sub {{ font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-word; }}
   .badges {{ display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }}
@@ -803,8 +807,51 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
   }});
 
   let selectedId = data.focus_node || null;
+  let colSpot = null; // {{ nodeId, col }}
   let search = '';
   const collapsed = new Set();
+  const colEdges = data.column_lineage || [];
+  const colInAdj = new Map(), colOutAdj = new Map();
+  colEdges.forEach((ce, i) => {{
+    const fk = ce.from_node_id + '::' + ce.from_column.toLowerCase();
+    const tk = ce.to_node_id + '::' + ce.to_column.toLowerCase();
+    if (!colOutAdj.has(fk)) colOutAdj.set(fk, []);
+    colOutAdj.get(fk).push({{ ce, i }});
+    if (!colInAdj.has(tk)) colInAdj.set(tk, []);
+    colInAdj.get(tk).push({{ ce, i }});
+  }});
+
+  function computeColSpotlight(cs) {{
+    if (!cs) return null;
+    const seedKey = cs.nodeId + '::' + cs.col.toLowerCase();
+    const touchedNodes = new Set([cs.nodeId]);
+    const matchedCols = new Map([[cs.nodeId, new Set([cs.col])]]);
+    const matchedEdges = [];
+    const seenE = new Set();
+    const qUp = [seedKey], qDown = [seedKey];
+    const seenUp = new Set([seedKey]), seenDown = new Set([seedKey]);
+    for (let h = 0; h < qUp.length; h++) {{
+      for (const {{ ce, i }} of (colInAdj.get(qUp[h]) || [])) {{
+        if (!seenE.has(i)) {{ seenE.add(i); matchedEdges.push(ce); }}
+        touchedNodes.add(ce.from_node_id);
+        if (!matchedCols.has(ce.from_node_id)) matchedCols.set(ce.from_node_id, new Set());
+        matchedCols.get(ce.from_node_id).add(ce.from_column);
+        const k = ce.from_node_id + '::' + ce.from_column.toLowerCase();
+        if (!seenUp.has(k)) {{ seenUp.add(k); qUp.push(k); }}
+      }}
+    }}
+    for (let h = 0; h < qDown.length; h++) {{
+      for (const {{ ce, i }} of (colOutAdj.get(qDown[h]) || [])) {{
+        if (!seenE.has(i)) {{ seenE.add(i); matchedEdges.push(ce); }}
+        touchedNodes.add(ce.to_node_id);
+        if (!matchedCols.has(ce.to_node_id)) matchedCols.set(ce.to_node_id, new Set());
+        matchedCols.get(ce.to_node_id).add(ce.to_column);
+        const k = ce.to_node_id + '::' + ce.to_column.toLowerCase();
+        if (!seenDown.has(k)) {{ seenDown.add(k); qDown.push(k); }}
+      }}
+    }}
+    return {{ seed: cs, touchedNodes, matchedCols, matchedEdges }};
+  }}
 
   function computeSpotlight(focusId) {{
     if (!focusId || !nodeById.has(focusId)) return null;
@@ -961,6 +1008,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
 
   function render() {{
     const spot = computeSpotlight(selectedId);
+    const cspot = computeColSpotlight(colSpot);
     const stagesEl = document.getElementById('stages');
     stagesEl.textContent = '';
     const qLow = search.trim().toLowerCase();
@@ -975,7 +1023,10 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
       if (!collapsed.has(key)) {{
         list.forEach(n => {{
           let cls = 'node-card';
-          if (spot) {{
+          if (cspot) {{
+            if (cspot.touchedNodes.has(n.id)) cls += ' col-hit';
+            else cls += ' dim';
+          }} else if (spot) {{
             if (n.id === spot.focusId) cls += ' selected';
             else if (spot.up.has(n.id)) cls += ' upstream';
             else if (spot.down.has(n.id)) cls += ' downstream';
@@ -985,6 +1036,11 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
           card.appendChild(el('div', 'node-title', n.label));
           card.appendChild(el('div', 'node-sub', n.subtitle));
           const badges = el('div', 'badges');
+          if (cspot && cspot.matchedCols.has(n.id)) {{
+            Array.from(cspot.matchedCols.get(n.id)).slice(0, 3).forEach(cn => {{
+              badges.appendChild(el('span', 'badge col-active', cn));
+            }});
+          }}
           if (n.page_visibility) {{
             const bCls = n.page_visibility === 'Visible' ? 'vis' : n.page_visibility === 'Tooltip' ? 'tip' : n.page_visibility === 'Drillthrough' ? 'dt' : 'hid';
             badges.appendChild(el('span', 'badge ' + bCls, n.page_visibility));
@@ -992,7 +1048,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
           if (n.stage === 'report_visual' && n.is_hidden) badges.appendChild(el('span', 'badge hid', 'Hidden'));
           (n.binding_roles || []).forEach(r => badges.appendChild(el('span', 'badge', r)));
           if (badges.childNodes.length) card.appendChild(badges);
-          card.onclick = () => {{ selectedId = selectedId === n.id ? null : n.id; render(); }};
+          card.onclick = () => {{ colSpot = null; selectedId = selectedId === n.id ? null : n.id; render(); }};
           col.appendChild(card);
         }});
       }}
@@ -1000,28 +1056,60 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     }});
 
     const status = document.getElementById('statusTxt');
-    status.textContent = spot
-      ? 'Spotlight: ' + nodeById.get(spot.focusId).label + ' (' + spot.up.size + ' upstream, ' + spot.down.size + ' downstream)'
-      : 'Showing ' + nodes.length + ' objects across ' + (data.report_pages || []).length + ' report page(s).';
+    const rtNote = (data.runtime_lineage_sources && data.runtime_lineage_sources.length)
+      ? ' · Runtime Catalog: ' + data.runtime_lineage_sources.join(', ')
+      : '';
+    status.textContent = cspot
+      ? 'Column Spotlight: ' + (nodeById.get(cspot.seed.nodeId)?.label || '') + '[' + cspot.seed.col + '] (' + cspot.matchedEdges.length + ' link(s))' + rtNote
+      : spot
+      ? 'Spotlight: ' + nodeById.get(spot.focusId).label + ' (' + spot.up.size + ' upstream, ' + spot.down.size + ' downstream)' + rtNote
+      : 'Showing ' + nodes.length + ' objects across ' + (data.report_pages || []).length + ' report page(s).' + rtNote;
 
-    renderInspector(spot);
+    renderInspector(spot, cspot);
   }}
 
-  function renderInspector(spot) {{
+  function renderInspector(spot, cspot) {{
     const ins = document.getElementById('inspector');
     ins.textContent = '';
     const n = selectedId ? nodeById.get(selectedId) : null;
     if (!n) {{
       ins.appendChild(el('h3', '', 'Object Inspector'));
-      ins.appendChild(el('div', 'meta', 'Click any object to spotlight its end-to-end blast radius and inspect its DAX/SQL/Notebook code & Report Page Wireframe.'));
+      ins.appendChild(el('div', 'meta', 'Click any object to spotlight its end-to-end blast radius and inspect its DAX/SQL/Notebook code, Column Lineage & Report Page Wireframe.'));
       return;
     }}
     ins.appendChild(el('h3', '', n.label));
     ins.appendChild(el('div', 'meta', n.subtitle));
     if (n.description) ins.appendChild(el('p', 'meta', n.description));
+    if (cspot && cspot.matchedEdges.length) {{
+      ins.appendChild(el('div', 'meta', 'Column Lineage Path (' + cspot.matchedEdges.length + '):'));
+      const pathBox = el('pre', '', cspot.matchedEdges.map(ce =>
+        (nodeById.get(ce.from_node_id)?.label || ce.from_node_id) + '[' + ce.from_column + '] -> ' +
+        (nodeById.get(ce.to_node_id)?.label || ce.to_node_id) + '[' + ce.to_column + '] (' + (ce.transform || 'direct') + ')'
+      ).join('\n'));
+      ins.appendChild(pathBox);
+    }}
     if (n.metadata && n.metadata.length) {{
       const ul = el('div', 'badges');
-      n.metadata.slice(0, 12).forEach(m => ul.appendChild(el('span', 'badge', m)));
+      const isColStage = n.stage === 'sql_table' || n.stage === 'sql_view' || n.stage === 'pbi_table';
+      const nonColPrefixes = ['mode:', 'external database:', 'source:', 'materialized', 'verified via', 'workspace:', 'catalog:', 'schema:', 'model:', 'table:', 'folder:', 'report:', 'visibility:', 'canvas:', 'page id:', 'visual type:', 'page:', 'position:', 'measures:', 'columns:', 'roles:'];
+      n.metadata.slice(0, 24).forEach(m => {{
+        const mLow = String(m || '').trim().toLowerCase();
+        const isMetaHeader = nonColPrefixes.some(p => mLow.startsWith(p));
+        const beforeDesc = String(m || '').replace(/^(PK|FK)\s+/, '').split(' — ')[0].trim();
+        const openP = beforeDesc.endsWith(')') ? beforeDesc.lastIndexOf(' (') : -1;
+        const rawClean = isMetaHeader ? '' : (openP > 0 ? beforeDesc.slice(0, openP).trim() : beforeDesc);
+        const cleanCol = rawClean.includes(':') ? '' : rawClean;
+        const isActiveCol = cspot && cleanCol && cspot.seed.nodeId === n.id && cspot.seed.col.toLowerCase() === cleanCol.toLowerCase();
+        const b = el('span', 'badge' + (isColStage && cleanCol ? ' col-btn' : '') + (isActiveCol ? ' col-active' : ''), m);
+        if (isColStage && cleanCol) {{
+          b.title = 'Click to spotlight column lineage end-to-end';
+          b.onclick = () => {{
+            colSpot = isActiveCol ? null : {{ nodeId: n.id, col: cleanCol }};
+            render();
+          }};
+        }}
+        ul.appendChild(b);
+      }});
       ins.appendChild(ul);
     }}
     if (n.detail_code) {{
@@ -1086,7 +1174,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
   }}
 
   document.getElementById('q').addEventListener('input', e => {{ search = e.target.value; render(); }});
-  document.getElementById('clearBtn').addEventListener('click', () => {{ selectedId = null; render(); }});
+  document.getElementById('clearBtn').addEventListener('click', () => {{ selectedId = null; colSpot = null; render(); }});
   document.getElementById('copyMermaidBtn').addEventListener('click', () => {{
     if (navigator.clipboard) navigator.clipboard.writeText(data.mermaid || '');
   }});

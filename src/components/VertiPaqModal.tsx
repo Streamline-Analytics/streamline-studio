@@ -1,8 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Camera, Copy, Download, FileSpreadsheet, FolderOpen, GitCompare, History, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Camera, Copy, Download, FileSpreadsheet, FolderOpen, GitCompare, Globe, History, Info, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, ModelDriftDiff, ModelDriftSnapshot, VertiPaqReport, VpaxDiffReport } from "../types";
+import {
+  formatTimestamp,
+  getLocalTimeZoneShort,
+  getStoredTimeDisplayMode,
+  setStoredTimeDisplayMode,
+  TimeDisplayMode,
+} from "../utils/dateTime";
 
 interface Props {
   profile?: ConnectionProfile | null;
@@ -36,6 +43,13 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
   const [snapAfterId, setSnapAfterId] = useState<string>("");
   const [driftDiff, setDriftDiff] = useState<ModelDriftDiff | null>(null);
   const [snapBusy, setSnapBusy] = useState(false);
+  const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
+  const localTzShort = getLocalTimeZoneShort();
+  const toggleTimeMode = () => {
+    const next: TimeDisplayMode = timeMode === "local" ? "utc" : "local";
+    setTimeMode(next);
+    setStoredTimeDisplayMode(next);
+  };
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -472,7 +486,14 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
               <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
                 {importedFile ? (
                   <>
-                    Offline archive: <strong>{importedFile.split(/[\\/]/).pop()}</strong> · Collected {report.summary.collected_at_utc || "from .vpax"}
+                    Offline archive: <strong>{importedFile.split(/[\\/]/).pop()}</strong> · Collected{" "}
+                    {report.summary.collected_at_utc ? (
+                      <span title={formatTimestamp(report.summary.collected_at_utc, timeMode).tooltip}>
+                        {formatTimestamp(report.summary.collected_at_utc, timeMode).display}
+                      </span>
+                    ) : (
+                      "from .vpax"
+                    )}
                   </>
                 ) : (
                   <>
@@ -1117,7 +1138,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                       <option value="">Baseline Snapshot...</option>
                       {snapshots.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.captured_at_utc.slice(0, 19).replace("T", " ")} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
+                          {formatTimestamp(s.captured_at_utc, timeMode).display} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
                         </option>
                       ))}
                     </select>
@@ -1131,7 +1152,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                       <option value="">Target Snapshot...</option>
                       {snapshots.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.captured_at_utc.slice(0, 19).replace("T", " ")} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
+                          {formatTimestamp(s.captured_at_utc, timeMode).display} · {fmtMb(s.total_size_bytes)} (BPA {s.bpa_health_score ?? "—"})
                         </option>
                       ))}
                     </select>
@@ -1141,6 +1162,13 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                       onClick={() => void handleDiffSnapshots()}
                     >
                       <GitCompare size={12} /> Compare Drift
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={toggleTimeMode}
+                      title={`Switch between PC local time (${localTzShort}) and UTC`}
+                    >
+                      <Globe size={12} /> {timeMode === "local" ? `Local (${localTzShort})` : "UTC"}
                     </button>
                   </div>
 
@@ -1240,7 +1268,7 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                     <table className="data-grid" style={{ width: "100%" }}>
                       <thead>
                         <tr>
-                          <th>Captured (UTC)</th>
+                          <th>Captured ({timeMode === "local" ? localTzShort : "UTC"})</th>
                           <th>Model</th>
                           <th>Size</th>
                           <th>Tables / Cols / Measures</th>
@@ -1248,15 +1276,20 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
                         </tr>
                       </thead>
                       <tbody>
-                        {snapshots.map((s) => (
-                          <tr key={s.id}>
-                            <td style={{ fontFamily: "var(--font-mono)" }}>{s.captured_at_utc.slice(0, 19).replace("T", " ")}</td>
-                            <td>{s.model_name}</td>
-                            <td>{fmtMb(s.total_size_bytes)}</td>
-                            <td>{s.table_count} / {s.column_count} / {s.measure_count}</td>
-                            <td>{s.bpa_health_score !== null ? `${s.bpa_health_score}/100` : "—"}</td>
-                          </tr>
-                        ))}
+                        {snapshots.map((s) => {
+                          const ts = formatTimestamp(s.captured_at_utc, timeMode);
+                          return (
+                            <tr key={s.id}>
+                              <td style={{ fontFamily: "var(--font-mono)", whiteSpace: "nowrap" }} title={ts.tooltip}>
+                                {ts.display}
+                              </td>
+                              <td>{s.model_name}</td>
+                              <td>{fmtMb(s.total_size_bytes)}</td>
+                              <td>{s.table_count} / {s.column_count} / {s.measure_count}</td>
+                              <td>{s.bpa_health_score !== null ? `${s.bpa_health_score}/100` : "—"}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   )}

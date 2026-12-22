@@ -865,10 +865,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let p = hydrate_profile_for_save(raw_p, clear_secrets);
-            if clear_secrets && !p.id.trim().is_empty() {
-                store::delete_secrets(&p.id);
-            }
-            let conns = store::upsert_connection(p)?;
+            let conns = store::upsert_connection_with_options(p, clear_secrets)?;
             let scrubbed: Vec<ConnectionProfile> =
                 conns.into_iter().map(scrub_profile_secrets).collect();
             serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
@@ -1045,6 +1042,30 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             req.target.profile = resolve_authoritative_profile(req.target.profile)?;
             let rep = power_tools::compare_tables(&req).await?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "get_explorer_order" => {
+            serde_json::to_value(store::load_explorer_order()).map_err(|e| e.to_string())
+        }
+        "save_explorer_order" => {
+            let order: streamline_core::models::ExplorerOrder = serde_json::from_value(
+                params.get("order").cloned().ok_or("missing order")?,
+            )
+            .map_err(|e| e.to_string())?;
+            store::save_explorer_order(&order)?;
+            Ok(json!({ "ok": true }))
+        }
+        "rename_connection_group" => {
+            let old_group = params.get("oldGroup").and_then(|v| v.as_str()).unwrap_or("");
+            let new_group = params.get("newGroup").and_then(|v| v.as_str()).unwrap_or("");
+            let (conns, order) = store::rename_connection_group(old_group, new_group)?;
+            let scrubbed: Vec<ConnectionProfile> =
+                conns.into_iter().map(scrub_profile_secrets).collect();
+            Ok(json!({ "connections": scrubbed, "order": order }))
+        }
+        "reauthenticate_connection" => {
+            let p = hydrate_rpc_profile(params)?;
+            let msg = dispatcher::reauthenticate_connection(&p).await?;
+            Ok(Value::String(msg))
         }
         "get_snippets" => {
             serde_json::to_value(store::load_snippets()).map_err(|e| e.to_string())

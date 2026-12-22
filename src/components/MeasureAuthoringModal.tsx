@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -68,9 +68,16 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
   const [isHidden, setIsHidden] = useState<boolean>(false);
 
   const [preview, setPreview] = useState<MeasureEditPreview | null>(null);
+  const previewReqSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const invalidatePreview = () => {
+    previewReqSeqRef.current += 1;
+    setPreview(null);
+    setBusy(false);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -153,7 +160,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     setFormatString(m.format_string || "");
     setDisplayFolder(m.display_folder || "");
     setIsHidden(!!m.is_hidden);
-    setPreview(null);
+    invalidatePreview();
     setError(null);
   };
 
@@ -167,7 +174,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
       if (typeof picked === "string" && picked.trim()) {
         setTmdlPath(picked.trim());
         setTargetKind("tmdl");
-        setPreview(null);
+        invalidatePreview();
       }
     } catch (e) {
       onToast(`Folder dialog failed: ${String(e)}`);
@@ -179,12 +186,13 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     try {
       const formatted = await invoke<string>("dax_format", { query: expression });
       setExpression(formatted);
+      invalidatePreview();
     } catch (e) {
       onToast(`Format failed: ${String(e)}`);
     }
   };
 
-  const buildSpec = (): MeasureEditSpec => ({
+  const buildSpec = (expectedRevision?: string | null): MeasureEditSpec => ({
     table_name: tableName.trim(),
     measure_name: measureName.trim(),
     new_name: newName.trim() ? newName.trim() : null,
@@ -193,27 +201,32 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     format_string: formatString,
     display_folder: displayFolder,
     is_hidden: isHidden,
+    expected_revision: expectedRevision ?? null,
   });
 
   const handlePreview = async () => {
     setError(null);
     setBusy(true);
+    const reqSeq = ++previewReqSeqRef.current;
     try {
       const res = await invoke<MeasureEditPreview>("dax_preview_measure_edit", {
         profile: targetKind === "xmla" ? profile : null,
         database: targetKind === "xmla" ? database || profile?.database || "" : null,
         tmdlPath: targetKind === "tmdl" ? tmdlPath.trim() : null,
-        spec: buildSpec(),
+        spec: buildSpec(null),
       });
+      if (previewReqSeqRef.current !== reqSeq) return;
       setPreview(res);
     } catch (e) {
+      if (previewReqSeqRef.current !== reqSeq) return;
       setError(String(e));
     } finally {
-      setBusy(false);
+      if (previewReqSeqRef.current === reqSeq) setBusy(false);
     }
   };
 
   const handleApply = async () => {
+    if (!preview) return;
     setError(null);
     setApplying(true);
     try {
@@ -221,7 +234,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
         profile: targetKind === "xmla" ? profile : null,
         database: targetKind === "xmla" ? database || profile?.database || "" : null,
         tmdlPath: targetKind === "tmdl" ? tmdlPath.trim() : null,
-        spec: buildSpec(),
+        spec: buildSpec(preview.base_revision || null),
       });
       onToast(res.message);
       onSaved?.(res);
@@ -293,7 +306,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                 className={targetKind === "tmdl" ? "btn btn-primary" : "btn"}
                 onClick={() => {
                   setTargetKind("tmdl");
-                  setPreview(null);
+                  invalidatePreview();
                 }}
               >
                 <FileCode2 size={12} /> Local PBIP / TMDL
@@ -304,7 +317,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                 disabled={!profile}
                 onClick={() => {
                   setTargetKind("xmla");
-                  setPreview(null);
+                  invalidatePreview();
                 }}
               >
                 <CloudUpload size={12} /> Live XMLA (TMSL)
@@ -321,7 +334,10 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
               <input
                 className="text-input"
                 value={tmdlPath}
-                onChange={(e) => setTmdlPath(e.target.value)}
+                onChange={(e) => {
+                  setTmdlPath(e.target.value);
+                  invalidatePreview();
+                }}
                 placeholder="/path/to/MyProject.SemanticModel"
               />
             )}
@@ -348,7 +364,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                       setFormatString("");
                       setDisplayFolder("");
                       setIsHidden(false);
-                      setPreview(null);
+                      invalidatePreview();
                       setError(null);
                       return;
                     }
@@ -378,7 +394,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   value={tableName}
                   onChange={(e) => {
                     setTableName(e.target.value);
-                    setPreview(null);
+                    invalidatePreview();
                   }}
                   placeholder="FactSales"
                 />
@@ -391,7 +407,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   value={measureName}
                   onChange={(e) => {
                     setMeasureName(e.target.value);
-                    setPreview(null);
+                    invalidatePreview();
                   }}
                   placeholder="Gross Margin %"
                 />
@@ -407,7 +423,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   value={formatString}
                   onChange={(e) => {
                     setFormatString(e.target.value);
-                    setPreview(null);
+                    invalidatePreview();
                   }}
                   placeholder="$#,0;($#,0);$0  or  0.0%"
                 />
@@ -420,7 +436,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   value={displayFolder}
                   onChange={(e) => {
                     setDisplayFolder(e.target.value);
-                    setPreview(null);
+                    invalidatePreview();
                   }}
                   placeholder="KPIs\Profitability"
                 />
@@ -435,7 +451,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                 value={description}
                 onChange={(e) => {
                   setDescription(e.target.value);
-                  setPreview(null);
+                  invalidatePreview();
                 }}
                 placeholder="Business definition shown in Power BI tooltips & E2E Lineage"
               />
@@ -452,7 +468,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                     checked={isHidden}
                     onChange={(e) => {
                       setIsHidden(e.target.checked);
-                      setPreview(null);
+                      invalidatePreview();
                     }}
                   />
                   Hidden
@@ -476,7 +492,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
               value={expression}
               onChange={(e) => {
                 setExpression(e.target.value);
-                setPreview(null);
+                invalidatePreview();
               }}
               placeholder="DIVIDE([Net Revenue] - [COGS], [Net Revenue])"
             />

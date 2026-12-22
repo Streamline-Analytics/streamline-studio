@@ -1,6 +1,13 @@
 import React, { useMemo, useState } from "react";
-import { Clock, Play, Plus, Trash2, X } from "lucide-react";
+import { Clock, Globe, Play, Plus, Trash2, X } from "lucide-react";
 import { QueryHistoryEntry } from "../types";
+import {
+  formatTimestamp,
+  getLocalTimeZoneShort,
+  getStoredTimeDisplayMode,
+  setStoredTimeDisplayMode,
+  TimeDisplayMode,
+} from "../utils/dateTime";
 
 interface Props {
   entries: QueryHistoryEntry[];
@@ -18,6 +25,13 @@ export const HistoryModal: React.FC<Props> = ({
   onClose,
 }) => {
   const [filter, setFilter] = useState("");
+  const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
+  const localTzShort = getLocalTimeZoneShort();
+  const toggleTimeMode = () => {
+    const next: TimeDisplayMode = timeMode === "local" ? "utc" : "local";
+    setTimeMode(next);
+    setStoredTimeDisplayMode(next);
+  };
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -51,6 +65,13 @@ export const HistoryModal: React.FC<Props> = ({
               onChange={(e) => setFilter(e.target.value)}
               autoFocus
             />
+            <button
+              className="btn btn-ghost"
+              onClick={toggleTimeMode}
+              title={`Switch between PC local time (${localTzShort}) and UTC`}
+            >
+              <Globe size={12} /> {timeMode === "local" ? localTzShort : "UTC"}
+            </button>
             {entries.length > 0 && (
               <button className="btn btn-ghost" onClick={onClear} title="Clear all history">
                 <Trash2 size={13} /> Clear
@@ -88,9 +109,17 @@ export const HistoryModal: React.FC<Props> = ({
                   <span style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                     {(item.durationMs / 1000).toFixed(2)}s
                   </span>
-                  <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 11 }}>
-                    {new Date(item.timestamp).toLocaleString()}
-                  </span>
+                  {(() => {
+                    const ts = formatTimestamp(item.timestamp, timeMode);
+                    return (
+                      <span
+                        style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 11 }}
+                        title={ts.tooltip}
+                      >
+                        {ts.display}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <pre className="history-sql">{item.sql}</pre>
                 <div className="history-actions">

@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
   "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — End-to-End Lineage (Sources -> Notebooks/Pipelines -> SQL -> DAX -> Live Reports & Exact Chart Wireframe), Cross-Platform TMDL/XMLA Measure Authoring, 36-Rule BPA, Drift Snapshots & CI Gate.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "streamline-analytics",
   "license": "MS-PL",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
@@ -304,6 +304,11 @@
         "icon": "$(cloud-download)"
       },
       {
+        "command": "streamline.daxTraceModelAutoSql",
+        "title": "Trace Model End-to-End (Auto-Attach SQL)",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
         "command": "streamline.daxE2eLineage",
         "title": "Streamline: End-to-End Lineage (SQL Lakehouse → Views → DAX → PBIP Report)",
         "icon": "$(type-hierarchy-sub)"
@@ -432,6 +437,11 @@
           "command": "streamline.daxLoadTest",
           "when": "view == streamline.explorer && (viewItem == connection.power_bi || viewItem == database.power_bi)",
           "group": "1_query@7"
+        },
+        {
+          "command": "streamline.daxTraceModelAutoSql",
+          "when": "view == streamline.explorer && viewItem == database.power_bi",
+          "group": "1_query@7b"
         },
         {
           "command": "streamline.daxE2eLineage",
@@ -834,6 +844,7 @@
             "focus": { "type": "string", "description": "Optional focus node (source, notebook, SQL table/view, model table, measure, report page, or chart) for exact blast radius" },
             "include_live_reports": { "type": "boolean", "description": "Discover live Power BI / Fabric Service reports bound to traced models (default false)" },
             "include_upstream_code": { "type": "boolean", "description": "Collect live upstream Notebooks, Pipelines, Jobs, Tasks, MatViews & Procs across all 13 engines (default false)" },
+            "auto_attach_sql": { "type": "boolean", "description": "Auto-match Power BI partition SQL / DirectLake references against saved SQL connections when sql_sources is omitted (default false)" },
             "force_refresh_cache": { "type": "boolean", "description": "Bypass 10-minute in-memory report & upstream cache (default false)" },
             "repo_path": { "type": "string", "description": "Optional local Git repo folder to scan .ipynb, .py (PySpark/DLT), and .sql (dbt) files" }
           }

@@ -8,10 +8,10 @@
 //! 5. Ready-to-post GitHub / Azure DevOps Pull Request Markdown Summary
 
 use crate::bpa::run_bpa;
-use crate::e2e_lineage::{build_e2e_lineage_full, discover_and_parse_pbip_report};
+use crate::e2e_lineage::{build_e2e_lineage_v2, discover_and_parse_pbip_report};
 use crate::models::{CiGateConfig, CiGateReport, CiGateViolation};
 use crate::tmdl::{load_tmdl_expressions, load_tmdl_folder};
-use crate::upstream_parser::scan_local_repo_upstream;
+use crate::upstream_parser::scan_local_repo_upstream_with_runtime;
 use crate::vpax_diff::diff_vpax_files;
 use std::path::Path;
 
@@ -36,13 +36,13 @@ pub fn evaluate_ci_gate(
     let parsed_report = discover_and_parse_pbip_report(rep_target)?;
     let reports: Vec<_> = parsed_report.into_iter().collect();
 
-    // Optional local repo upstream notebooks / dbt / PySpark / SQL scripts
-    let (up_nodes, up_edges) = match repo_path {
-        Some(rp) => scan_local_repo_upstream(rp)?,
-        None => (Vec::new(), Vec::new()),
+    // Optional local repo upstream notebooks / dbt manifest.json / OpenLineage / PySpark / SQL scripts (M07)
+    let (up_nodes, up_edges, up_col_edges, runtime_sources) = match repo_path {
+        Some(rp) => scan_local_repo_upstream_with_runtime(rp)?,
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
 
-    let lineage = build_e2e_lineage_full(
+    let mut lineage = build_e2e_lineage_v2(
         std::slice::from_ref(&schema),
         None,
         &shared_exprs,
@@ -51,10 +51,12 @@ pub fn evaluate_ci_gate(
         &[],
         &up_nodes,
         &up_edges,
+        &up_col_edges,
         None,
         None,
         focus_node,
     );
+    lineage.runtime_lineage_sources = runtime_sources;
 
     let vpax_diff = match (before_vpax, after_vpax) {
         (Some(b), Some(a)) => Some(diff_vpax_files(b, a)?),
@@ -108,7 +110,13 @@ pub fn evaluate_ci_gate(
     }
     if cfg.fail_on_unused_measures {
         if let Some(ref audit) = lineage.unused_audit {
-            if !audit.unused_measures.is_empty() {
+            if audit.reports_scanned == 0 {
+                // H19: Without scanned reports we cannot prove a leaf KPI is unused by visuals.
+                lineage.warnings.push(
+                    "Unused-measure CI gate skipped: 0 reports scanned. Pass --report <PBIP .Report | .pbix> to verify visual bindings."
+                        .to_string(),
+                );
+            } else if !audit.unused_measures.is_empty() {
                 violations.push(CiGateViolation {
                     gate: "unused_measures".to_string(),
                     message: format!(
@@ -281,6 +289,37 @@ mod tests {
         assert!(rep.passed, "violations: {:?}", rep.violations);
         assert!(rep.markdown_summary.contains("Streamline Studio CI Quality Gate"));
         assert!(rep.markdown_summary.contains("PASS"));
+
+        // H19: With fail_on_unused_measures=true and 0 reports scanned, valid leaf KPIs must NOT fail the gate!
+        let strict_cfg = CiGateConfig {
+            fail_on_unused_measures: true,
+            ..CiGateConfig::default()
+        };
+        let rep_strict = evaluate_ci_gate(
+            &dir.join("Finance.SemanticModel"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &strict_cfg,
+        )
+        .unwrap();
+        assert!(
+            rep_strict.passed,
+            "H19: Zero-report CI run must not fail leaf KPIs as unused: {:?}",
+            rep_strict.violations
+        );
+        assert!(
+            rep_strict
+                .lineage
+                .as_ref()
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w.contains("0 reports scanned")),
+            "Expected informational warning explaining report coverage is needed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

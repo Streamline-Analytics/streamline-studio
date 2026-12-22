@@ -96,6 +96,39 @@ pub fn build_tmsl_create_or_replace_measure(
     serde_json::to_string_pretty(&payload).map_err(|e| format!("TMSL serialization failed: {}", e))
 }
 
+/// Deterministic 128-bit revision fingerprint for optimistic concurrency checks between Preview and Apply.
+pub fn compute_revision_fingerprint(bytes: &[u8]) -> String {
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+    }
+    format!("rev:{:032x}:{}", hash, bytes.len())
+}
+
+fn measure_snapshot_revision(existing: Option<&ModelMeasure>, table: &str, name: &str) -> String {
+    let payload = match existing {
+        Some(m) => format!(
+            "existing|{}|{}|{}|{}|{}|{}|{}",
+            m.table_name, m.name, m.expression, m.description, m.format_string, m.display_folder, m.is_hidden
+        ),
+        None => format!("new|{}|{}", table.trim(), name.trim()),
+    };
+    compute_revision_fingerprint(payload.as_bytes())
+}
+
+fn verify_expected_revision(expected: Option<&str>, actual: &str, target_desc: &str) -> Result<(), String> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp != actual {
+            return Err(format!(
+                "Revision conflict on {}: the measure or TMDL file changed after your preview. Click Preview again to review the latest diff before applying.",
+                target_desc
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Preview a live XMLA measure edit with visual unified diff, TMSL payload, and 36-rule BPA pre-check.
 pub fn preview_xmla_measure_edit(
     schema: &ModelSchema,
@@ -106,18 +139,31 @@ pub fn preview_xmla_measure_edit(
     } else {
         schema.database_name.trim()
     };
-    let tmsl = build_tmsl_create_or_replace_measure(db, spec)?;
 
     let existing = schema.measures.iter().find(|m| {
         m.table_name.eq_ignore_ascii_case(spec.table_name.trim())
             && m.name.eq_ignore_ascii_case(spec.measure_name.trim())
     });
+    let base_revision = measure_snapshot_revision(existing, &spec.table_name, &spec.measure_name);
     let is_new = existing.is_none();
+
+    let next_measure = build_updated_measure(existing, spec);
+    let effective_spec = MeasureEditSpec {
+        table_name: next_measure.table_name.clone(),
+        measure_name: spec.measure_name.trim().to_string(),
+        new_name: spec.new_name.clone(),
+        expression: next_measure.expression.clone(),
+        description: next_measure.description.clone(),
+        format_string: next_measure.format_string.clone(),
+        display_folder: next_measure.display_folder.clone(),
+        is_hidden: Some(next_measure.is_hidden),
+        expected_revision: spec.expected_revision.clone(),
+    };
+    let tmsl = build_tmsl_create_or_replace_measure(db, &effective_spec)?;
 
     let before_text = existing
         .map(render_measure_tmdl_block)
         .unwrap_or_else(|| format!("// (New measure '{}' in table '{}')\n", spec.measure_name.trim(), spec.table_name.trim()));
-    let next_measure = build_updated_measure(existing, spec);
     let after_text = render_measure_tmdl_block(&next_measure);
     let unified_diff = build_unified_diff(&before_text, &after_text);
 
@@ -131,6 +177,7 @@ pub fn preview_xmla_measure_edit(
         after_text,
         unified_diff,
         tmsl_payload: tmsl,
+        base_revision,
         bpa_before_score: bpa_before,
         bpa_after_score: bpa_after,
         bpa_new_findings: new_f,
@@ -148,6 +195,7 @@ pub fn preview_tmdl_measure_edit(
     let (schema, _) = load_tmdl_folder(tmdl_path)?;
     let table_file = resolve_table_tmdl_file(tmdl_path, &spec.table_name)?;
     let before_file = read_regular_utf8(&table_file)?;
+    let base_revision = compute_revision_fingerprint(before_file.as_bytes());
     let existing = schema.measures.iter().find(|m| {
         m.table_name.eq_ignore_ascii_case(spec.table_name.trim())
             && m.name.eq_ignore_ascii_case(spec.measure_name.trim())
@@ -171,6 +219,7 @@ pub fn preview_tmdl_measure_edit(
         after_text: after_block,
         unified_diff,
         tmsl_payload: String::new(),
+        base_revision,
         bpa_before_score: bpa_before,
         bpa_after_score: bpa_after,
         bpa_new_findings: new_f,
@@ -188,6 +237,12 @@ pub fn apply_tmdl_measure_edit(
     let (schema, _) = load_tmdl_folder(tmdl_path)?;
     let table_file = resolve_table_tmdl_file(tmdl_path, &spec.table_name)?;
     let before_file = read_regular_utf8(&table_file)?;
+    let current_rev = compute_revision_fingerprint(before_file.as_bytes());
+    verify_expected_revision(
+        spec.expected_revision.as_deref(),
+        &current_rev,
+        &table_file.display().to_string(),
+    )?;
     let existing = schema.measures.iter().find(|m| {
         m.table_name.eq_ignore_ascii_case(spec.table_name.trim())
             && m.name.eq_ignore_ascii_case(spec.measure_name.trim())
@@ -313,50 +368,335 @@ fn quote_tmdl_ident(name: &str) -> String {
     }
 }
 
-/// Format a measure as clean, canonical TMDL block syntax (indented with 1 tab under `table`).
-pub fn render_measure_tmdl_block(m: &ModelMeasure) -> String {
+/// Format a measure as clean TMDL block syntax with caller-specified indentation, newline style,
+/// and any preserved extra property/annotation/lineageTag lines from an existing measure block.
+fn render_measure_tmdl_block_preserving(
+    m: &ModelMeasure,
+    measure_indent: &str,
+    prop_indent: &str,
+    preserved_extra_lines: &[String],
+) -> String {
     let mut out = String::new();
     if !m.description.trim().is_empty() {
         for line in m.description.trim().lines() {
-            out.push_str(&format!("\t/// {}\n", line.trim()));
+            out.push_str(&format!("{}/// {}\n", measure_indent, line.trim()));
         }
     }
     let qname = quote_tmdl_ident(&m.name);
     let expr = m.expression.trim();
     if expr.contains('\n') {
-        out.push_str(&format!("\tmeasure {} =\n", qname));
-        out.push_str("\t\t```\n");
+        out.push_str(&format!("{}measure {} =\n", measure_indent, qname));
+        out.push_str(&format!("{}```\n", prop_indent));
         for line in expr.lines() {
-            out.push_str(&format!("\t\t{}\n", line));
+            out.push_str(&format!("{}{}\n", prop_indent, line));
         }
-        out.push_str("\t\t```\n");
+        out.push_str(&format!("{}```\n", prop_indent));
     } else {
-        out.push_str(&format!("\tmeasure {} = {}\n", qname, expr));
+        out.push_str(&format!("{}measure {} = {}\n", measure_indent, qname, expr));
     }
     if !m.format_string.trim().is_empty() {
-        out.push_str(&format!("\t\tformatString: {}\n", m.format_string.trim()));
+        out.push_str(&format!("{}formatString: {}\n", prop_indent, m.format_string.trim()));
     }
     if !m.display_folder.trim().is_empty() {
-        out.push_str(&format!("\t\tdisplayFolder: {}\n", m.display_folder.trim()));
+        out.push_str(&format!("{}displayFolder: {}\n", prop_indent, m.display_folder.trim()));
     }
     if m.is_hidden {
-        out.push_str("\t\tisHidden\n");
+        out.push_str(&format!("{}isHidden\n", prop_indent));
+    }
+    for extra in preserved_extra_lines {
+        out.push_str(extra);
+        out.push('\n');
     }
     out
 }
 
+/// Format a measure as clean, canonical TMDL block syntax (indented with 1 tab under `table`).
+pub fn render_measure_tmdl_block(m: &ModelMeasure) -> String {
+    render_measure_tmdl_block_preserving(m, "\t", "\t\t", &[])
+}
+
+/// Detect the indentation unit used by declarations inside a TMDL file (e.g. `\t` or 4 spaces).
+fn detect_tmdl_indents(lines: &[&str], header_line: Option<&str>) -> (String, String) {
+    let sample = header_line.or_else(|| {
+        lines.iter().copied().find(|l| {
+            let t = l.trim_start();
+            !t.is_empty()
+                && (t.starts_with("measure ")
+                    || t.starts_with("column ")
+                    || t.starts_with("partition ")
+                    || t.starts_with("hierarchy "))
+        })
+    });
+    if let Some(line) = sample {
+        let trimmed = line.trim_start();
+        let ws = &line[..line.len() - trimmed.len()];
+        if !ws.is_empty() {
+            return (ws.to_string(), format!("{}{}", ws, ws));
+        }
+    }
+    ("\t".to_string(), "\t\t".to_string())
+}
+
+/// Check if a TMDL property line is one of the known measure properties managed by `MeasureEditSpec`.
+fn is_managed_tmdl_measure_prop(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("formatstring:")
+        || low.starts_with("formatstring =")
+        || low.starts_with("displayfolder:")
+        || low.starts_with("displayfolder =")
+        || low == "ishidden"
+        || low.starts_with("ishidden:")
+        || low.starts_with("ishidden =")
+        || low.starts_with("description:")
+        || low.starts_with("description =")
+}
+
+/// Extract the body of an existing measure block (`lines[header_idx..block_end]`), returning:
+/// - `block_end`: exclusive index of the end of the measure block
+/// - `preserved_extra_lines`: all unknown properties (`lineageTag`, `annotation`, `kpi`, `changedProperty`, etc.)
+/// Fails with an explicit error if an expression fence (` ``` `) is unterminated!
+fn scan_existing_tmdl_measure_block(
+    lines: &[&str],
+    header_idx: usize,
+    indent_len: usize,
+    rest_after_measure: &str,
+) -> Result<(usize, Vec<String>), String> {
+    // Locate expression body end & scan all properties inside the measure block
+    let mut j = header_idx + 1;
+    let mut in_fence = header_opens_tmdl_fence(rest_after_measure);
+    let expr_inline_closed = !header_has_empty_expr(rest_after_measure) && !in_fence;
+    let mut in_multiline_unquoted_expr = false;
+    let mut expr_min_indent: Option<usize> = None;
+
+    // Collect line indices belonging to the DAX expression so we don't mistakenly re-emit old DAX lines as properties
+    let mut expr_line_indices: HashSet<usize> = HashSet::new();
+
+    // If header had empty expression (`measure X =`), check if next non-blank line opens a fence or indented expression
+    if !expr_inline_closed && !in_fence {
+        let mut peek = j;
+        while peek < lines.len() && lines[peek].trim().is_empty() {
+            peek += 1;
+        }
+        if peek < lines.len() {
+            let pt = lines[peek].trim_start();
+            let p_indent = lines[peek].len() - pt.len();
+            if p_indent > indent_len {
+                if let Some(after_open) = pt.strip_prefix("```") {
+                    expr_line_indices.insert(peek);
+                    if after_open.contains("```") {
+                        // Next-line single-line fenced expression (` ```expr``` `) — closes on the SAME line!
+                        j = peek + 1;
+                    } else {
+                        in_fence = true;
+                        j = peek + 1;
+                    }
+                } else if !is_tmdl_property_start(pt) {
+                    in_multiline_unquoted_expr = true;
+                    expr_min_indent = Some(p_indent);
+                }
+            }
+        }
+    }
+
+    while j < lines.len() {
+        let raw = lines[j];
+        let lt = raw.trim_start();
+        let j_indent = raw.len() - lt.len();
+
+        if in_fence {
+            expr_line_indices.insert(j);
+            if lt.starts_with("```") {
+                in_fence = false;
+            }
+            j += 1;
+            continue;
+        }
+
+        if !lt.is_empty() && j_indent <= indent_len {
+            break;
+        }
+
+        if in_multiline_unquoted_expr {
+            if lt.is_empty() {
+                expr_line_indices.insert(j);
+                j += 1;
+                continue;
+            }
+            let min_ind = expr_min_indent.unwrap_or(j_indent);
+            if j_indent <= min_ind && is_tmdl_property_start(lt) {
+                in_multiline_unquoted_expr = false;
+                // fall through to property handling
+            } else {
+                expr_line_indices.insert(j);
+                j += 1;
+                continue;
+            }
+        }
+
+        // Handle any nested triple-backtick fence inside a property (e.g., `annotation PBI_Id = ```...````)
+        if let Some(eq_pos) = lt.find('=') {
+            let after_eq = lt[eq_pos + 1..].trim();
+            if let Some(after_open) = after_eq.strip_prefix("```") {
+                if !after_open.contains("```") {
+                    // Advance past nested annotation fence
+                    j += 1;
+                    let mut closed = false;
+                    while j < lines.len() {
+                        if lines[j].trim_start().starts_with("```") {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return Err(
+                            "Refusing to edit TMDL: unterminated triple-backtick block inside measure metadata."
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        j += 1;
+    }
+
+    if in_fence {
+        return Err(
+            "Refusing to edit TMDL: unterminated triple-backtick expression fence detected."
+                .to_string(),
+        );
+    }
+
+    let mut block_end = j;
+    while block_end > header_idx + 1 && lines[block_end - 1].trim().is_empty() {
+        block_end -= 1;
+    }
+
+    // Collect all non-expression, non-managed property lines (e.g. `lineageTag`, `annotation`, `changedProperty`, `kpi`).
+    // C02: Only strip managed properties at direct child indentation & outside nested triple-backtick fences so
+    // nested `kpi` sub-blocks (`description:`, `formatString:`) and fenced annotations are preserved verbatim!
+    let mut direct_prop_indent: Option<usize> = None;
+    for idx in (header_idx + 1)..block_end {
+        if expr_line_indices.contains(&idx) {
+            continue;
+        }
+        let raw = lines[idx];
+        let lt = raw.trim_start();
+        if lt.is_empty() {
+            continue;
+        }
+        let ind = raw.len() - lt.len();
+        if ind > indent_len {
+            direct_prop_indent = Some(direct_prop_indent.map_or(ind, |cur| cur.min(ind)));
+        }
+    }
+    let mut preserved: Vec<String> = Vec::new();
+    let mut k = header_idx + 1;
+    let mut in_preserved_fence = false;
+    while k < block_end {
+        if expr_line_indices.contains(&k) {
+            k += 1;
+            continue;
+        }
+        let raw = lines[k];
+        let lt = raw.trim_start();
+        let p_ind = raw.len() - lt.len();
+        if in_preserved_fence {
+            preserved.push(raw.to_string());
+            if lt.starts_with("```") {
+                in_preserved_fence = false;
+            }
+            k += 1;
+            continue;
+        }
+        if lt.is_empty() {
+            k += 1;
+            continue;
+        }
+        let is_direct_level = direct_prop_indent.map_or(true, |d| p_ind <= d);
+        if is_direct_level && is_managed_tmdl_measure_prop(lt) {
+            // Skip direct managed property (and any indented continuation lines belonging to it)
+            k += 1;
+            while k < block_end {
+                let next_lt = lines[k].trim_start();
+                let next_ind = lines[k].len() - next_lt.len();
+                if !next_lt.is_empty() && next_ind <= p_ind {
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        // Track multiline fenced annotation/sub-block (`annotation Foo = ``` `)
+        if let Some(after_eq) = lt.split_once('=').map(|(_, r)| r.trim_start()) {
+            if let Some(after_open) = after_eq.strip_prefix("```") {
+                if !after_open.contains("```") {
+                    in_preserved_fence = true;
+                }
+            }
+        }
+        preserved.push(raw.to_string());
+        k += 1;
+    }
+
+    Ok((block_end, preserved))
+}
+
+fn header_has_empty_expr(rest: &str) -> bool {
+    let mut in_sq = false;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if in_sq && matches!(chars.peek(), Some((_, '\''))) {
+                let _ = chars.next();
+            } else {
+                in_sq = !in_sq;
+            }
+        } else if ch == '=' && !in_sq {
+            return rest[idx + 1..].trim().is_empty();
+        }
+    }
+    true
+}
+
+fn is_tmdl_property_start(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    is_managed_tmdl_measure_prop(trimmed)
+        || low.starts_with("lineagetag:")
+        || low.starts_with("annotation ")
+        || low.starts_with("changedproperty")
+        || low.starts_with("datatype:")
+        || low.starts_with("kpi")
+        || low.starts_with("extendedproperty ")
+        || low.starts_with("detailrowsdefinition")
+        || low.starts_with("formatstringdefinition")
+}
+
 /// Replace an existing measure block inside a `<table>.tmdl` file, or append it cleanly if new.
+/// Preserves newline style (`\r\n` vs `\n`), indentation (spaces or tabs), final newline, and
+/// all untouched metadata (`lineageTag`, `annotation`, etc.), and verifies via post-splice parse
+/// that every untouched measure, column, and partition survives intact!
 pub fn splice_measure_into_tmdl(
     content: &str,
     original_measure_name: &str,
     updated: &ModelMeasure,
 ) -> Result<String, String> {
+    let uses_crlf = content.contains("\r\n");
+    let had_trailing_nl = content.ends_with('\n');
     let normalized = content.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     let target_low = original_measure_name.trim().to_ascii_lowercase();
 
+    let mut before_schema = ModelSchema::default();
+    crate::tmdl::parse_table_or_generic_tmdl(&normalized, &mut before_schema);
+
     let mut match_start: Option<usize> = None;
+    let mut match_header_line: Option<&str> = None;
     let mut match_end: usize = lines.len();
+    let mut preserved_extra_lines: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < lines.len() {
@@ -371,34 +711,24 @@ pub fn splice_measure_into_tmdl(
                     start -= 1;
                 }
                 match_start = Some(start);
-                // Advance to end of this measure block (handling both same-line and next-line ``` fenced expressions!)
-                let mut j = i + 1;
-                let mut in_fence = header_opens_tmdl_fence(rest);
-                while j < lines.len() {
-                    let lt = lines[j].trim_start();
-                    let j_indent = lines[j].len() - lt.len();
-                    if lt.starts_with("```") && (in_fence || j_indent > indent_len) {
-                        in_fence = !in_fence;
-                        j += 1;
-                        continue;
-                    }
-                    if !in_fence && !lt.is_empty() && j_indent <= indent_len {
-                        break;
-                    }
-                    j += 1;
-                }
-                // Trim trailing blank lines inside block boundary so spacing stays clean
-                while j > i + 1 && lines[j - 1].trim().is_empty() {
-                    j -= 1;
-                }
-                match_end = j;
+                match_header_line = Some(lines[i]);
+                let (bend, preserved) = scan_existing_tmdl_measure_block(&lines, i, indent_len, rest)?;
+                match_end = bend;
+                preserved_extra_lines = preserved;
                 break;
             }
         }
         i += 1;
     }
 
-    let rendered = render_measure_tmdl_block(updated);
+    let (measure_indent, prop_indent) = detect_tmdl_indents(&lines, match_header_line);
+    let rendered = render_measure_tmdl_block_preserving(
+        updated,
+        &measure_indent,
+        &prop_indent,
+        &preserved_extra_lines,
+    );
+
     let mut out = String::with_capacity(normalized.len() + rendered.len() + 32);
     if let Some(s) = match_start {
         for line in &lines[..s] {
@@ -434,6 +764,64 @@ pub fn splice_measure_into_tmdl(
                 out.push('\n');
             }
         }
+    }
+
+    // Post-splice round-trip parse safety check: verify every untouched measure, column & partition survived,
+    // AND verify the updated measure itself parsed cleanly without creating a duplicate name collision (C01)!
+    let updated_low = updated.name.to_ascii_lowercase();
+    if updated_low != target_low
+        && before_schema
+            .measures
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&updated.name))
+    {
+        return Err(format!(
+            "TMDL safety check aborted write: cannot rename '{}' to '{}' because a measure with that name already exists in this table.",
+            original_measure_name, updated.name
+        ));
+    }
+    let mut after_schema = ModelSchema::default();
+    crate::tmdl::parse_table_or_generic_tmdl(&out, &mut after_schema);
+    let after_measure_names: HashSet<String> = after_schema
+        .measures
+        .iter()
+        .map(|m| m.name.to_ascii_lowercase())
+        .collect();
+    if !after_measure_names.contains(&updated_low) {
+        return Err(format!(
+            "TMDL safety check aborted write: updated measure '{}' failed to round-trip parse cleanly.",
+            updated.name
+        ));
+    }
+    for bm in &before_schema.measures {
+        let bm_low = bm.name.to_ascii_lowercase();
+        if bm_low != target_low && !after_measure_names.contains(&bm_low) {
+            return Err(format!(
+                "TMDL safety check aborted write: untouched measure '{}' would have been lost.",
+                bm.name
+            ));
+        }
+    }
+    if after_schema.partitions.len() < before_schema.partitions.len() {
+        return Err(format!(
+            "TMDL safety check aborted write: partition count dropped from {} to {}.",
+            before_schema.partitions.len(),
+            after_schema.partitions.len()
+        ));
+    }
+    if after_schema.columns.len() < before_schema.columns.len() {
+        return Err(format!(
+            "TMDL safety check aborted write: column count dropped from {} to {}.",
+            before_schema.columns.len(),
+            after_schema.columns.len()
+        ));
+    }
+
+    if !had_trailing_nl && out.ends_with('\n') {
+        out.pop();
+    }
+    if uses_crlf {
+        out = out.replace('\n', "\r\n");
     }
     Ok(out)
 }
@@ -678,14 +1066,24 @@ mod tests {
             format_string: "0.0%".into(),
             display_folder: "KPIs\\Profitability".into(),
             is_hidden: Some(false),
+            expected_revision: None,
         };
 
         let preview = preview_tmdl_measure_edit(&dir.join("Contoso.SemanticModel"), &spec).unwrap();
         assert!(!preview.is_new_measure);
+        assert!(!preview.base_revision.is_empty());
         assert!(preview.unified_diff.contains("+"));
         assert!(preview.bpa_after_score >= preview.bpa_before_score);
 
-        let res = apply_tmdl_measure_edit(&dir.join("Contoso.SemanticModel"), &spec).unwrap();
+        // Stale revision must be rejected
+        let mut stale_spec = spec.clone();
+        stale_spec.expected_revision = Some("rev:00000000000000000000000000000000:0".to_string());
+        assert!(apply_tmdl_measure_edit(&dir.join("Contoso.SemanticModel"), &stale_spec).is_err());
+
+        // Matching revision succeeds
+        let mut apply_spec = spec.clone();
+        apply_spec.expected_revision = Some(preview.base_revision.clone());
+        let res = apply_tmdl_measure_edit(&dir.join("Contoso.SemanticModel"), &apply_spec).unwrap();
         assert_eq!(res.measure_name, "Gross Margin %");
         let updated_disk = std::fs::read_to_string(tables_dir.join("FactSales.tmdl")).unwrap();
         assert!(updated_disk.contains("DIVIDE(SUM('FactSales'[Amount]), 100)"));
@@ -731,5 +1129,39 @@ mod tests {
         assert!(out.contains("measure 'Complex KPI' = SUM('FactSales'[Amount])"));
         assert!(out.contains("measure 'Trailing KPI' = SUM('FactSales'[Amount])"));
         assert!(out.contains("partition FactSales = m"));
+    }
+
+    #[test]
+    fn splice_handles_next_line_single_line_fence_unterminated_fence_and_preserves_metadata_crlf_spaces() {
+        // C01 regression: next-line single-line fence ` ```1``` ` must NOT swallow following measure & partition!
+        let single_line_fence = "table T\r\n    measure Net =\r\n        ```1```\r\n        lineageTag: 11111111-1111-1111-1111-111111111111\r\n        annotation CustomTag = KeepMe\r\n\r\n    measure Gross = SUM(T[A])\r\n\r\n    partition T = m\r\n        mode: import\r\n";
+        let updated = ModelMeasure {
+            id: "m_net".into(),
+            table_id: "t_1".into(),
+            table_name: "T".into(),
+            name: "Net".into(),
+            expression: "2".into(),
+            description: String::new(),
+            format_string: "#,##0".into(),
+            display_folder: String::new(),
+            is_hidden: false,
+        };
+        let out = splice_measure_into_tmdl(single_line_fence, "Net", &updated).unwrap();
+        // C01: trailing measure and partition survive
+        assert!(out.contains("measure Gross = SUM(T[A])"), "Trailing measure vanished: {}", out);
+        assert!(out.contains("partition T = m"), "Partition vanished: {}", out);
+        // C02: lineageTag, custom annotation, 4-space indentation, and CRLF line endings all survive!
+        assert!(out.contains("lineageTag: 11111111-1111-1111-1111-111111111111"), "lineageTag lost: {}", out);
+        assert!(out.contains("annotation CustomTag = KeepMe"), "annotation lost: {}", out);
+        assert!(out.contains("    measure Net = 2\r\n"), "4-space indent or CRLF lost: {:?}", out);
+        assert!(out.contains("        formatString: #,##0\r\n"), "8-space prop indent lost: {:?}", out);
+        assert!(!out.contains('\t'), "Tabs must not be injected into space-indented file: {:?}", out);
+
+        // C01 malformed/unterminated fence must be rejected cleanly without corrupting file
+        let broken = "table T\n\tmeasure Net =\n\t\t```\n\t\tSUM(T[A])\n\tmeasure Gross = 1\n";
+        assert!(
+            splice_measure_into_tmdl(broken, "Net", &updated).is_err(),
+            "Unterminated fence must fail"
+        );
     }
 }

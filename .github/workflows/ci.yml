@@ -43,5 +43,5 @@ jobs:
         working-directory: vscode-extension
         run: npm install && npm run build
 
-      - name: Run Rust workspace unit & mock-HTTP tests (all 12 engines + CLI/MCP)
+      - name: Run Rust workspace unit & mock-HTTP tests (all 13 engines + CLI/MCP)
         run: cargo test --workspace

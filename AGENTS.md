@@ -5,13 +5,15 @@ Machine-readable guide for AI coding agents working in or integrating with `Stre
 ## Repository Layout (Cargo Workspace + Tauri v2 + VS Code Extension)
 
 ```
-Cargo.toml                     # Workspace root (members: streamline-core, streamline-cli, src-tauri)
+Cargo.toml                     # Workspace root (members: streamline-dax, streamline-core, streamline-cli, src-tauri)
 crates/
+  streamline-dax/              # Pure-Rust Power BI / DAX Studio, XMLA/TMDL, VertiPaq, BPA, E2E Lineage & CI Gate
   streamline-core/             # Pure-Rust shared library (zero Tauri deps)
     src/
-      models.rs                # EngineKind (12 engines), AuthMode, ConnectionProfile, PlanOperator, QueryResultPayload
+      models.rs                # EngineKind (13 engines), AuthMode, ConnectionProfile, PlanOperator, QueryResultPayload
       store.rs                 # OS Keychain secrets + Portable Mode (portable.txt / STREAMLINE_DATA_DIR)
-      dispatcher.rs            # Unified async 12-engine dispatcher
+      dispatcher.rs            # Unified async 13-engine dispatcher
+      powerbi.rs               # Power BI / Fabric Semantic Models, Live Reports, E2E Lineage & Runtime Catalog orchestration
       mssql.rs                 # Microsoft Fabric + SQL Server / Azure SQL (tiberius TDS 7.4)
       athena.rs                # Amazon Athena (SigV4 + Glue + S3 CSV / Arrow Parquet UNLOAD)
       snowflake.rs             # Snowflake SQL REST API v2 + External Browser SSO
@@ -42,7 +44,7 @@ docs/AGENT-REFERENCE.md        # Full machine-readable CLI, MCP, and extension s
 ## Verification Commands
 
 ```bash
-# Rust unit, mock-HTTP & embedded DuckDB/SQLite tests (all 12 engines + CLI/MCP)
+# Rust unit, mock-HTTP & embedded DuckDB/SQLite tests (all 13 engines + CLI/MCP)
 cargo test --workspace
 
 # Desktop UI typecheck & production bundle

@@ -727,15 +727,18 @@ impl DaxEngine {
         let schema = Self::load_schema_with_ids(endpoint, workspace_id, catalog, dataset_id, token)
             .await?;
         let preview = authoring::preview_xmla_measure_edit(&schema, spec)?;
+        if let Some(exp) = spec.expected_revision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if exp != preview.base_revision {
+                return Err(
+                    "Revision conflict: the live semantic model measure changed after your preview. Click Preview again to review the latest diff before deploying."
+                        .to_string(),
+                );
+            }
+        }
         let mut client = xmla_http::XmlaHttpClient::connect(endpoint, catalog, token).await?;
         let res = client.execute_tmsl_json(&preview.tmsl_payload).await;
         client.end_session().await;
         res?;
-        let new_errors = preview
-            .bpa_new_findings
-            .iter()
-            .filter(|f| f.severity == "error")
-            .count();
         let target_name = spec
             .new_name
             .as_deref()
@@ -743,13 +746,33 @@ impl DaxEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or(spec.measure_name.trim())
             .to_string();
+        // H03: Post-deploy verification confirming the deployed measure is present on the live XMLA model
+        let post_schema =
+            Self::load_schema_with_ids(endpoint, workspace_id, catalog, dataset_id, token).await?;
+        let verified = post_schema.measures.iter().any(|m| {
+            m.table_name.eq_ignore_ascii_case(spec.table_name.trim())
+                && m.name.eq_ignore_ascii_case(&target_name)
+        });
+        if !verified {
+            return Err(format!(
+                "TMSL createOrReplace succeeded without error, but post-deploy verification could not find '{}'[{}] on '{}'.",
+                spec.table_name.trim(),
+                target_name,
+                catalog
+            ));
+        }
+        let new_errors = preview
+            .bpa_new_findings
+            .iter()
+            .filter(|f| f.severity == "error")
+            .count();
         Ok(crate::models::MeasureEditApplyResult {
             target_kind: "xmla".to_string(),
             target_location: preview.target_location,
             measure_name: target_name.clone(),
             table_name: spec.table_name.trim().to_string(),
             message: format!(
-                "Deployed measure '{}' to '{}' via TMSL createOrReplace (BPA health: {}/100).",
+                "Deployed & verified measure '{}' to '{}' via TMSL createOrReplace (BPA health: {}/100; core properties updated — use TMDL for KPIs/custom annotations).",
                 target_name, catalog, preview.bpa_after_score
             ),
             bpa_after_score: preview.bpa_after_score,

@@ -693,10 +693,10 @@ mod tests {
         assert_eq!(t1, "entra_id:contoso.onmicrosoft.com:alice@contoso.com");
 
         // B2B guest emails in distinct client folders without explicit tenant_id stay isolated!
-        let g1 = shared_identity_key("ws-1", "Client A", "", "consultant@agency.com");
-        let g2 = shared_identity_key("ws-2", "Client B", "", "consultant@agency.com");
+        let g1 = shared_identity_key("ws-1", "Client A", "", "consultant@example.com");
+        let g2 = shared_identity_key("ws-2", "Client B", "", "consultant@example.com");
         assert_ne!(g1, g2);
-        assert_eq!(g1, "entra_grp:client a:consultant@agency.com");
+        assert_eq!(g1, "entra_grp:client a:consultant@example.com");
 
         // Standalone connections without folder/tenant/login_hint remain per-profile isolated
         let s1 = shared_identity_key("ws-1", "", "", "");

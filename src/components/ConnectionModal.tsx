@@ -863,7 +863,7 @@ export const ConnectionModal: React.FC<Props> = ({
                         <label>Work Email / Login Hint (optional)</label>
                         <input
                           className="text-input"
-                          placeholder="you@company.com"
+                          placeholder="you@example.com"
                           value={form.username}
                           onChange={(e) => setForm({ ...form, username: e.target.value })}
                         />
@@ -956,7 +956,7 @@ export const ConnectionModal: React.FC<Props> = ({
                     <label>Email / Login Hint (optional)</label>
                     <input
                       className="text-input"
-                      placeholder="you@company.com"
+                      placeholder="you@example.com"
                       value={form.username}
                       onChange={(e) => setForm({ ...form, username: e.target.value })}
                     />
@@ -1246,7 +1246,7 @@ export const ConnectionModal: React.FC<Props> = ({
                   </div>
                   <input
                     className="text-input"
-                    placeholder="you@company.com"
+                    placeholder="you@example.com"
                     value={form.username}
                     onChange={(e) => setForm({ ...form, username: e.target.value })}
                   />
@@ -1354,7 +1354,7 @@ export const ConnectionModal: React.FC<Props> = ({
                     <label>Email / Login Hint (optional)</label>
                     <input
                       className="text-input"
-                      placeholder="you@company.com"
+                      placeholder="you@example.com"
                       value={form.username}
                       onChange={(e) => setForm({ ...form, username: e.target.value })}
                     />

@@ -1047,7 +1047,11 @@ pub fn parse_snowflake_explain_json(raw: &str) -> Option<PlanOperator> {
                 physical_op.clone()
             } else {
                 let s = joined.join(", ");
-                if s.len() > 44 { format!("{}...", &s[..44]) } else { s }
+                if s.chars().count() > 44 {
+                    format!("{}...", s.chars().take(44).collect::<String>())
+                } else {
+                    s
+                }
             }
         } else if let Some(parts) = op.get("partitionsAssigned").and_then(|v| v.as_u64()) {
             format!("Partitions: {}", parts)

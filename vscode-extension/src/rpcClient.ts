@@ -440,6 +440,7 @@ export interface MeasureEditSpec {
   format_string: string;
   display_folder: string;
   is_hidden?: boolean | null;
+  expected_revision?: string | null;
 }
 
 export interface MeasureEditPreview {
@@ -454,6 +455,7 @@ export interface MeasureEditPreview {
   bpa_after_score: number;
   bpa_new_findings: BpaReport["findings"];
   bpa_resolved_findings: BpaReport["findings"];
+  base_revision?: string;
 }
 
 export interface MeasureEditApplyResult {
@@ -528,6 +530,29 @@ export interface CiGateReport {
   markdown_summary: string;
 }
 
+export interface ColumnLineageEdge {
+  from_node_id: string;
+  from_column: string;
+  to_node_id: string;
+  to_column: string;
+  transform: string;
+  confidence: string;
+}
+
+export interface AuthExpiredHint {
+  conn_id: string;
+  conn_name: string;
+  engine: string;
+  auth_mode: string;
+  aws_profile: string;
+  message: string;
+}
+
+export interface ExplorerOrder {
+  folder_order: string[];
+  connection_order: Record<string, string[]>;
+}
+
 export interface E2eLineageGraph {
   title: string;
   focus_node: string | null;
@@ -565,6 +590,10 @@ export interface E2eLineageGraph {
   stage_counts: Record<string, number>;
   report_pages?: ReportPageLayout[];
   unused_audit?: UnusedModelAudit | null;
+  column_lineage?: ColumnLineageEdge[];
+  auto_attached_sql_sources?: string[];
+  runtime_lineage_sources?: string[];
+  auth_expired_connections?: AuthExpiredHint[];
   warnings: string[];
   mermaid: string;
 }
@@ -752,10 +781,35 @@ function redactStderrSecrets(text: string): string {
     .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED_JWT]");
 }
 
+const LONG_RUNNING_RPC_METHODS = new Set([
+  "execute_query",
+  "export_data",
+  "import_data",
+  "dax_e2e_lineage",
+  "dax_all_queries",
+  "dax_load_test",
+  "dax_benchmark",
+  "dax_benchmark_group",
+  "dax_vertipaq",
+  "dax_bpa",
+  "reauthenticate_connection",
+  "entra_sso_login",
+  "google_sso_login",
+  "aws_sso_login",
+  "compare_tables",
+  "profile_table",
+  "schema_graph",
+]);
+const DEFAULT_RPC_TIMEOUT_MS = 90_000;
+const LONG_RPC_TIMEOUT_MS = 600_000;
+
 export class StreamlineRpcClient {
   private proc: cp.ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+  >();
   private nextId = 1;
   private stderrTail = "";
 
@@ -790,6 +844,7 @@ export class StreamlineRpcClient {
         const msg = JSON.parse(trimmed);
         const entry = this.pending.get(msg.id);
         if (!entry) return;
+        clearTimeout(entry.timer);
         this.pending.delete(msg.id);
         if (msg.error) {
           entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -809,6 +864,7 @@ export class StreamlineRpcClient {
         ? `streamline RPC exited (code ${code}): ${detail.slice(-300)}`
         : `streamline RPC process exited (code ${code})`;
       for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
         p.reject(new Error(errMsg));
       }
       this.pending.clear();
@@ -819,6 +875,7 @@ export class StreamlineRpcClient {
       this.rl?.close();
       this.rl = null;
       for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
         p.reject(err);
       }
       this.pending.clear();
@@ -829,23 +886,54 @@ export class StreamlineRpcClient {
     return child;
   }
 
-  public call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  public call<T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      const id = this.nextId++;
+      const deadlineMs =
+        timeoutMs ?? (LONG_RUNNING_RPC_METHODS.has(method) ? LONG_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
+      let timer: NodeJS.Timeout | null = null;
       try {
         const proc = this.ensureStarted();
-        const id = this.nextId++;
+        timer = setTimeout(() => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          entry.reject(
+            new Error(
+              `RPC '${method}' timed out after ${Math.round(deadlineMs / 1000)}s. You can retry or cancel long-running operations.`
+            )
+          );
+        }, deadlineMs);
         this.pending.set(id, {
           resolve: (v) => resolve(v as T),
           reject,
+          timer,
         });
-        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+        proc.stdin.write(payload, (writeErr) => {
+          if (writeErr) {
+            const entry = this.pending.get(id);
+            if (entry) {
+              clearTimeout(entry.timer);
+              this.pending.delete(id);
+              entry.reject(new Error(`RPC '${method}' write failed: ${writeErr.message}`));
+            }
+          }
+        });
       } catch (err) {
+        if (timer) clearTimeout(timer);
+        this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
   public dispose(): void {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error("Streamline RPC client disposed."));
+    }
+    this.pending.clear();
     this.rl?.close();
     this.rl = null;
     if (this.proc && !this.proc.killed) {

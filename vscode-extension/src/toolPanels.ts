@@ -990,7 +990,9 @@ export function openOfflineVpaxPanel(rep: VertiPaqReport, fileName: string): voi
 export function openAllQueriesPanel(
   events: AllQueriesEvent[],
   modelName: string,
-  onOpenQuery: (dax: string) => void
+  onOpenQuery: (dax: string) => void,
+  initialTimeMode: "local" | "utc" = "local",
+  onTimeModeChange?: (mode: "local" | "utc") => void
 ): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxAllQueries",
@@ -1003,7 +1005,7 @@ export function openAllQueriesPanel(
     .map(
       (ev, i) =>
         `<tr data-idx="${i}" data-search="${escapeHtml(`${ev.query_text} ${ev.user} ${ev.application} ${ev.database_name}`.toLowerCase())}">
-          <td>${escapeHtml(ev.start_time || "—")}</td>
+          <td><code class="ts-cell" data-utc="${escapeHtml(ev.start_time || "")}" title="${escapeHtml(ev.start_time || "")}">${escapeHtml(ev.start_time || "—")}</code></td>
           <td><strong>${ev.duration_ms} ms</strong></td>
           <td>${ev.cpu_ms} ms</td>
           <td>${escapeHtml(ev.event_subclass || ev.event_class)}</td>
@@ -1026,17 +1028,83 @@ export function openAllQueriesPanel(
       <h2>All Queries Trace: ${escapeHtml(modelName)}</h2>
       <span class="pill">${events.length} event(s)</span>
       <span class="spacer"></span>
+      <button class="btn" id="tzToggleBtn" title="Toggle between OS local timezone and UTC">Local</button>
       <input id="filterInput" type="text" placeholder="Filter queries, user, app..." />
     </div>
     ${
       events.length === 0
         ? `<div class="muted">No queries were captured during the trace window.</div>`
-        : `<table><thead><tr><th>Start</th><th>Duration</th><th>CPU</th><th>Type</th><th>User</th><th>App</th><th>Query</th><th>Action</th></tr></thead><tbody id="evBody">${rows}</tbody></table>
+        : `<table><thead><tr><th id="tsHeader">Start</th><th>Duration</th><th>CPU</th><th>Type</th><th>User</th><th>App</th><th>Query</th><th>Action</th></tr></thead><tbody id="evBody">${rows}</tbody></table>
            <pre class="preview-box" id="previewBox">${escapeHtml(events[0]?.query_text || "")}</pre>`
     }
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
       const QUERIES = ${serializedQueries};
+      (function initTz() {
+        let mode = ${initialTimeMode === "utc" ? '"utc"' : '"local"'};
+        const tzShort = (() => {
+          try {
+            const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(new Date());
+            return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
+          } catch { return "Local"; }
+        })();
+        function parseUtc(raw) {
+          const s = String(raw || "").trim();
+          if (!s) return null;
+          if (/^-?\\d{10,13}$/.test(s)) {
+            const num = Number(s);
+            if (Number.isFinite(num)) {
+              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
+              return Number.isNaN(d.getTime()) ? null : d;
+            }
+          }
+          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
+          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
+            norm += "Z";
+          }
+          const d = new Date(norm);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        function renderTs() {
+          const btn = document.getElementById("tzToggleBtn");
+          const hdr = document.getElementById("tsHeader");
+          if (btn) btn.textContent = mode === "local" ? ("Local (" + tzShort + ") ⇄ UTC") : ("UTC ⇄ Local (" + tzShort + ")");
+          if (hdr) hdr.textContent = mode === "local" ? ("Start (" + tzShort + ")") : "Start (UTC)";
+          const localFmt = (() => {
+            try {
+              return new Intl.DateTimeFormat(undefined, {
+                year: "numeric", month: "short", day: "2-digit",
+                hour: "2-digit", minute: "2-digit", second: "2-digit",
+                timeZoneName: "short"
+              });
+            } catch { return null; }
+          })();
+          document.querySelectorAll(".ts-cell").forEach((el) => {
+            const raw = el.getAttribute("data-utc") || "";
+            if (!raw) { el.textContent = "—"; return; }
+            const d = parseUtc(raw);
+            if (!d) { el.textContent = raw; return; }
+            let localStr = "";
+            try {
+              localStr = localFmt ? localFmt.format(d) : d.toLocaleString();
+            } catch { localStr = d.toLocaleString(); }
+            if (mode === "utc") {
+              el.textContent = d.toISOString().slice(0, 19).replace("T", " ") + " UTC";
+              el.title = "UTC: " + d.toISOString() + "\\nLocal: " + localStr;
+            } else {
+              el.textContent = localStr;
+              el.title = "Local: " + localStr + "\\nUTC: " + d.toISOString();
+            }
+          });
+        }
+        const toggle = document.getElementById("tzToggleBtn");
+        if (toggle) toggle.addEventListener("click", () => {
+          mode = mode === "local" ? "utc" : "local";
+          vscode.postMessage({ type: "setTimeMode", mode });
+          renderTs();
+        });
+        renderTs();
+      })();
       const preview = document.getElementById("previewBox");
       const filterInput = document.getElementById("filterInput");
       if (filterInput) {
@@ -1066,6 +1134,10 @@ export function openAllQueriesPanel(
 
   panel.webview.onDidReceiveMessage(async (msg) => {
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
+      onTimeModeChange?.(msg.mode);
+      return;
+    }
     const ev = events[Number(msg.index)];
     if (!ev) return;
     if (msg.type === "open") {
@@ -1349,22 +1421,28 @@ export function openMeasureLineagePanel(graph: MeasureLineageGraph): void {
   });
 }
 
-export function openRefreshHistoryPanel(modelName: string, entries: RefreshHistoryEntry[]): void {
+export function openRefreshHistoryPanel(
+  modelName: string,
+  entries: RefreshHistoryEntry[],
+  initialTimeMode: "local" | "utc" = "local",
+  onTimeModeChange?: (mode: "local" | "utc") => void
+): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxRefreshes",
     shortTabTitle("Refreshes", modelName),
     vscode.ViewColumn.Beside,
-    { enableScripts: false, retainContextWhenHidden: true, localResourceRoots: [] }
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
   const rows = entries
     .map((r) => {
       const st = r.status.toLowerCase();
       const cls = st === "completed" ? "pill-ok" : st === "failed" ? "pill-err" : "pill-warn";
+      const rawStart = r.start_time || "";
       return `<tr>
         <td><span class="pill ${cls}">${escapeHtml(r.status === "Unknown" ? "In Progress" : r.status)}</span></td>
         <td>${escapeHtml(r.refresh_type)}</td>
-        <td><code>${escapeHtml(r.start_time || "—")}</code></td>
+        <td><code class="ts-cell" data-utc="${escapeHtml(rawStart)}" title="${escapeHtml(rawStart)}">${escapeHtml(rawStart || "—")}</code></td>
         <td>${r.duration_secs != null ? `${r.duration_secs}s` : "—"}</td>
         <td>${escapeHtml(r.error_message || r.request_id || "—")}</td>
       </tr>`;
@@ -1372,19 +1450,94 @@ export function openRefreshHistoryPanel(modelName: string, entries: RefreshHisto
     .join("");
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
     ${baseStyle(nonce, ".pill-ok { border-color: var(--vscode-charts-green, #15803d); color: var(--vscode-charts-green, #15803d); } .pill-err { border-color: var(--vscode-errorForeground); color: var(--vscode-errorForeground); } .pill-warn { border-color: var(--vscode-editorWarning-foreground, #b45309); color: var(--vscode-editorWarning-foreground, #b45309); }")}
   </head><body>
     <div class="hdr">
       <h2>Refresh History: ${escapeHtml(modelName)}</h2>
       <span class="pill">${entries.length} entries</span>
+      <span class="spacer"></span>
+      <button class="btn" id="tzToggleBtn" title="Toggle between OS local timezone and UTC">Local</button>
     </div>
     ${
       entries.length === 0
         ? `<div class="muted">No refresh history entries found.</div>`
-        : `<table><thead><tr><th>Status</th><th>Type</th><th>Start Time (UTC)</th><th>Duration</th><th>Request ID / Error</th></tr></thead><tbody>${rows}</tbody></table>`
+        : `<table><thead><tr><th>Status</th><th>Type</th><th id="tsHeader">Start Time</th><th>Duration</th><th>Request ID / Error</th></tr></thead><tbody>${rows}</tbody></table>`
     }
+    <script nonce="${nonce}">
+      (function () {
+        const vscode = acquireVsCodeApi();
+        let mode = ${initialTimeMode === "utc" ? '"utc"' : '"local"'};
+        const tzShort = (() => {
+          try {
+            const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(new Date());
+            return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
+          } catch { return "Local"; }
+        })();
+        function parseUtc(raw) {
+          const s = String(raw || "").trim();
+          if (!s) return null;
+          if (/^-?\\d{10,13}$/.test(s)) {
+            const num = Number(s);
+            if (Number.isFinite(num)) {
+              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
+              return Number.isNaN(d.getTime()) ? null : d;
+            }
+          }
+          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
+          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
+            norm += "Z";
+          }
+          const d = new Date(norm);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        function renderTs() {
+          const btn = document.getElementById("tzToggleBtn");
+          const hdr = document.getElementById("tsHeader");
+          if (btn) btn.textContent = mode === "local" ? ("Local (" + tzShort + ") ⇄ UTC") : ("UTC ⇄ Local (" + tzShort + ")");
+          if (hdr) hdr.textContent = mode === "local" ? ("Start Time (" + tzShort + ")") : "Start Time (UTC)";
+          const localFmt = (() => {
+            try {
+              return new Intl.DateTimeFormat(undefined, {
+                year: "numeric", month: "short", day: "2-digit",
+                hour: "2-digit", minute: "2-digit", second: "2-digit",
+                timeZoneName: "short"
+              });
+            } catch { return null; }
+          })();
+          document.querySelectorAll(".ts-cell").forEach((el) => {
+            const raw = el.getAttribute("data-utc") || "";
+            if (!raw) { el.textContent = "—"; return; }
+            const d = parseUtc(raw);
+            if (!d) { el.textContent = raw; return; }
+            let localStr = "";
+            try {
+              localStr = localFmt ? localFmt.format(d) : d.toLocaleString();
+            } catch { localStr = d.toLocaleString(); }
+            if (mode === "utc") {
+              el.textContent = d.toISOString().slice(0, 19).replace("T", " ") + " UTC";
+              el.title = "UTC: " + d.toISOString() + "\\nLocal: " + localStr;
+            } else {
+              el.textContent = localStr;
+              el.title = "Local: " + localStr + "\\nUTC: " + d.toISOString();
+            }
+          });
+        }
+        const toggle = document.getElementById("tzToggleBtn");
+        if (toggle) toggle.addEventListener("click", () => {
+          mode = mode === "local" ? "utc" : "local";
+          vscode.postMessage({ type: "setTimeMode", mode });
+          renderTs();
+        });
+        renderTs();
+      })();
+    </script>
   </body></html>`;
+  panel.webview.onDidReceiveMessage((msg) => {
+    if (msg && msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
+      onTimeModeChange?.(msg.mode);
+    }
+  });
 }
 
 const E2E_STAGES = [
@@ -1751,6 +1904,7 @@ export interface E2ePanelActions {
   onOpenOrRun?: (node: E2eLineageGraph["nodes"][number], autoRun: boolean) => Promise<void>;
   onExportHtmlPack?: () => Promise<void>;
   onEditMeasure?: (node: E2eLineageGraph["nodes"][number]) => Promise<void>;
+  onReauthAndRetry?: (connectionId: string, connectionName: string) => Promise<void>;
 }
 
 function safeInlineJson(value: unknown): string {
@@ -1785,9 +1939,20 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     )
     .join("");
 
+  const authHints = graph.auth_expired_connections || [];
+  const authButtonsHtml =
+    authHints.length > 0 && actions?.onReauthAndRetry
+      ? `<div class="auth-retry-row">${authHints
+          .map(
+            (h) =>
+              `<button class="btn btn-run btn-xs auth-retry-btn" data-conn-id="${escapeHtml(h.conn_id)}" data-conn-name="${escapeHtml(h.conn_name)}">Sign In to ${escapeHtml(h.conn_name)} &amp; Retry</button>`
+          )
+          .join("")}</div>`
+      : "";
+
   const warnBanner =
-    graph.warnings && graph.warnings.length > 0
-      ? `<div class="warn-box">${graph.warnings.map((w) => escapeHtml(w)).join("<br/>")}</div>`
+    (graph.warnings && graph.warnings.length > 0) || authButtonsHtml
+      ? `<div class="warn-box">${(graph.warnings || []).map((w) => escapeHtml(w)).join("<br/>")}${authButtonsHtml}</div>`
       : "";
 
   const stageCounts = new Map<string, number>();
@@ -1849,6 +2014,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
   const safeNodesJson = safeInlineJson(graph.nodes);
   const safeEdgesJson = safeInlineJson(graph.edges);
   const safePagesJson = safeInlineJson(graph.report_pages || []);
+  const safeColEdgesJson = safeInlineJson(graph.column_lineage || []);
 
   const panZoom = svgPanZoomAssets();
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
@@ -1920,8 +2086,17 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .e2e-row:hover { background: var(--vscode-list-hoverBackground); }
        .is-dim { opacity: 0.12; }
        .is-edge-dim { opacity: 0.05; }
+       .is-col-hit rect { stroke: #0891b2 !important; stroke-width: 2.6px !important; }
+       .is-col-edge { stroke: #0891b2 !important; stroke-width: 2.4px !important; opacity: 1 !important; }
        .stage-hidden { display: none; }
        .warn-box { padding: 8px 10px; border: 1px solid var(--vscode-editorWarning-foreground, #b45309); border-radius: 6px; color: var(--vscode-editorWarning-foreground, #b45309); margin-bottom: 12px; font-size: 12px; }
+       .auth-retry-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+       .col-spot-banner { display: none; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 999px; border: 1px solid #0891b2; color: #0891b2; font-size: 11px; font-weight: 600; }
+       .col-spot-banner.is-active { display: inline-flex; }
+       .col-trace-box { padding: 7px 9px; border-radius: 5px; border: 1px solid #0891b2; background: rgba(8, 145, 178, 0.08); display: flex; flex-direction: column; gap: 4px; }
+       .col-trace-step { font-family: var(--vscode-editor-font-family); font-size: 10.5px; line-height: 1.4; }
+       .insp-col-card.is-col-active { border-color: #0891b2; background: rgba(8, 145, 178, 0.14); }
+       .insp-col-badge { font-size: 9.5px; font-weight: 700; color: #0891b2; margin-left: 6px; }
        pre { padding: 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; overflow: auto; }`
     )}
   </head><body>
@@ -1929,6 +2104,10 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       <h2>End-to-End Cross-Stack Lineage: ${escapeHtml(graph.title)}</h2>
       <span class="pill">${graph.nodes.length} nodes</span>
       <span class="pill">${graph.edges.length} edges</span>
+      ${graph.auto_attached_sql_sources && graph.auto_attached_sql_sources.length > 0 ? `<span class="pill" title="${escapeHtml(graph.auto_attached_sql_sources.join(", "))}">Auto-SQL (${graph.auto_attached_sql_sources.length})</span>` : ""}
+      ${graph.runtime_lineage_sources && graph.runtime_lineage_sources.length > 0 ? `<span class="pill" title="${escapeHtml(graph.runtime_lineage_sources.join(", "))}">Runtime (${graph.runtime_lineage_sources.length})</span>` : ""}
+      ${graph.column_lineage && graph.column_lineage.length > 0 ? `<span class="pill">${graph.column_lineage.length} col links</span>` : ""}
+      <span class="col-spot-banner" id="colSpotBanner"><span id="colSpotLabel"></span><button class="btn btn-xs" id="clearColSpotBtn">Clear</button></span>
       ${graph.focus_node ? `<span class="pill">Upstream: ${graph.upstream_count} · Blast Radius: ${graph.downstream_count}</span>` : ""}
       <span class="spacer"></span>
       ${actions?.onExportHtmlPack ? `<button class="btn" id="exportHtmlPack">Export Offline HTML Pack</button>` : ""}
@@ -1953,20 +2132,155 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     <script id="e2eNodesData" type="application/json">${safeNodesJson}</script>
     <script id="e2eEdgesData" type="application/json">${safeEdgesJson}</script>
     <script id="e2ePagesData" type="application/json">${safePagesJson}</script>
+    <script id="e2eColEdgesData" type="application/json">${safeColEdgesJson}</script>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
       document.getElementById("copyMermaid").addEventListener("click", () => vscode.postMessage({ type: "copyMermaid" }));
       const exportBtn = document.getElementById("exportHtmlPack");
       if (exportBtn) exportBtn.addEventListener("click", () => vscode.postMessage({ type: "exportHtmlPack" }));
+      const authBtns = Array.from(document.querySelectorAll(".auth-retry-btn"));
+      authBtns.forEach((btn) => {
+        btn.setAttribute("data-orig-label", btn.textContent || "");
+        btn.addEventListener("click", () => {
+          const cid = btn.getAttribute("data-conn-id") || "";
+          const cname = btn.getAttribute("data-conn-name") || "";
+          authBtns.forEach((b) => { b.disabled = true; });
+          btn.textContent = "Signing in...";
+          vscode.postMessage({ type: "reauthRetry", connectionId: cid, connectionName: cname });
+        });
+      });
+      window.addEventListener("message", (ev) => {
+        if (ev.data && ev.data.type === "reauthFinished") {
+          authBtns.forEach((b) => {
+            b.disabled = false;
+            const orig = b.getAttribute("data-orig-label");
+            if (orig) b.textContent = orig;
+          });
+        }
+      });
       ${panZoom.script}
       (function initE2eInspectorAndSpotlight() {
         const nodesDataEl = document.getElementById("e2eNodesData");
         const edgesDataEl = document.getElementById("e2eEdgesData");
         const pagesDataEl = document.getElementById("e2ePagesData");
+        const colEdgesDataEl = document.getElementById("e2eColEdgesData");
         const inspector = document.getElementById("e2eInspector");
         const allNodes = nodesDataEl ? JSON.parse(nodesDataEl.textContent || "[]") : [];
         const allEdges = edgesDataEl ? JSON.parse(edgesDataEl.textContent || "[]") : [];
         const reportPages = pagesDataEl ? JSON.parse(pagesDataEl.textContent || "[]") : [];
+        const allColEdges = colEdgesDataEl ? JSON.parse(colEdgesDataEl.textContent || "[]") : [];
+        const colSpotBanner = document.getElementById("colSpotBanner");
+        const colSpotLabel = document.getElementById("colSpotLabel");
+        const clearColSpotBtn = document.getElementById("clearColSpotBtn");
+        let colSpotSeed = null;
+        let colSpotNodeIds = new Set();
+        let colSpotPairKeys = new Set();
+        let colSpotPathSteps = [];
+
+        function normCol(c) { return String(c || "").trim().toLowerCase(); }
+        // Pre-indexed O(1) column-lineage adjacency maps for O(V+E) Column Spotlight (M02)
+        const colInAdj = new Map();
+        const colOutAdj = new Map();
+        const colCounts = new Map();
+        allColEdges.forEach((ce) => {
+          const fk = ce.from_node_id + "::" + normCol(ce.from_column);
+          const tk = ce.to_node_id + "::" + normCol(ce.to_column);
+          if (!colOutAdj.has(fk)) colOutAdj.set(fk, []);
+          colOutAdj.get(fk).push(ce);
+          if (!colInAdj.has(tk)) colInAdj.set(tk, []);
+          colInAdj.get(tk).push(ce);
+          colCounts.set(fk, (colCounts.get(fk) || 0) + 1);
+          colCounts.set(tk, (colCounts.get(tk) || 0) + 1);
+        });
+        function colEdgeCountFor(nodeId, colName) {
+          return colCounts.get(nodeId + "::" + normCol(colName)) || 0;
+        }
+        function applyColumnSpotlight(seed) {
+          colSpotSeed = seed;
+          colSpotNodeIds = new Set();
+          colSpotPairKeys = new Set();
+          colSpotPathSteps = [];
+          svgNodes.forEach((n) => n.classList.remove("is-col-hit"));
+          svgEdges.forEach((e) => e.classList.remove("is-col-edge"));
+          if (!seed) {
+            if (colSpotBanner) colSpotBanner.classList.remove("is-active");
+            if (activeId) selectNode(activeId, false);
+            else {
+              svgNodes.forEach((n) => n.classList.remove("is-dim"));
+              svgEdges.forEach((e) => e.classList.remove("is-edge-dim"));
+            }
+            return;
+          }
+          const startKey = seed.nodeId + "::" + normCol(seed.column);
+          const seenUp = new Set([startKey]);
+          const seenDn = new Set([startKey]);
+          const qUp = [startKey];
+          const qDn = [startKey];
+          colSpotNodeIds.add(seed.nodeId);
+          const stepSet = new Set();
+          for (let h = 0; h < qUp.length; h++) {
+            const curKey = qUp[h];
+            for (const ce of colInAdj.get(curKey) || []) {
+              colSpotNodeIds.add(ce.from_node_id);
+              colSpotPairKeys.add(ce.from_node_id + "->" + ce.to_node_id);
+              const sk = ce.from_node_id + "." + ce.from_column + "->" + ce.to_node_id + "." + ce.to_column;
+              if (!stepSet.has(sk)) { stepSet.add(sk); colSpotPathSteps.push(ce); }
+              const nk = ce.from_node_id + "::" + normCol(ce.from_column);
+              if (!seenUp.has(nk)) { seenUp.add(nk); qUp.push(nk); }
+            }
+          }
+          for (let h = 0; h < qDn.length; h++) {
+            const curKey = qDn[h];
+            for (const ce of colOutAdj.get(curKey) || []) {
+              colSpotNodeIds.add(ce.to_node_id);
+              colSpotPairKeys.add(ce.from_node_id + "->" + ce.to_node_id);
+              const sk = ce.from_node_id + "." + ce.from_column + "->" + ce.to_node_id + "." + ce.to_column;
+              if (!stepSet.has(sk)) { stepSet.add(sk); colSpotPathSteps.push(ce); }
+              const nk = ce.to_node_id + "::" + normCol(ce.to_column);
+              if (!seenDn.has(nk)) { seenDn.add(nk); qDn.push(nk); }
+            }
+          }
+          // Bridge report_visual hits to parent report_page and page_uses/page_contains SVG edges
+          const visualToPage = new Map();
+          allEdges.forEach((e) => {
+            if (e.edge_type === "page_contains" && e.from_id && e.to_id) {
+              visualToPage.set(e.to_id, e.from_id);
+            }
+          });
+          colSpotPathSteps.forEach((ce) => {
+            const toNode = nodeById.get(ce.to_node_id);
+            if (toNode && toNode.stage === "report_visual") {
+              const pgId = visualToPage.get(ce.to_node_id);
+              if (pgId) {
+                colSpotNodeIds.add(pgId);
+                colSpotPairKeys.add(ce.from_node_id + "->" + pgId);
+                colSpotPairKeys.add(pgId + "->" + ce.to_node_id);
+              }
+            }
+          });
+          if (colSpotBanner && colSpotLabel) {
+            colSpotLabel.textContent = "Column: " + seed.column + " (" + colSpotNodeIds.size + " nodes · " + colSpotPathSteps.length + " hops)";
+            colSpotBanner.classList.add("is-active");
+          }
+          svgNodes.forEach((n) => {
+            const nid = n.getAttribute("data-id");
+            const hit = colSpotNodeIds.has(nid);
+            n.classList.toggle("is-dim", !hit);
+            n.classList.toggle("is-col-hit", hit);
+          });
+          svgEdges.forEach((e) => {
+            const key = (e.getAttribute("data-from") || "") + "->" + (e.getAttribute("data-to") || "");
+            const hit = colSpotPairKeys.has(key);
+            e.classList.toggle("is-edge-dim", !hit);
+            e.classList.toggle("is-col-edge", hit);
+          });
+        }
+        if (clearColSpotBtn) {
+          clearColSpotBtn.addEventListener("click", () => {
+            applyColumnSpotlight(null);
+            if (activeId) renderInspector(nodeById.get(activeId) || null);
+          });
+        }
         const nodeById = new Map(allNodes.map((n) => [n.id, n]));
         const svgNodes = Array.from(document.querySelectorAll(".e2e-node"));
         const svgEdges = Array.from(document.querySelectorAll(".e2e-edge"));
@@ -2288,6 +2602,27 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                 inspector.appendChild(actRow);
               }
 
+              if (colSpotSeed && colSpotPathSteps.length > 0) {
+                const cbox = el("div", "col-trace-box");
+                const ch = el("div", "insp-box-hdr");
+                ch.appendChild(el("span", "insp-box-lbl", "COLUMN TRACE: " + colSpotSeed.column));
+                const clr = el("button", "btn btn-xs", "Clear");
+                clr.addEventListener("click", () => { applyColumnSpotlight(null); rerender(); });
+                ch.appendChild(clr);
+                cbox.appendChild(ch);
+                colSpotPathSteps.slice(0, 12).forEach((st) => {
+                  const fn = nodeById.get(st.from_node_id);
+                  const tn = nodeById.get(st.to_node_id);
+                  const line =
+                    (fn ? fn.label : st.from_node_id) + "." + st.from_column +
+                    " → " +
+                    (tn ? tn.label : st.to_node_id) + "." + st.to_column +
+                    (st.transform ? " [" + st.transform + "]" : "");
+                  cbox.appendChild(el("div", "col-trace-step", line));
+                });
+                inspector.appendChild(cbox);
+              }
+
               if (node.description && node.description.trim()) {
                 const descBox = el("div", "insp-box" + (descMode === "expanded" ? " is-expanded" : ""));
                 const dhdr = el("div", "insp-box-hdr");
@@ -2501,21 +2836,54 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                   const dashIdx = raw.indexOf(" — ");
                   const head = dashIdx >= 0 ? raw.slice(0, dashIdx) : raw;
                   const desc = dashIdx >= 0 ? raw.slice(dashIdx + 3) : "";
-                  const m = head.match(/^(.+?)\\s*\\(([^()]+)\\)$/);
-                  const colName = m ? m[1] : head;
-                  const colType = m ? m[2] : "";
+                  const openParen = head.endsWith(")") ? head.lastIndexOf(" (") : -1;
+                  const colName = openParen > 0 ? head.slice(0, openParen).trim() : head.trim();
+                  const colType =
+                    openParen > 0 && head.endsWith(")")
+                      ? head.slice(openParen + 2, -1).trim()
+                      : "";
+                  const cleanCol = colName.replace(/^(PK|FK)\\s+/, "").trim();
                   const isLong = desc.length > 130;
-
-                  const card = el("div", "insp-col-card" + (isLong ? " is-clickable" : ""));
+                  const isRealCol =
+                    (node.stage === "pbi_table" || node.stage === "sql_table" || node.stage === "sql_view") &&
+                    Boolean(cleanCol) &&
+                    !cleanCol.includes(":");
+                  const linkCount = isRealCol ? colEdgeCountFor(node.id, cleanCol) : 0;
+                  const isColActive =
+                    colSpotSeed &&
+                    colSpotSeed.nodeId === node.id &&
+                    normCol(colSpotSeed.column) === normCol(cleanCol);
+                  const card = el(
+                    "div",
+                    "insp-col-card" +
+                      (isLong || linkCount > 0 ? " is-clickable" : "") +
+                      (isColActive ? " is-col-active" : "")
+                  );
                   const top = el("div", "insp-col-top");
-                  top.appendChild(el("span", "insp-col-name", colName));
+                  const nameSpan = el("span", "insp-col-name", colName);
+                  if (linkCount > 0) {
+                    nameSpan.appendChild(el("span", "insp-col-badge", linkCount + " link" + (linkCount === 1 ? "" : "s")));
+                  }
+                  top.appendChild(nameSpan);
                   if (colType) top.appendChild(el("span", "insp-col-type", colType));
                   card.appendChild(top);
+                  if (linkCount > 0) {
+                    card.title = "Click to spotlight end-to-end column lineage for " + cleanCol;
+                    card.addEventListener("click", () => {
+                      if (isColActive) {
+                        applyColumnSpotlight(null);
+                      } else {
+                        applyColumnSpotlight({ nodeId: node.id, column: cleanCol });
+                      }
+                      rerender();
+                    });
+                  }
                   if (desc) {
                     card.appendChild(el("div", "insp-col-desc", desc));
                     if (isLong) {
                       const more = el("div", "insp-col-more", "Read more...");
-                      card.addEventListener("click", () => {
+                      more.addEventListener("click", (ev) => {
+                        ev.stopPropagation();
                         const open = card.classList.toggle("is-open");
                         more.textContent = open ? "Show less" : "Read more...";
                       });
@@ -2535,6 +2903,13 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         }
 
         function selectNode(id, allowToggle) {
+          colSpotSeed = null;
+          colSpotNodeIds = new Set();
+          colSpotPairKeys = new Set();
+          colSpotPathSteps = [];
+          if (colSpotBanner) colSpotBanner.classList.remove("is-active");
+          svgNodes.forEach((n) => n.classList.remove("is-col-hit"));
+          svgEdges.forEach((e) => e.classList.remove("is-col-edge"));
           activeId = allowToggle && id === activeId ? null : id;
           if (!activeId) {
             currentTouched = new Set();
@@ -2610,6 +2985,12 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       if (target && actions?.onOpenOrRun) {
         await actions.onOpenOrRun(target, true);
       }
+    } else if (msg.type === "reauthRetry" && typeof msg.connectionId === "string" && actions?.onReauthAndRetry) {
+      try {
+        await actions.onReauthAndRetry(msg.connectionId, String(msg.connectionName || ""));
+      } finally {
+        void panel.webview.postMessage({ type: "reauthFinished" });
+      }
     } else if (msg.type === "openCode" && typeof msg.code === "string") {
       const target = typeof msg.nodeId === "string" ? graph.nodes.find((n) => n.id === msg.nodeId) : undefined;
       if (target && actions?.onOpenOrRun) {
@@ -2627,6 +3008,15 @@ export interface MeasureAuthoringOptions {
   targetLabel: string;
   mode: "tmdl" | "xmla";
   initialSpec: MeasureEditSpec;
+  existingMeasures?: {
+    table_name: string;
+    name: string;
+    expression?: string;
+    description?: string;
+    format_string?: string;
+    display_folder?: string;
+    is_hidden?: boolean;
+  }[];
   onFormatDax: (expr: string) => Promise<string>;
   onPreview: (spec: MeasureEditSpec) => Promise<MeasureEditPreview>;
   onApply: (spec: MeasureEditSpec) => Promise<MeasureEditApplyResult>;
@@ -2641,6 +3031,7 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
   );
   const nonce = crypto.randomBytes(16).toString("hex");
   const safeInit = safeInlineJson(opts.initialSpec);
+  const safeMeasures = safeInlineJson(opts.existingMeasures || []);
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
@@ -2650,7 +3041,9 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
       .field { display: flex; flex-direction: column; gap: 4px; }
       .field label { font-size: 11px; font-weight: 700; opacity: 0.8; }
-      .field input, .field textarea { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 6px 8px; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+      .field input, .field textarea, .field select { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; padding: 6px 8px; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+      .existing-wrap { display: none; }
+      .existing-wrap.is-visible { display: flex; }
       .field textarea { min-height: 140px; resize: vertical; }
       .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
       .btn-primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: 700; }
@@ -2673,8 +3066,9 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       <span class="spacer"></span>
       <button class="btn" id="fmtBtn">Format DAX</button>
       <button class="btn" id="previewBtn">Preview Diff &amp; 36-Rule BPA</button>
-      <button class="btn btn-primary" id="applyBtn">${opts.mode === "tmdl" ? "Save to TMDL" : "Deploy via TMSL"}</button>
+      <button class="btn btn-primary" id="applyBtn" disabled title="Run Preview Diff & BPA Pre-Check before applying">${opts.mode === "tmdl" ? "Save to TMDL" : "Deploy via TMSL"}</button>
     </div>
+    <div class="field mb-10 existing-wrap" id="existingWrap"><label>Load Existing Measure (preserves all metadata)</label><select id="fExisting"></select></div>
     <div class="form-grid">
       <div class="field"><label>Table Name</label><input id="fTable" /></div>
       <div class="field"><label>Measure Name</label><input id="fMeasure" /></div>
@@ -2682,6 +3076,7 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       <div class="field"><label>Display Folder</label><input id="fFolder" placeholder="Finance\\KPIs" /></div>
     </div>
     <div class="field mb-10"><label>Description</label><input id="fDesc" placeholder="Business definition shown in Power BI tooltips" /></div>
+    <div class="field mb-10"><label><input type="checkbox" id="fHidden" /> Hidden measure</label></div>
     <div class="field"><label>DAX Expression</label><textarea id="fExpr"></textarea></div>
     <div id="statusBar" class="status-bar"></div>
     <div id="previewBox" class="preview-box">
@@ -2693,26 +3088,81 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       <div id="findingsWrap"></div>
     </div>
     <script id="initSpec" type="application/json">${safeInit}</script>
+    <script id="existingMeasures" type="application/json">${safeMeasures}</script>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
       const init = JSON.parse(document.getElementById("initSpec").textContent || "{}");
+      const existingList = JSON.parse(document.getElementById("existingMeasures").textContent || "[]");
+      const existingWrap = document.getElementById("existingWrap");
+      const fExisting = document.getElementById("fExisting");
       const fTable = document.getElementById("fTable");
       const fMeasure = document.getElementById("fMeasure");
       const fFmt = document.getElementById("fFmt");
       const fFolder = document.getElementById("fFolder");
       const fDesc = document.getElementById("fDesc");
+      const fHidden = document.getElementById("fHidden");
       const fExpr = document.getElementById("fExpr");
+      const applyBtn = document.getElementById("applyBtn");
       const statusBar = document.getElementById("statusBar");
       const previewBox = document.getElementById("previewBox");
+      let previewSeq = 0;
+      let currentBaseRevision = null;
 
       fTable.value = init.table_name || "";
       fMeasure.value = init.measure_name || "";
       fFmt.value = init.format_string || "";
       fFolder.value = init.display_folder || "";
       fDesc.value = init.description || "";
+      fHidden.checked = Boolean(init.is_hidden);
       fExpr.value = init.expression || "";
 
-      function readSpec() {
+      if (Array.isArray(existingList) && existingList.length > 0 && existingWrap && fExisting) {
+        existingWrap.classList.add("is-visible");
+        const blankOpt = document.createElement("option");
+        blankOpt.value = "";
+        blankOpt.textContent = "— Select existing measure to edit (or type a new measure below) —";
+        fExisting.appendChild(blankOpt);
+        existingList.forEach((m, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(idx);
+          opt.textContent = (m.table_name || "") + " · [" + (m.name || "") + "]";
+          if (
+            init.measure_name &&
+            String(m.name || "").toLowerCase() === String(init.measure_name).toLowerCase() &&
+            (!init.table_name || String(m.table_name || "").toLowerCase() === String(init.table_name).toLowerCase())
+          ) {
+            opt.selected = true;
+          }
+          fExisting.appendChild(opt);
+        });
+        fExisting.addEventListener("change", () => {
+          const idx = Number(fExisting.value);
+          if (!Number.isInteger(idx) || !existingList[idx]) return;
+          const m = existingList[idx];
+          fTable.value = m.table_name || "";
+          fMeasure.value = m.name || "";
+          fFmt.value = m.format_string || "";
+          fFolder.value = m.display_folder || "";
+          fDesc.value = m.description || "";
+          fHidden.checked = Boolean(m.is_hidden);
+          fExpr.value = m.expression || "";
+          invalidatePreview();
+        });
+      }
+
+      function invalidatePreview() {
+        previewSeq += 1;
+        currentBaseRevision = null;
+        applyBtn.disabled = true;
+        previewBox.style.display = "none";
+      }
+
+      [fTable, fMeasure, fFmt, fFolder, fDesc, fExpr].forEach((el) => {
+        el.addEventListener("input", invalidatePreview);
+      });
+      fHidden.addEventListener("change", invalidatePreview);
+
+      function readSpec(expectedRev) {
         return {
           table_name: fTable.value.trim(),
           measure_name: fMeasure.value.trim(),
@@ -2720,6 +3170,8 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
           description: fDesc.value.trim(),
           format_string: fFmt.value.trim(),
           display_folder: fFolder.value.trim(),
+          is_hidden: Boolean(fHidden.checked),
+          expected_revision: expectedRev || null,
         };
       }
 
@@ -2732,12 +3184,17 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
         vscode.postMessage({ type: "format", expression: fExpr.value });
       });
       document.getElementById("previewBtn").addEventListener("click", () => {
+        const reqSeq = ++previewSeq;
+        currentBaseRevision = null;
+        applyBtn.disabled = true;
         showStatus("Running diff & 36-rule BPA pre-check...", false);
-        vscode.postMessage({ type: "preview", spec: readSpec() });
+        vscode.postMessage({ type: "preview", reqSeq, spec: readSpec(null) });
       });
-      document.getElementById("applyBtn").addEventListener("click", () => {
+      applyBtn.addEventListener("click", () => {
+        if (applyBtn.disabled) return;
+        applyBtn.disabled = true;
         showStatus("Applying change...", false);
-        vscode.postMessage({ type: "apply", spec: readSpec() });
+        vscode.postMessage({ type: "apply", spec: readSpec(currentBaseRevision) });
       });
 
       window.addEventListener("message", (ev) => {
@@ -2745,9 +3202,13 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
         if (!msg) return;
         if (msg.type === "formatted") {
           fExpr.value = msg.expression;
-          showStatus("Formatted DAX offline.", false);
+          invalidatePreview();
+          showStatus("Formatted DAX offline. Click Preview Diff before saving.", false);
         } else if (msg.type === "previewResult") {
+          if (typeof msg.reqSeq === "number" && msg.reqSeq !== previewSeq) return;
           const p = msg.preview;
+          currentBaseRevision = p.base_revision || null;
+          applyBtn.disabled = false;
           previewBox.style.display = "block";
           const bpaSummary = document.getElementById("bpaSummary");
           bpaSummary.replaceChildren();
@@ -2794,7 +3255,7 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
         panel.webview.postMessage({ type: "formatted", expression: formatted });
       } else if (msg.type === "preview" && msg.spec) {
         const preview = await opts.onPreview(msg.spec as MeasureEditSpec);
-        panel.webview.postMessage({ type: "previewResult", preview });
+        panel.webview.postMessage({ type: "previewResult", reqSeq: msg.reqSeq, preview });
       } else if (msg.type === "apply" && msg.spec) {
         const result = await opts.onApply(msg.spec as MeasureEditSpec);
         panel.webview.postMessage({ type: "applyResult", result });
@@ -2808,13 +3269,15 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
 export function showDriftSnapshotsPanel(
   modelName: string,
   snapshots: ModelDriftSnapshot[],
-  diff: ModelDriftDiff | null
+  diff: ModelDriftDiff | null,
+  initialTimeMode: "local" | "utc" = "local",
+  onTimeModeChange?: (mode: "local" | "utc") => void
 ): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxSnapshots",
     shortTabTitle("Drift Snapshots", modelName),
     vscode.ViewColumn.Beside,
-    { enableScripts: false, localResourceRoots: [] }
+    { enableScripts: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
   const fmtBytes = (b: number) =>
@@ -2829,7 +3292,7 @@ export function showDriftSnapshotsPanel(
       (s) => `<tr>
         <td><code>${escapeHtml(s.id)}</code></td>
         <td>${escapeHtml(s.connection_name || s.model_name)}</td>
-        <td>${escapeHtml(s.captured_at_utc)}</td>
+        <td><code class="ts-cell" data-utc="${escapeHtml(s.captured_at_utc)}" title="${escapeHtml(s.captured_at_utc)}">${escapeHtml(s.captured_at_utc)}</code></td>
         <td>${fmtBytes(s.total_size_bytes)}</td>
         <td>${s.table_count}</td>
         <td>${s.measure_count}</td>
@@ -2891,20 +3354,95 @@ export function showDriftSnapshotsPanel(
     : `<div class="muted">Capture at least 2 snapshots of the same model to compare memory &amp; schema drift over time.</div>`;
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}';" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
     ${baseStyle(nonce)}
   </head><body>
     <div class="hdr">
       <h2>Model Memory &amp; Schema Drift Snapshots: ${escapeHtml(modelName)}</h2>
       <span class="pill">${snapshots.length} snapshots</span>
+      <span class="spacer"></span>
+      <button class="btn" id="tzToggleBtn" title="Toggle between OS local timezone and UTC">Local</button>
     </div>
     ${diffSection}
     <h3>Saved Snapshots</h3>
     <table>
-      <thead><tr><th>Snapshot ID</th><th>Source</th><th>Captured (UTC)</th><th>Size</th><th>Tables</th><th>Measures</th><th>RI Violations</th><th>BPA Score</th></tr></thead>
+      <thead><tr><th>Snapshot ID</th><th>Source</th><th id="tsHeader">Captured</th><th>Size</th><th>Tables</th><th>Measures</th><th>RI Violations</th><th>BPA Score</th></tr></thead>
       <tbody>${snapRows}</tbody>
     </table>
+    <script nonce="${nonce}">
+      (function () {
+        const vscode = acquireVsCodeApi();
+        let mode = ${initialTimeMode === "utc" ? '"utc"' : '"local"'};
+        const tzShort = (() => {
+          try {
+            const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(new Date());
+            return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
+          } catch { return "Local"; }
+        })();
+        function parseUtc(raw) {
+          const s = String(raw || "").trim();
+          if (!s) return null;
+          if (/^-?\\d{10,13}$/.test(s)) {
+            const num = Number(s);
+            if (Number.isFinite(num)) {
+              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
+              return Number.isNaN(d.getTime()) ? null : d;
+            }
+          }
+          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
+          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
+            norm += "Z";
+          }
+          const d = new Date(norm);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        function renderTs() {
+          const btn = document.getElementById("tzToggleBtn");
+          const hdr = document.getElementById("tsHeader");
+          if (btn) btn.textContent = mode === "local" ? ("Local (" + tzShort + ") ⇄ UTC") : ("UTC ⇄ Local (" + tzShort + ")");
+          if (hdr) hdr.textContent = mode === "local" ? ("Captured (" + tzShort + ")") : "Captured (UTC)";
+          const localFmt = (() => {
+            try {
+              return new Intl.DateTimeFormat(undefined, {
+                year: "numeric", month: "short", day: "2-digit",
+                hour: "2-digit", minute: "2-digit", second: "2-digit",
+                timeZoneName: "short"
+              });
+            } catch { return null; }
+          })();
+          document.querySelectorAll(".ts-cell").forEach((el) => {
+            const raw = el.getAttribute("data-utc") || "";
+            if (!raw) { el.textContent = "—"; return; }
+            const d = parseUtc(raw);
+            if (!d) { el.textContent = raw; return; }
+            let localStr = "";
+            try {
+              localStr = localFmt ? localFmt.format(d) : d.toLocaleString();
+            } catch { localStr = d.toLocaleString(); }
+            if (mode === "utc") {
+              el.textContent = d.toISOString().slice(0, 19).replace("T", " ") + " UTC";
+              el.title = "UTC: " + d.toISOString() + "\\nLocal: " + localStr;
+            } else {
+              el.textContent = localStr;
+              el.title = "Local: " + localStr + "\\nUTC: " + d.toISOString();
+            }
+          });
+        }
+        const toggle = document.getElementById("tzToggleBtn");
+        if (toggle) toggle.addEventListener("click", () => {
+          mode = mode === "local" ? "utc" : "local";
+          vscode.postMessage({ type: "setTimeMode", mode });
+          renderTs();
+        });
+        renderTs();
+      })();
+    </script>
   </body></html>`;
+  panel.webview.onDidReceiveMessage((msg) => {
+    if (msg && msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
+      onTimeModeChange?.(msg.mode);
+    }
+  });
 }
 
 export function showCiGatePanel(report: CiGateReport): void {

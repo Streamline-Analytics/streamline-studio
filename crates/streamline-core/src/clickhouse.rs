@@ -263,8 +263,8 @@ pub async fn execute_query(
             messages: vec![QueryMessage {
                 level: "info".to_string(),
                 text: format!(
-                    "ClickHouse {} plan generated in {} ms.",
-                    if actual_plan { "pipeline" } else { "estimated" },
+                    "ClickHouse {} plan generated in {} ms (does not execute query or emit runtime row counts).",
+                    if actual_plan { "EXPLAIN PIPELINE" } else { "EXPLAIN PLAN (estimated)" },
                     elapsed
                 ),
                 line: None,
@@ -274,7 +274,7 @@ pub async fn execute_query(
             data_scanned_bytes: None,
             plan_tree: parse_clickhouse_explain_text(&raw),
             plan_xml: Some(raw),
-            plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
+            plan_mode: Some(if actual_plan { "pipeline" } else { "estimated" }.to_string()),
             missing_indexes: vec![], server_timings: None, dax_plan: None,
         });
     }
