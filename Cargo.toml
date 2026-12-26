@@ -9,3 +9,8 @@ members = [
 
 [profile.release]
 strip = true
+
+# Clap builds the entire SQL and DAX command tree at startup. Let LLVM reuse
+# its temporary stack slots so debug and test CLIs fit the Windows main stack.
+[profile.dev.package.streamline-cli]
+opt-level = 1

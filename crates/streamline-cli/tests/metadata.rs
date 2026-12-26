@@ -22,6 +22,7 @@ fn run(args: &[&str], requests: Vec<(&str, Value)>, microsoft: bool) -> Vec<Valu
         .env("STREAMLINE_DATA_DIR", &dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = process.stdin.take().unwrap();
@@ -37,7 +38,12 @@ fn run(args: &[&str], requests: Vec<(&str, Value)>, microsoft: bool) -> Vec<Valu
     let output = process.wait_with_output().unwrap();
     assert_eq!(std::fs::read_to_string(&store).unwrap(), original);
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "CLI {args:?} exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     let mut replies: Vec<Value> = std::str::from_utf8(&output.stdout)
         .unwrap()
         .lines()
@@ -167,7 +173,8 @@ save_delta(orders.alias("source"), "Silver.dbo.Orders", mode="overwrite")
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
+        "Offline trace exited with {}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     let html = std::fs::read_to_string(&html_path).unwrap();
