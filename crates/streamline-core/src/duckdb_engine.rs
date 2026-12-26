@@ -7,6 +7,7 @@ use crate::models::{
     ActiveSessionItem, AuthMode, ColumnDef, ColumnItem, ConnectionProfile, ObjectItem,
     PlanOperator, QueryMessage, QueryResultPayload, ResultSetGrid,
 };
+use crate::power_tools::ErCatalog;
 use duckdb::{types::ValueRef, Connection};
 use serde_json::Value;
 use std::time::Instant;
@@ -112,47 +113,92 @@ pub fn list_databases(profile: &ConnectionProfile) -> Result<Vec<String>, String
 
 pub fn list_objects(profile: &ConnectionProfile, database: &str) -> Result<Vec<ObjectItem>, String> {
     let conn = open_duckdb(profile)?;
-    let mut out = Vec::new();
+    Ok(read_objects(&conn, database, false)?.objects)
+}
 
-    let db_filter = if database.trim().is_empty() {
-        String::new()
-    } else {
-        format!(" AND database_name = '{}'", escape_lit(database.trim()))
-    };
-
-    let tq = format!(
-        "SELECT schema_name, table_name FROM duckdb_tables() WHERE NOT internal{} ORDER BY schema_name, table_name",
-        db_filter
+fn read_objects(
+    conn: &Connection,
+    database: &str,
+    include_definitions: bool,
+) -> Result<ErCatalog, String> {
+    // Preserve the explorer's table-then-view ordering. Only request the SQL
+    // text for lineage, where it replaces per-view calls to script_object.
+    let definition = if include_definitions { "sql" } else { "NULL" };
+    let query = format!(
+        "SELECT schema_name, table_name, 'TABLE' AS kind, NULL::VARCHAR AS definition
+         FROM duckdb_tables() WHERE NOT internal AND (?1 = '' OR database_name = ?1)
+         UNION ALL
+         SELECT schema_name, view_name, 'VIEW', {definition}
+         FROM duckdb_views() WHERE NOT internal AND (?1 = '' OR database_name = ?1)
+         ORDER BY kind, schema_name, table_name"
     );
-    if let Ok(mut stmt) = conn.prepare(&tq) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for (schema, name) in rows.flatten() {
-                out.push(ObjectItem {
-                    schema,
-                    name,
-                    kind: "TABLE".to_string(),
-                });
+    let mut stmt = conn
+        .prepare(&query)
+        .map_err(|e| format!("DuckDB catalog failed: {e}"))?;
+    let rows = stmt
+        .query_map([database.trim()], |row| {
+            let item = ObjectItem {
+                schema: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+            };
+            Ok((item, row.get::<_, Option<String>>(3)?))
+        })
+        .map_err(|e| format!("DuckDB catalog failed: {e}"))?;
+    let mut catalog = ErCatalog::default();
+    for row in rows {
+        let (item, ddl) = row.map_err(|e| format!("DuckDB catalog row failed: {e}"))?;
+        if include_definitions {
+            let id = format!("{}.{}", item.schema, item.name).to_ascii_lowercase();
+            catalog.columns.entry(id.clone()).or_default();
+            if item.kind == "VIEW" {
+                catalog.views.insert(id, ddl.unwrap_or_default());
             }
         }
+        catalog.objects.push(item);
     }
+    Ok(catalog)
+}
 
-    let vq = format!(
-        "SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal{} ORDER BY schema_name, view_name",
-        db_filter
-    );
-    if let Ok(mut stmt) = conn.prepare(&vq) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for (schema, name) in rows.flatten() {
-                out.push(ObjectItem {
-                    schema,
-                    name,
-                    kind: "VIEW".to_string(),
-                });
-            }
+pub(crate) fn lineage_catalog(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> Result<ErCatalog, String> {
+    let mut conn = open_duckdb(profile)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("DuckDB catalog snapshot failed: {e}"))?;
+    let mut catalog = read_objects(&tx, database, true)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT schema_name, table_name, column_name, data_type, is_nullable
+         FROM duckdb_columns() WHERE NOT internal AND (?1 = '' OR database_name = ?1)
+         ORDER BY schema_name, table_name, column_index",
+        )
+        .map_err(|e| format!("DuckDB column catalog failed: {e}"))?;
+    let rows = stmt
+        .query_map([database.trim()], |row| {
+            let schema: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let column = ColumnItem {
+                name: row.get(2)?,
+                data_type: row.get(3)?,
+                nullable: row.get::<_, Option<bool>>(4)?.unwrap_or(true),
+                is_primary_key: false,
+            };
+            Ok((format!("{schema}.{name}").to_ascii_lowercase(), column))
+        })
+        .map_err(|e| format!("DuckDB column catalog failed: {e}"))?;
+    for row in rows {
+        let (id, column) = row.map_err(|e| format!("DuckDB column metadata failed: {e}"))?;
+        if let Some(columns) = catalog.columns.get_mut(&id) {
+            columns.push(column);
         }
     }
-
-    Ok(out)
+    drop(stmt);
+    tx.commit()
+        .map_err(|e| format!("DuckDB catalog snapshot failed: {e}"))?;
+    Ok(catalog)
 }
 
 pub fn list_columns(

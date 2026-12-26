@@ -17,6 +17,7 @@
 - Find commands with **Tools** or **Ctrl+Shift+P** (**⌘⇧P** on macOS). Trace setup folds away after the first successful run. Use **Add source** or **Trace setup** to adjust it.
 - Clear a filter directly from an empty catalog. Tree icons keep their size as the explorer narrows. The welcome screen, toolbar and favicon use the app icon, with a short animation that respects reduced motion.
 - Browse large diagrams and definitions without clipping the final nodes or leaving sticky code headers on screen.
+- DuckDB diagrams read views and columns in one transaction so file locks on Windows no longer hide downstream relationships.
 
 ### Extension, CLI and MCP
 

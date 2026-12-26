@@ -798,13 +798,25 @@ pub async fn build_er_lineage(
     build_er_lineage_scoped(profile, database, max_objects, None, None).await
 }
 
-struct ErCatalog {
-    objects: Vec<crate::models::ObjectItem>,
-    views: HashMap<String, String>,
-    columns: HashMap<String, Vec<ColumnItem>>,
+#[derive(Default)]
+pub(crate) struct ErCatalog {
+    pub(crate) objects: Vec<crate::models::ObjectItem>,
+    pub(crate) views: HashMap<String, String>,
+    pub(crate) columns: HashMap<String, Vec<ColumnItem>>,
 }
 
 async fn load_er_catalog(profile: &ConnectionProfile, database: &str) -> Result<ErCatalog, String> {
+    // Opening the same DuckDB file concurrently for every view can lose
+    // definitions to file locks on Windows. Keep a single catalog snapshot.
+    if profile.engine == EngineKind::Duckdb {
+        let profile = profile.clone();
+        let db = database.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            crate::duckdb_engine::lineage_catalog(&profile, &db)
+        })
+        .await
+        .map_err(|e| format!("DuckDB catalog task failed: {e}"))?;
+    }
     // Glue GetTables includes columns. Fetching each table separately would
     // download the entire database catalog again for every table.
     if profile.engine == EngineKind::Athena {
@@ -1974,6 +1986,63 @@ mod tests {
         );
         assert!(!refs.contains(&"first_cte".to_string()));
         assert!(!refs.contains(&"second_cte".to_string()));
+    }
+
+    #[tokio::test]
+    async fn duckdb_catalog_is_consistent_across_many_views_and_schemas() {
+        let path = std::env::temp_dir().join(format!("lineage_{}.duckdb", uuid::Uuid::new_v4()));
+        let profile = make_local_profile(EngineKind::Duckdb, &path);
+        let mut ddl = String::from(
+            "CREATE SCHEMA archive; CREATE SCHEMA sales; CREATE SCHEMA reporting;
+             CREATE TABLE archive.orders (id INTEGER NOT NULL, order_value DECIMAL(18,2));
+             CREATE TABLE sales.orders (id INTEGER);
+             CREATE VIEW sales.vw_sales AS SELECT id FROM sales.orders;",
+        );
+        for i in 0..16 {
+            ddl.push_str(&format!(
+                "CREATE VIEW reporting.orders_{i} AS SELECT id, order_value FROM archive.orders;"
+            ));
+        }
+        ddl.push_str("CREATE VIEW reporting.total AS SELECT sum(order_value) AS total FROM reporting.orders_0;");
+        dispatcher::execute_query(&profile, None, &ddl, 100, false, false)
+            .await
+            .unwrap();
+
+        let db = dispatcher::list_databases(&profile)
+            .await
+            .unwrap()
+            .remove(0);
+        let catalog = load_er_catalog(&profile, &db).await.unwrap();
+        assert_eq!(catalog.objects.len(), 20);
+        assert_eq!(catalog.views.len(), 18);
+        assert_eq!(catalog.columns["sales.orders"].len(), 1);
+        assert!(!catalog.columns["archive.orders"][0].nullable);
+        assert!(load_er_catalog(&profile, "other'db")
+            .await
+            .unwrap()
+            .objects
+            .is_empty());
+        for database in ["", &db] {
+            let graph =
+                build_er_lineage_scoped(&profile, database, 0, Some("archive.orders"), None)
+                    .await
+                    .unwrap();
+            assert_eq!(graph.nodes.len(), 18);
+            assert_eq!(
+                graph.edges.iter().filter(|e| e.kind == "lineage").count(),
+                17
+            );
+            assert!(graph.nodes.iter().all(|n| n.schema != "sales"));
+            for node in &graph.nodes {
+                let names: Vec<_> = node.columns.iter().map(|c| c.name.as_str()).collect();
+                if node.id == "reporting.total" {
+                    assert_eq!(names, ["total"]);
+                } else {
+                    assert_eq!(names, ["id", "order_value"]);
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
