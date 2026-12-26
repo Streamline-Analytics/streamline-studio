@@ -72,6 +72,7 @@ The flag applies to the current command. It leaves saved profiles and Keychain p
    - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` or download the universal `.dmg` for Apple Silicon and Intel. Version 1.2.0 has an ad hoc signature and lacks Apple notarization. Gatekeeper may block the downloaded app.
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
    - **Standard installers** include Windows x64 MSI, Windows x64 and ARM64 EXE, Linux x64 and ARM64 DEB and Linux x64 AppImage (Sigstore / SLSA build provenance attestations + `SHA256SUMS`, verifiable via `gh attestation verify <file> --owner Streamline-Analytics`).
+   - Linux desktop packages, CLI binaries and extension helpers are built on Ubuntu 24.04 for both x64 and ARM64.
 2. **VS Code / Antigravity / Cursor Extension (`.vsix`):**
    - Unified Activity Bar Object Explorer across all 13 engines, `.sql` & `.dax` CodeLens (`Execute` / `Est. Plan` / `Act. Plan` / `Server Timings` / `Format DAX` / `Benchmark`), offline `.vpax` viewer, All Queries Live Trace, Define Measure + Dependencies, Calculation Groups, results grid with XLSX/CSV/Parquet export, and built-in **Language Model Tools (`streamline_*`)** so your editor's existing AI login works immediately.
 3. **`streamline` CLI & MCP Server (`streamline mcp`):**

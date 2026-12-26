@@ -299,7 +299,8 @@ jobs:
 
   build-linux:
     needs: [verify-version-parity]
-    runs-on: ubuntu-latest
+    # AppImage bundles WebKit and GLib from the builder. Match the ARM64 glibc baseline.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
@@ -313,6 +314,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ubuntu-24.04-x64
           workspaces: . -> target
 
       - name: Install Linux Tauri system dependencies
@@ -337,6 +339,9 @@ jobs:
           cp ../target/release/streamline bin/streamline
           chmod +x bin/streamline
           npx -y @vscode/vsce@4.1.1 package --no-dependencies --target linux-x64 -o ../streamline-studio-linux-x64.vsix
+
+      - name: Check the x64 CLI, DEB and bundled AppImage libraries on Ubuntu 24.04
+        run: bash scripts/verify-linux-runtime.sh
 
       - name: Generate SHA-256 Checksums & Optional GPG Signatures (Linux x64)
         env:
@@ -420,6 +425,9 @@ jobs:
           cp ../target/release/streamline bin/streamline
           chmod +x bin/streamline
           npx -y @vscode/vsce@4.1.1 package --no-dependencies --target linux-arm64 -o ../streamline-studio-linux-arm64.vsix
+
+      - name: Check the ARM64 CLI and DEB on Ubuntu 24.04
+        run: bash scripts/verify-linux-runtime.sh
 
       - name: Generate SHA-256 Checksums & Optional GPG Signatures (Linux ARM64)
         env:

@@ -28,6 +28,7 @@
 ### Packages
 
 - macOS universal DMG, Windows x64 MSI, Windows x64 and ARM64 installers and portable ZIPs, Linux x64 and ARM64 Debian packages, and Linux x64 AppImage.
+- Both Linux architectures now use Ubuntu 24.04 as the build baseline. This fixes the x64 AppImage startup failure on Ubuntu 24.04 caused by newer bundled libraries.
 - Windows installers contain the same signed app as the portable ZIPs. Power BI Desktop registration now points to the installed executable.
 - The universal Mac app has an ad hoc signature for integrity checks. This release lacks Apple notarization, so Gatekeeper may block the download.
 - Native CLI and MCP binaries on all six OS and CPU combinations. Windows portable ZIPs include the CLI. The extension includes the matching native binary on Visual Studio Marketplace and Open VSX.
