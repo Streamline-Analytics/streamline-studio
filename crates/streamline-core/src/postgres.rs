@@ -179,8 +179,32 @@ fn decode_pg_numeric_binary(raw: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
+/// Decode raw PostgreSQL cell bytes with explicit error propagation for malformed binary payloads (H14).
+fn decode_pg_fallback_raw(col_name: &str, ty: &Type, raw: Option<&[u8]>) -> Result<Option<String>, String> {
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    if *ty == Type::NUMERIC {
+        let s = decode_pg_numeric_binary(bytes).map_err(|e| {
+            format!(
+                "PostgreSQL NUMERIC decode error on column '{}' (type {}): {}",
+                col_name,
+                ty.name(),
+                e
+            )
+        })?;
+        return Ok(Some(s));
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if !s.bytes().any(|b| b == 0) {
+            return Ok(Some(s.to_string()));
+        }
+    }
+    Ok(Some(format!("<{}>", ty.name())))
+}
+
 /// Fallback `FromSql` adapter that preserves SQL `NULL` (via `Option<PgFallbackText>`) while
-/// decoding PostgreSQL `NUMERIC` losslessly and attempting UTF-8 text on custom/enum types (H14).
+/// decoding PostgreSQL `NUMERIC` losslessly and propagating malformed binary payloads as errors (H14).
 struct PgFallbackText(String);
 
 impl<'a> FromSql<'a> for PgFallbackText {
@@ -188,17 +212,14 @@ impl<'a> FromSql<'a> for PgFallbackText {
         ty: &Type,
         raw: &'a [u8],
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        if *ty == Type::NUMERIC {
-            let s = decode_pg_numeric_binary(raw)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            return Ok(PgFallbackText(s));
+        match decode_pg_fallback_raw("", ty, Some(raw)) {
+            Ok(Some(s)) => Ok(PgFallbackText(s)),
+            Ok(None) => Ok(PgFallbackText(String::new())),
+            Err(e) => Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e,
+            ))),
         }
-        if let Ok(s) = std::str::from_utf8(raw) {
-            if !s.bytes().any(|b| b == 0) {
-                return Ok(PgFallbackText(s.to_string()));
-            }
-        }
-        Ok(PgFallbackText(format!("<{}>", ty.name())))
     }
 
     fn accepts(_ty: &Type) -> bool {
@@ -206,80 +227,74 @@ impl<'a> FromSql<'a> for PgFallbackText {
     }
 }
 
-fn pg_cell_to_string(row: &Row, idx: usize, ty: &Type) -> Option<String> {
+fn pg_cell_to_string(row: &Row, idx: usize, col_name: &str, ty: &Type) -> Result<Option<String>, String> {
+    let map_err = |e: tokio_postgres::Error| {
+        format!(
+            "PostgreSQL decode error on column '{}' (type {}): {}",
+            col_name,
+            ty.name(),
+            e
+        )
+    };
     match *ty {
-        Type::BOOL => row.try_get::<_, Option<bool>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::INT2 => row.try_get::<_, Option<i16>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::INT4 => row.try_get::<_, Option<i32>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::INT8 => row.try_get::<_, Option<i64>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::OID => row.try_get::<_, Option<u32>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::FLOAT4 => row.try_get::<_, Option<f32>>(idx).ok().flatten().map(|v| v.to_string()),
-        Type::FLOAT8 => row.try_get::<_, Option<f64>>(idx).ok().flatten().map(|v| v.to_string()),
+        Type::BOOL => row.try_get::<_, Option<bool>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::INT2 => row.try_get::<_, Option<i16>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::INT4 => row.try_get::<_, Option<i32>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::INT8 => row.try_get::<_, Option<i64>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::OID => row.try_get::<_, Option<u32>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::FLOAT4 => row.try_get::<_, Option<f32>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
+        Type::FLOAT8 => row.try_get::<_, Option<f64>>(idx).map_err(map_err).map(|o| o.map(|v| v.to_string())),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-            row.try_get::<_, Option<String>>(idx).ok().flatten()
+            row.try_get::<_, Option<String>>(idx).map_err(map_err)
         }
         Type::UUID => row
             .try_get::<_, Option<uuid::Uuid>>(idx)
-            .ok()
-            .flatten()
-            .map(|u| u.to_string()),
+            .map_err(map_err)
+            .map(|o| o.map(|u| u.to_string())),
         Type::JSON | Type::JSONB => row
             .try_get::<_, Option<Value>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| v.to_string()),
+            .map_err(map_err)
+            .map(|o| o.map(|v| v.to_string())),
         Type::DATE => row
             .try_get::<_, Option<NaiveDate>>(idx)
-            .ok()
-            .flatten()
-            .map(|d| d.to_string()),
+            .map_err(map_err)
+            .map(|o| o.map(|d| d.to_string())),
         Type::TIME => row
             .try_get::<_, Option<NaiveTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| t.to_string()),
+            .map_err(map_err)
+            .map(|o| o.map(|t| t.to_string())),
         Type::TIMESTAMP => row
             .try_get::<_, Option<NaiveDateTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+            .map_err(map_err)
+            .map(|o| o.map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.f").to_string())),
         Type::TIMESTAMPTZ => row
             .try_get::<_, Option<DateTime<Utc>>>(idx)
-            .ok()
-            .flatten()
-            .map(|dt| dt.to_rfc3339()),
+            .map_err(map_err)
+            .map(|o| o.map(|dt| dt.to_rfc3339())),
         Type::BYTEA => row
             .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(|b| format!("\\x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>())),
+            .map_err(map_err)
+            .map(|o| o.map(|b| format!("\\x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>()))),
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => row
             .try_get::<_, Option<Vec<String>>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::to_string(&v).unwrap_or_default()),
+            .map_err(map_err)
+            .map(|o| o.map(|v| serde_json::to_string(&v).unwrap_or_default())),
         Type::INT4_ARRAY => row
             .try_get::<_, Option<Vec<i32>>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::to_string(&v).unwrap_or_default()),
+            .map_err(map_err)
+            .map(|o| o.map(|v| serde_json::to_string(&v).unwrap_or_default())),
         Type::INT8_ARRAY => row
             .try_get::<_, Option<Vec<i64>>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::to_string(&v).unwrap_or_default()),
+            .map_err(map_err)
+            .map(|o| o.map(|v| serde_json::to_string(&v).unwrap_or_default())),
         Type::NUMERIC => row
             .try_get::<_, Option<PgFallbackText>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| v.0),
-        _ => {
-            // H14: Preserve SQL NULL distinctly (`Ok(None)` -> `None`) while decoding text/custom types cleanly
-            match row.try_get::<_, Option<PgFallbackText>>(idx) {
-                Ok(opt) => opt.map(|v| v.0),
-                Err(_) => Some(format!("<{}>", ty.name())),
-            }
-        }
+            .map_err(map_err)
+            .map(|o| o.map(|v| v.0)),
+        _ => row
+            .try_get::<_, Option<PgFallbackText>>(idx)
+            .map_err(map_err)
+            .map(|o| o.map(|v| v.0)),
     }
 }
 
@@ -647,18 +662,25 @@ pub async fn execute_query(
         while let Some(row_res) = row_stream.next().await {
             let row = row_res.map_err(|e| format!("PostgreSQL row stream failed: {}", e))?;
             total += 1;
-            if out_rows.len() >= max_rows || buffered_bytes >= MAX_RESULT_BYTES {
+            if out_rows.len() >= max_rows {
                 truncated = true;
                 break;
             }
             let mut line = Vec::with_capacity(row.columns().len());
+            let mut row_bytes: usize = 0;
             for (i, c) in row.columns().iter().enumerate() {
-                let cell = pg_cell_to_string(&row, i, c.type_());
+                let cell = pg_cell_to_string(&row, i, c.name(), c.type_())?;
                 if let Some(ref s) = cell {
-                    buffered_bytes = buffered_bytes.saturating_add(s.len());
+                    row_bytes = row_bytes.saturating_add(s.len());
                 }
                 line.push(cell);
             }
+            // H16: Enforce 32 MiB budget BEFORE retaining the proposed row
+            if buffered_bytes.saturating_add(row_bytes) > MAX_RESULT_BYTES {
+                truncated = true;
+                break;
+            }
+            buffered_bytes = buffered_bytes.saturating_add(row_bytes);
             out_rows.push(line);
         }
         drop(row_stream);
@@ -692,21 +714,44 @@ pub async fn execute_query(
         });
     }
 
-    // Multi-statement or DDL/DML via simple_query
-    let simple_msgs = client
-        .simple_query(trimmed)
+    // H16 & M24: Stream multi-statement / DDL / DML messages via `simple_query_raw` with a shared
+    // 32 MiB byte budget AND handle `RowDescription` so empty SELECTs keep their column headers!
+    const MAX_SIMPLE_BYTES: usize = 32 * 1024 * 1024;
+    let simple_stream = client
+        .simple_query_raw(trimmed)
         .await
         .map_err(|e| format!("PostgreSQL execution failed: {}", e))?;
-    let elapsed = start.elapsed().as_millis() as u64;
+    pin_mut!(simple_stream);
 
     let mut result_sets = Vec::new();
     let mut messages = Vec::new();
     let mut cur_cols: Vec<ColumnDef> = Vec::new();
     let mut cur_rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut cur_total: usize = 0;
+    let mut cur_truncated = false;
+    let mut shared_bytes: usize = 0;
 
-    for msg in simple_msgs {
+    while let Some(msg_res) = simple_stream.next().await {
+        let msg = msg_res.map_err(|e| format!("PostgreSQL batch stream failed: {}", e))?;
         match msg {
+            tokio_postgres::SimpleQueryMessage::RowDescription(desc) => {
+                if !cur_cols.is_empty() {
+                    result_sets.push(ResultSetGrid {
+                        columns: std::mem::take(&mut cur_cols),
+                        rows: std::mem::take(&mut cur_rows),
+                        truncated: cur_truncated || cur_total > max_rows,
+                        total_rows_read: cur_total,
+                    });
+                    cur_total = 0;
+                    cur_truncated = false;
+                }
+                for c in desc.iter() {
+                    cur_cols.push(ColumnDef {
+                        name: c.name().to_string(),
+                        data_type: "text".to_string(),
+                    });
+                }
+            }
             tokio_postgres::SimpleQueryMessage::Row(r) => {
                 if cur_cols.is_empty() {
                     for c in r.columns() {
@@ -717,11 +762,19 @@ pub async fn execute_query(
                     }
                 }
                 cur_total += 1;
-                if cur_rows.len() < max_rows {
-                    let vals = (0..r.columns().len())
+                if cur_rows.len() < max_rows && !cur_truncated {
+                    let vals: Vec<Option<String>> = (0..r.columns().len())
                         .map(|i| r.get(i).map(String::from))
                         .collect();
-                    cur_rows.push(vals);
+                    let row_bytes: usize = vals.iter().map(|v| v.as_ref().map_or(0, |s| s.len())).sum();
+                    if shared_bytes.saturating_add(row_bytes) > MAX_SIMPLE_BYTES {
+                        cur_truncated = true;
+                    } else {
+                        shared_bytes = shared_bytes.saturating_add(row_bytes);
+                        cur_rows.push(vals);
+                    }
+                } else {
+                    cur_truncated = true;
                 }
             }
             tokio_postgres::SimpleQueryMessage::CommandComplete(affected) => {
@@ -729,10 +782,11 @@ pub async fn execute_query(
                     result_sets.push(ResultSetGrid {
                         columns: std::mem::take(&mut cur_cols),
                         rows: std::mem::take(&mut cur_rows),
-                        truncated: cur_total > max_rows,
+                        truncated: cur_truncated || cur_total > max_rows,
                         total_rows_read: cur_total,
                     });
                     cur_total = 0;
+                    cur_truncated = false;
                 }
                 messages.push(QueryMessage {
                     level: "info".to_string(),
@@ -743,11 +797,13 @@ pub async fn execute_query(
             _ => {}
         }
     }
+    drop(simple_stream);
+    let elapsed = start.elapsed().as_millis() as u64;
     if !cur_cols.is_empty() {
         result_sets.push(ResultSetGrid {
             columns: cur_cols,
             rows: cur_rows,
-            truncated: cur_total > max_rows,
+            truncated: cur_truncated || cur_total > max_rows,
             total_rows_read: cur_total,
         });
     }
@@ -899,5 +955,13 @@ mod tests {
             nan.extend_from_slice(&w.to_be_bytes());
         }
         assert_eq!(decode_pg_numeric_binary(&nan).unwrap(), "NaN");
+
+        // H14: Boundary test — valid numeric, SQL NULL, malformed binary error, and unsupported binary type
+        assert_eq!(decode_pg_fallback_raw("amount", &Type::NUMERIC, Some(&buf)).unwrap().as_deref(), Some("12345.670"));
+        assert_eq!(decode_pg_fallback_raw("amount", &Type::NUMERIC, None).unwrap(), None);
+        let err = decode_pg_fallback_raw("amount", &Type::NUMERIC, Some(&[0x00, 0x01, 0x00])).unwrap_err();
+        assert!(err.contains("amount") && err.contains("numeric"), "Error must carry column & type context: {}", err);
+        let unsupported = decode_pg_fallback_raw("geo", &Type::POINT, Some(&[0xff, 0x00, 0xfe])).unwrap();
+        assert_eq!(unsupported.as_deref(), Some("<point>"));
     }
 }

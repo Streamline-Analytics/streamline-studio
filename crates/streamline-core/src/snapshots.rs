@@ -33,6 +33,10 @@ pub struct SnapshotMeasureEntry {
     pub expression: String,
 }
 
+fn default_true_snapshot() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDriftSnapshot {
     pub id: String,
@@ -48,6 +52,9 @@ pub struct ModelDriftSnapshot {
     pub bpa_health_score: Option<u8>,
     pub bpa_error_count: usize,
     pub bpa_warning_count: usize,
+    /// M12: False when storage DMVs were absent/failed (e.g. offline TMDL or DMV error)
+    #[serde(default = "default_true_snapshot")]
+    pub storage_metrics_complete: bool,
     #[serde(default)]
     pub tables: Vec<SnapshotTableEntry>,
     #[serde(default)]
@@ -94,6 +101,9 @@ pub struct ModelDriftDiff {
     pub bpa_score_delta: Option<i16>,
     pub table_drifts: Vec<TableDriftItem>,
     pub schema_drifts: Vec<SchemaDriftItem>,
+    /// M12: True when either snapshot lacked complete storage DMV metrics (size deltas suppressed)
+    #[serde(default)]
+    pub storage_metrics_incomplete: bool,
 }
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -220,6 +230,10 @@ pub fn build_snapshot(
         .map(|v| v.tables.iter().map(|t| t.ri_violations).sum())
         .unwrap_or(0);
 
+    let storage_metrics_complete = vertipaq
+        .map(|v| v.summary.storage_metrics_complete)
+        .unwrap_or(false);
+
     ModelDriftSnapshot {
         id,
         model_name: model_name.trim().to_string(),
@@ -234,6 +248,7 @@ pub fn build_snapshot(
         bpa_health_score: bpa.map(|b| b.health_score),
         bpa_error_count: bpa.map(|b| b.error_count).unwrap_or(0),
         bpa_warning_count: bpa.map(|b| b.warning_count).unwrap_or(0),
+        storage_metrics_complete,
         tables,
         columns,
         measures,
@@ -315,16 +330,22 @@ pub fn load_snapshot_by_id(id: &str) -> Result<ModelDriftSnapshot, String> {
 
 /// Compare two snapshots (or saved baseline vs live snapshot) to detect memory bloat & schema/DAX drift.
 pub fn diff_snapshots(before: &ModelDriftSnapshot, after: &ModelDriftSnapshot) -> ModelDriftDiff {
-    let size_delta = signed_delta_u64(after.total_size_bytes, before.total_size_bytes);
-    let size_delta_pct = if before.total_size_bytes == 0 {
-        if after.total_size_bytes == 0 {
-            0.0
-        } else {
-            100.0
-        }
+    let storage_metrics_incomplete = !before.storage_metrics_complete || !after.storage_metrics_complete;
+    let (size_delta, size_delta_pct) = if storage_metrics_incomplete {
+        (0, 0.0)
     } else {
-        let pct = (size_delta as f64 / before.total_size_bytes as f64) * 100.0;
-        (pct * 100.0).round() / 100.0
+        let sd = signed_delta_u64(after.total_size_bytes, before.total_size_bytes);
+        let pct = if before.total_size_bytes == 0 {
+            if after.total_size_bytes == 0 {
+                0.0
+            } else {
+                100.0
+            }
+        } else {
+            let p = (sd as f64 / before.total_size_bytes as f64) * 100.0;
+            (p * 100.0).round() / 100.0
+        };
+        (sd, pct)
     };
     let bpa_score_delta = match (before.bpa_health_score, after.bpa_health_score) {
         (Some(b), Some(a)) => Some(a as i16 - b as i16),
@@ -490,6 +511,7 @@ pub fn diff_snapshots(before: &ModelDriftSnapshot, after: &ModelDriftSnapshot) -
         bpa_score_delta,
         table_drifts,
         schema_drifts,
+        storage_metrics_incomplete,
     }
 }
 
@@ -513,6 +535,7 @@ mod tests {
             bpa_health_score: Some(85),
             bpa_error_count: 0,
             bpa_warning_count: 2,
+            storage_metrics_complete: true,
             tables: vec![SnapshotTableEntry {
                 name: "FactSales".into(),
                 rows: 100_000,
@@ -547,5 +570,14 @@ mod tests {
         assert_eq!(diff.bpa_score_delta, Some(7));
         assert_eq!(diff.table_drifts.len(), 1);
         assert!(diff.schema_drifts.iter().any(|d| d.object_type == "measure" && d.status == "modified"));
+
+        // M12: Incomplete storage capture suppresses bogus -100% memory drop delta
+        let mut s_incomplete = s1.clone();
+        s_incomplete.total_size_bytes = 0;
+        s_incomplete.storage_metrics_complete = false;
+        let diff_inc = diff_snapshots(&s1, &s_incomplete);
+        assert!(diff_inc.storage_metrics_incomplete);
+        assert_eq!(diff_inc.size_delta_bytes, 0);
+        assert_eq!(diff_inc.size_delta_pct, 0.0);
     }
 }

@@ -1,8 +1,8 @@
 {
   "name": "streamline-studio",
-  "displayName": "Streamline Studio — 13-Engine SQL & DAX Studio (Fabric, Power BI, Athena, Snowflake, Databricks, Postgres, BigQuery & DuckDB)",
-  "description": "Pure-Rust 13-engine SQL & DAX Management Studio & MCP server inside VS Code, Antigravity & Cursor — End-to-End Lineage (Sources -> Notebooks/Pipelines -> SQL -> DAX -> Live Reports & Exact Chart Wireframe), Cross-Platform TMDL/XMLA Measure Authoring, 36-Rule BPA, Drift Snapshots & CI Gate.",
-  "version": "1.1.0",
+  "displayName": "Streamline Studio — SQL, DAX & Data Lineage",
+  "description": "Query 13 engines, explore Microsoft Fabric and Power BI, trace reports to SQL and Athena, and inspect DAX, VertiPaq and execution plans. Includes a native CLI and MCP server.",
+  "version": "1.2.0",
   "publisher": "streamline-analytics",
   "license": "MS-PL",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",
@@ -145,7 +145,7 @@
       },
       {
         "command": "streamline.newQuery",
-        "title": "Streamline: New SQL Query",
+        "title": "Streamline: New SQL or DAX Query",
         "icon": "$(new-file)"
       },
       {
@@ -310,7 +310,7 @@
       },
       {
         "command": "streamline.daxE2eLineage",
-        "title": "Streamline: End-to-End Lineage (SQL Lakehouse → Views → DAX → PBIP Report)",
+        "title": "Streamline: End-to-End Lineage (Fabric, Athena, SQL and Power BI)",
         "icon": "$(type-hierarchy-sub)"
       },
       {
@@ -525,7 +525,7 @@
         },
         {
           "command": "streamline.copyQualifiedName",
-          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure || viewItem == column || viewItem =~ /^database/)",
+          "when": "view == streamline.explorer && (viewItem == table || viewItem == view || viewItem == routine || viewItem == measure || viewItem == fabricItem || viewItem == column || viewItem =~ /^database/)",
           "group": "3_copy@1"
         },
         {
@@ -799,15 +799,15 @@
             "database": { "type": "string", "description": "Database / Lakehouse / Catalog name" },
             "focus_object": { "type": "string", "description": "Optional schema.table or view name to isolate its upstream & downstream lineage" },
             "schema_filter": { "type": "string", "description": "Optional schema name filter" },
-            "max_objects": { "type": "number", "description": "Maximum tables/views to include (default 40)" }
+            "max_objects": { "type": "integer", "minimum": 0, "description": "Maximum tables/views to include (default 40, 0 for all)" }
           },
           "required": ["connection"]
         }
       },
       {
         "name": "streamline_dax_e2e_lineage",
-        "displayName": "Streamline: End-to-End Cross-Stack Lineage (Sources → Notebooks → SQL → DAX → Live Reports)",
-        "modelDescription": "Trace full end-to-end lineage across Source Systems -> Notebooks/Pipelines/Procs (all 13 Tier 1 & Tier 2 engines + local Git repos) -> SQL tables/views -> Semantic Model tables -> DAX measures -> Report Pages (Visible/Hidden/Tooltip/Drillthrough) -> Exact Report Visuals (with binding roles & wireframe coords) + Unused Measures & Orphan Columns Audit.",
+        "displayName": "Streamline: Cross-stack lineage for Fabric, SQL, DAX and Power BI",
+        "modelDescription": "Trace a report visual, measure or table through models, views, SQL catalogs and supported Fabric Copy Jobs, pipelines and notebooks. Inspect coverage and warnings for incomplete definitions.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -815,7 +815,7 @@
             "database": { "type": "string", "description": "Semantic model name or '__ALL__' for all models in workspace" },
             "pbi_sources": {
               "type": "array",
-              "description": "Optional list of multiple Power BI workspaces (up to 24) to trace simultaneously",
+              "description": "Optional list of multiple Power BI workspaces to trace simultaneously",
               "items": {
                 "type": "object",
                 "properties": {
@@ -829,6 +829,7 @@
             "report_path": { "type": "string", "description": "Optional explicit .Report folder or .pbix file path" },
             "sql_connection": { "type": "string", "description": "Optional saved SQL Warehouse/Lakehouse connection to expand upstream SQL views" },
             "sql_database": { "type": "string" },
+            "sql_max_objects": { "type": "integer", "minimum": 0, "description": "SQL objects per source (default 80, 0 for all)" },
             "sql_sources": {
               "type": "array",
               "description": "Optional list of multiple upstream SQL connections/databases across workspaces (e.g. Bronze + Silver + Gold Lakehouses)",
@@ -896,13 +897,14 @@
         "streamline.scratchQueryFiles": {
           "type": "boolean",
           "default": true,
-          "description": "Back generated SQL tabs (New Query, Select Top 100, View Definition, AI SQL) with real .sql files in ~/.streamline-studio/queries/ so Claude Code, Codex, Cursor, Cline, and Antigravity can edit them directly without Cmd+S."
+          "description": "Store generated SQL and DAX query tabs in ~/.streamline-studio/queries/ so local tools can edit them. Disable for untitled editors."
         }
       }
     }
   },
   "scripts": {
     "build": "tsc -p ./",
+    "test": "npm run build && node --test",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {

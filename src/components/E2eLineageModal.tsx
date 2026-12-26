@@ -1,8 +1,15 @@
+import { measureTarget } from "../../vscode-extension/src/measureTarget";
+import { shortcut } from "../utils/shortcuts";
+import { glueIssue, isUpstreamSource, traceLimit } from "../../vscode-extension/src/traceSources";
+import { modelForDatabase } from "../../vscode-extension/src/fabricModels";
+import { dependencyRanks, lineageLanes } from "../../vscode-extension/src/lineageLanes";
+import { sqlPreviewTarget } from "../../vscode-extension/src/sqlPreview";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Workflow,
+  SlidersHorizontal,
   Copy,
   RefreshCw,
   X,
@@ -30,8 +37,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { ColumnLineageEdge, ConnectionProfile, E2eLineageGraph, E2eLineageNode, ReportPageLayout, ReportVisualWireframeItem } from "../types";
-import { useResizableModal } from "../hooks/useResizableModal";
-import { useCanvasPanZoom } from "../hooks/useCanvasPanZoom";
+import { useAnalysisView } from "../hooks/useAnalysisView";
+import { useCanvasPanZoom, useCanvasViewport } from "../hooks/useCanvasPanZoom";
 
 interface SqlSourceItem {
   key: string;
@@ -40,7 +47,10 @@ interface SqlSourceItem {
 }
 
 interface Props {
+  tabId: string;
   allConnections: ConnectionProfile[];
+  loadDatabases: (connection: ConnectionProfile, refresh?: boolean) => Promise<string[]>;
+  onLabel: (label: string) => void;
   initialPbiProfile?: ConnectionProfile | null;
   initialPbiDatabase?: string;
   initialSqlProfile?: ConnectionProfile | null;
@@ -48,6 +58,7 @@ interface Props {
   initialTmdlPath?: string | null;
   initialFocusNode?: string | null;
   initialAutoAttachSql?: boolean;
+  initialAutoRun?: boolean;
   onOpenCode?: (
     code: string,
     title: string,
@@ -76,6 +87,31 @@ interface PositionedE2eNode {
   collapsedCount?: number;
 }
 
+type FocusChoice = Pick<E2eLineageNode, "id" | "label" | "stage" | "subtitle">;
+
+// A focused graph only contains the selected lineage, but its report layouts
+// still identify every chart, including charts on other pages.
+function withReportVisuals(nodes: FocusChoice[], pages?: ReportPageLayout[]): FocusChoice[] {
+  if (!pages?.length) return nodes;
+  const choices = new Map(nodes.map((n) => [n.id, n]));
+  for (const page of pages) {
+    const counts = new Map<string, number>();
+    for (const v of page.visuals) {
+      const key = v.title.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const [index, v] of page.visuals.entries()) {
+      const repeated = (counts.get(v.title.toLowerCase()) ?? 0) > 1;
+      const location = [page.page_name, page.report_name, repeated && `Visual ${index + 1}`, v.is_hidden && "Hidden"];
+      choices.set(v.node_id, {
+        id: v.node_id, label: v.title || v.visual_type, stage: "report_visual",
+        subtitle: location.filter(Boolean).join(" · "),
+      });
+    }
+  }
+  return Array.from(choices.values());
+}
+
 interface StageBand {
   key: string;
   stage: string;
@@ -100,7 +136,7 @@ const STAGE_ORDER = [
 
 const STAGE_META: Record<string, { title: string; short: string; accent: string }> = {
   source_system: { title: "SOURCE SYSTEMS", short: "Source System", accent: "#0284c7" },
-  upstream_code: { title: "NOTEBOOKS / PIPELINES / PROCS", short: "Notebook / Proc", accent: "#ea580c" },
+  upstream_code: { title: "COPY JOBS / PIPELINES / NOTEBOOKS / PROCS", short: "Job / Notebook / Proc", accent: "#ea580c" },
   sql_table: { title: "TABLES & LAKEHOUSES", short: "Table / Source", accent: "var(--accent-sql)" },
   sql_view: { title: "SQL VIEWS", short: "SQL View", accent: "var(--accent-fabric)" },
   upstream_model: { title: "MODELS / DATAFLOWS / SHEETS", short: "Upstream Layer", accent: "#d97706" },
@@ -225,8 +261,84 @@ function formatPowerQueryM(raw: string): string {
   return out.join("\n").trim();
 }
 
+// Keep the full result searchable, mounting another batch only on demand.
+function usePageSize(key: unknown, filter: string, step = 120) {
+  const [count, setCount] = useState(step);
+  useEffect(() => setCount(step), [key, filter, step]);
+  const more = (total: number, label: string) => total > count ? (
+    <button type="button" className="btn" style={{ flexShrink: 0, alignSelf: "center" }}
+      onMouseDown={(e) => e.preventDefault()} onClick={() => setCount((n) => n + step)}>
+      Show more {label} ({count} of {total})
+    </button>
+  ) : null;
+  return { count, more };
+}
+
+const gapLabels = {
+  definition_unavailable: "Definition unavailable. Check access and refresh the workspace.",
+  no_static_links: "No static links found. Runtime parameters may determine the inputs or outputs.",
+  maintenance_only: "Only maintenance was detected. No data consumer was found in this trace.",
+  no_consumer: "No consumer found in this trace. Check other workspaces and dynamic table names.",
+};
+
+function FabricSummary({ graph, inspect }: {
+  graph: E2eLineageGraph;
+  inspect: (node: E2eLineageNode) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const page = usePageSize(graph, query, 50);
+  const coverage = graph.fabric_coverage;
+  const gaps = useMemo(() => {
+    if (!coverage) return [];
+    const term = query.trim().toLowerCase();
+    return graph.nodes.filter((n) => {
+      const reason = coverage.gaps[n.id];
+      return reason && (!term || `${n.label} ${n.subtitle} ${gapLabels[reason]}`.toLowerCase().includes(term));
+    });
+  }, [graph, coverage, query]);
+  if (!coverage) return null;
+  const incomplete = coverage.definitions_loaded < coverage.total_items || coverage.unresolved_calls > 0;
+  return (
+    <details className="fabric-coverage">
+      <summary>
+        <strong style={{ color: incomplete ? "var(--accent-warn)" : "var(--text-primary)" }}>Fabric coverage</strong>
+        {" · "}{coverage.definitions_loaded}/{coverage.total_items} definitions loaded
+        {" · "}{coverage.unlinked_items} without static links
+        {coverage.unresolved_calls > 0 && ` · ${coverage.unresolved_calls} unresolved calls`}
+        {coverage.copy_destinations > 0 && ` · ${coverage.copy_destinations} copy destinations · ${coverage.maintenance_only} maintenance only · ${coverage.no_consumer} without a known consumer`}
+      </summary>
+      <div>
+        <p>
+          Counts cover Copy Jobs, pipelines and notebooks across the full trace.
+          {graph.focus_node && " Only gaps in the focused diagram appear below."}
+          {" "}Dynamic references and inaccessible workspaces can leave links unresolved.
+        </p>
+        {Object.keys(coverage.gaps).length > 0 && <>
+          <input className="text-input" type="search" placeholder="Filter gaps by item or reason"
+            aria-label="Filter Fabric coverage gaps" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {gaps.slice(0, page.count).map((n) => (
+            <button type="button" className="coverage-row" key={n.id}
+              onClick={(e) => {
+                e.currentTarget.closest("details")?.removeAttribute("open");
+                inspect(n);
+              }}>
+              <strong title={n.subtitle}>{n.label}</strong>
+              <span>{gapLabels[coverage.gaps[n.id]]}</span>
+            </button>
+          ))}
+          {gaps.length === 0 && <p>No matching gaps.</p>}
+          {page.more(gaps.length, "gaps")}
+        </>}
+      </div>
+    </details>
+  );
+}
+
 export const E2eLineageModal: React.FC<Props> = ({
+  tabId,
+  onLabel,
   allConnections,
+  loadDatabases,
   initialPbiProfile,
   initialPbiDatabase = "",
   initialSqlProfile,
@@ -234,6 +346,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   initialTmdlPath = null,
   initialFocusNode = null,
   initialAutoAttachSql = false,
+  initialAutoRun = false,
   onOpenCode,
   onEditMeasure,
   onToast,
@@ -249,7 +362,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   );
 
   const [pbiConnId, setPbiConnId] = useState<string>(
-    initialPbiProfile?.id ?? pbiConns[0]?.id ?? ""
+    initialPbiProfile?.id ?? (initialSqlProfile ? "" : pbiConns[0]?.id ?? "")
   );
   const [pbiDb, setPbiDb] = useState<string>(
     initialPbiDatabase || initialPbiProfile?.database || pbiConns[0]?.database || ""
@@ -268,16 +381,23 @@ export const E2eLineageModal: React.FC<Props> = ({
       },
     ];
   });
-  const [draftSqlConnId, setDraftSqlConnId] = useState<string>(sqlConns[0]?.id ?? "");
-  const [draftSqlDb, setDraftSqlDb] = useState<string>(sqlConns[0]?.database ?? "");
+  const [draftSqlConnId, setDraftSqlConnId] = useState("");
+  const [draftSqlDb, setDraftSqlDb] = useState("");
   const [draftSqlDbs, setDraftSqlDbs] = useState<string[]>([]);
+  const [draftDbStatus, setDraftDbStatus] = useState<"loading" | "ready" | "failed">("ready");
+  const [draftDbIssue, setDraftDbIssue] = useState("");
+  const [draftDbRetry, setDraftDbRetry] = useState(0);
+  const forceDraftReload = useRef(false);
+  const [setupOpen, setSetupOpen] = useState(true);
   const [showAddSqlPicker, setShowAddSqlPicker] = useState<boolean>(false);
 
   const [tmdlPath, setTmdlPath] = useState<string | null>(initialTmdlPath);
   const [reportPath, setReportPath] = useState<string | null>(null);
   const [repoPath, setRepoPath] = useState<string | null>(null);
   const [includeLiveReports, setIncludeLiveReports] = useState<boolean>(!!initialAutoAttachSql);
-  const [includeUpstreamCode, setIncludeUpstreamCode] = useState<boolean>(!!initialAutoAttachSql);
+  const [includeUpstreamCode, setIncludeUpstreamCode] = useState<boolean>(
+    !!initialAutoAttachSql || !!initialPbiProfile || initialSqlProfile?.engine === "fabric"
+  );
   const [autoAttachSql, setAutoAttachSql] = useState<boolean>(!!initialAutoAttachSql);
   const [reauthBusyId, setReauthBusyId] = useState<string | null>(null);
   const [columnSpotlightSeed, setColumnSpotlightSeed] = useState<{
@@ -287,14 +407,21 @@ export const E2eLineageModal: React.FC<Props> = ({
   const [collapsedStages, setCollapsedStages] = useState<Set<string>>(() => new Set());
   const [showUnusedAudit, setShowUnusedAudit] = useState<boolean>(false);
   const [unusedFilter, setUnusedFilter] = useState<string>("");
-  const [viewport, setViewport] = useState({ left: 0, top: 0, width: 1400, height: 800 });
   const [focusNode, setFocusNode] = useState<string>(initialFocusNode || "");
   const [focusSearch, setFocusSearch] = useState<string>("");
+  const [limitOverride, setSqlObjectLimit] = useState<number | null>(null);
+  const sqlObjectLimit = limitOverride ?? traceLimit(sqlSources.map(s => s.profile.engine), !!pbiConnId || autoAttachSql);
   const [focusOpen, setFocusOpen] = useState<boolean>(false);
-  const [allNodeChoices, setAllNodeChoices] = useState<{ id: string; label: string; stage: string; subtitle: string }[]>([]);
+  const [fullNodeChoices, setAllNodeChoices] = useState<FocusChoice[]>([]);
   const focusBoxRef = useRef<HTMLDivElement | null>(null);
 
   const [graph, setGraph] = useState<E2eLineageGraph | null>(null);
+  // A direct item trace has no preceding workspace trace. Search its actual
+  // nodes until a full trace supplies the wider index.
+  const allNodeChoices = useMemo(() => withReportVisuals(
+    fullNodeChoices.length ? fullNodeChoices : graph?.nodes ?? [], graph?.report_pages
+  ), [fullNodeChoices, graph]);
+  const focusPage = usePageSize(graph, focusSearch);
   const [loading, setLoading] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -305,11 +432,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     reportName: string;
     visual: ReportVisualWireframeItem;
   } | null>(null);
-  const { modalRef, maximized, toggleMaximize, onHeaderMouseDown, startResize, modalStyle, headerChromeStyle } =
-    useResizableModal({
-      defaultWidth: 1440,
-      defaultHeight: 900,
-    });
+  const { surfaceProps, maximized, toggleMaximize, onHeaderMouseDown } = useAnalysisView();
   const [inspectorWidth, setInspectorWidth] = useState(365);
   const splitCleanupRef = useRef<(() => void) | null>(null);
 
@@ -353,9 +476,12 @@ export const E2eLineageModal: React.FC<Props> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      invoke("cancel_e2e_trace").catch(() => {});
+      // Strict Mode can remount this same effect before the first job starts.
+      queueMicrotask(() => {
+        if (!mountedRef.current) invoke("cancel_e2e_trace", { tabId }).catch(() => {});
+      });
     };
-  }, []);
+  }, [tabId]);
 
   useEffect(() => {
     if (!loading) {
@@ -373,7 +499,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   const cancelTrace = async () => {
     reqSeqRef.current++;
     try {
-      await invoke("cancel_e2e_trace");
+      await invoke("cancel_e2e_trace", { tabId });
     } catch {
       // ignore if already finished
     }
@@ -393,26 +519,42 @@ export const E2eLineageModal: React.FC<Props> = ({
     return () => document.removeEventListener("mousedown", onDocDown);
   }, [focusOpen]);
 
-  const filteredNodeChoices = useMemo(() => {
+  const { filteredNodeChoices, exactChoices } = useMemo(() => {
     const q = focusSearch.trim().toLowerCase();
-    if (!q) return allNodeChoices;
-    return allNodeChoices.filter((c) => {
+    if (!q) return { filteredNodeChoices: allNodeChoices, exactChoices: [] };
+    const exact: FocusChoice[] = [];
+    const partial: FocusChoice[] = [];
+    for (const c of allNodeChoices) {
+      const label = c.label.toLowerCase();
+      const id = c.id.toLowerCase();
       const stageShort = (STAGE_META[c.stage]?.short ?? c.stage).toLowerCase();
-      return (
-        c.label.toLowerCase().includes(q) ||
-        c.subtitle.toLowerCase().includes(q) ||
-        c.id.toLowerCase().includes(q) ||
-        stageShort.includes(q)
-      );
-    });
+      if (id === q || label === q) exact.push(c);
+      else if (label.includes(q) || c.subtitle.toLowerCase().includes(q) || id.includes(q) || stageShort.includes(q)) {
+        partial.push(c);
+      }
+    }
+    return { filteredNodeChoices: exact.concat(partial), exactChoices: exact };
   }, [allNodeChoices, focusSearch]);
+
+  const matches = exactChoices.length ? exactChoices : filteredNodeChoices;
+  const multipleVisuals = !!focusSearch.trim() && matches.length > 1
+    && matches.every((c) => c.stage === "report_visual" && c.label.toLowerCase() === matches[0].label.toLowerCase());
+  const needsChoice = multipleVisuals || exactChoices.length > 1;
+  const ambiguousTitle = useMemo(() => {
+    if (!graph?.focus_node?.startsWith("visual:") || focusNode.startsWith("visual:")) return "";
+    const title = graph.nodes.find((n) => n.id === graph.focus_node)?.label;
+    if (!title || focusNode.trim().toLowerCase() !== title.toLowerCase()) return "";
+    return allNodeChoices.some((n) => n.stage === "report_visual" && n.id !== graph.focus_node
+      && n.label.toLowerCase() === title.toLowerCase()) ? title : "";
+  }, [graph, focusNode, allNodeChoices]);
 
   const activeFocusLabel = useMemo(() => {
     if (!focusNode) return "";
     const match =
       allNodeChoices.find((c) => c.id === focusNode) ??
       graph?.nodes.find((n) => n.id === focusNode);
-    return match ? match.label : focusNode;
+    if (match?.stage === "report_visual") return `${match.label} — ${match.subtitle}`;
+    return match ? match.label : /^visual:/i.test(focusNode) ? "Report visual" : focusNode;
   }, [focusNode, allNodeChoices, graph]);
 
   const applyFocusChoice = (val: string) => {
@@ -460,6 +602,36 @@ export const E2eLineageModal: React.FC<Props> = ({
     () => sqlConns.find((c) => c.id === draftSqlConnId) ?? null,
     [sqlConns, draftSqlConnId]
   );
+  const sqlFolders = useMemo(() => {
+    const folders = new Map<string, ConnectionProfile[]>();
+    for (const c of sqlConns) {
+      const folder = c.group?.trim() || "";
+      const group = folders.get(folder) ?? [];
+      group.push(c);
+      folders.set(folder, group);
+    }
+    return folders;
+  }, [sqlConns]);
+  const siblingSources = draftSqlConn?.group?.trim()
+    ? (sqlFolders.get(draftSqlConn.group.trim()) ?? []).filter((c) => c.engine !== draftSqlConn.engine)
+    : [];
+  const chooseSqlConnection = (id: string) => {
+    // Never offer a database from the previous connection during discovery.
+    setDraftDbIssue("");
+    setDraftSqlDb("");
+    setDraftSqlDbs([]);
+    setDraftDbStatus(id ? "loading" : "ready");
+    setDraftSqlConnId(id);
+  };
+  const openSourcePicker = () => {
+    setSetupOpen(true);
+    const attached = sqlSources.at(-1)?.profile;
+    const folder = selectedPbiGroupConns[0]?.group?.trim();
+    // Opening the picker should not sign in to an unrelated client.
+    const initial = attached ?? (folder ? sqlFolders.get(folder)?.[0] : sqlConns.length === 1 ? sqlConns[0] : null);
+    chooseSqlConnection(initial?.id ?? "");
+    setShowAddSqlPicker(true);
+  };
 
   // Race-safe database list loading for Power BI connection (skip in offline PBIP/TMDL mode)
   useEffect(() => {
@@ -468,7 +640,7 @@ export const E2eLineageModal: React.FC<Props> = ({
       return;
     }
     let active = true;
-    invoke<string[]>("list_databases", { profile: selectedPbiConn })
+    loadDatabases(selectedPbiConn)
       .then((dbs) => {
         if (!active || !mountedRef.current) return;
         setPbiDbs(dbs);
@@ -482,19 +654,21 @@ export const E2eLineageModal: React.FC<Props> = ({
     };
   }, [selectedPbiConn?.id, tmdlPath]);
 
-  // Race-safe database list loading for draft SQL workspace picker (only when user opens "+ Add SQL")
+  // Race-safe database list loading for draft SQL workspace picker (only when user opens "+ Add source")
   useEffect(() => {
-    if (!showAddSqlPicker || !draftSqlConn) {
-      setDraftSqlDbs([]);
-      setDraftSqlDb("");
-      return;
-    }
+    if (!showAddSqlPicker || !draftSqlConn) return;
     let active = true;
-    setDraftSqlDb(draftSqlConn.database || "");
-    invoke<string[]>("list_databases", { profile: draftSqlConn })
+    setDraftDbStatus("loading");
+    setDraftDbIssue("");
+    setDraftSqlDbs([]);
+    setDraftSqlDb(draftSqlConn.database?.trim() || "");
+    const refresh = forceDraftReload.current;
+    forceDraftReload.current = false;
+    loadDatabases(draftSqlConn, refresh)
       .then((dbs) => {
         if (!active || !mountedRef.current) return;
         setDraftSqlDbs(dbs);
+        setDraftDbStatus("ready");
         setDraftSqlDb((cur) => {
           // Prefer an unattached database (Bronze / Raw / Mirror / Gold first!) so users can attach Bronze in 1 click
           const attachedSet = new Set(
@@ -503,19 +677,41 @@ export const E2eLineageModal: React.FC<Props> = ({
               .map((s) => s.database.toLowerCase())
           );
           const unattached = dbs.filter((d) => !attachedSet.has(d.toLowerCase()) && d.toLowerCase() !== "master");
-          const bronzePick = unattached.find((d) => /\b(bronze|raw|landing|mirror|staging)\b/i.test(d));
+          const bronzePick = unattached.find((d) => isUpstreamSource(d));
           if (bronzePick) return bronzePick;
           if (cur && dbs.includes(cur) && !attachedSet.has(cur.toLowerCase())) return cur;
           return unattached[0] || dbs[0] || cur;
         });
       })
-      .catch(() => {
-        if (active && mountedRef.current) setDraftSqlDbs([]);
+      .catch((err) => {
+        if (!active || !mountedRef.current) return;
+        setDraftDbStatus("failed");
+        setDraftDbIssue(glueIssue(err));
       });
     return () => {
       active = false;
     };
-  }, [draftSqlConn?.id, showAddSqlPicker]);
+  }, [draftSqlConn?.id, showAddSqlPicker, draftDbRetry]);
+
+  const gluePicker = draftSqlConn?.engine === "athena";
+  const glueOptions = draftSqlDbs.length ? draftSqlDbs : draftSqlDb ? [draftSqlDb] : [];
+  const reloadDraft = () => {
+    forceDraftReload.current = true;
+    setDraftDbRetry((v) => v + 1);
+  };
+  const signInDraft = async () => {
+    if (!draftSqlConn || reauthBusyId) return;
+    setReauthBusyId(draftSqlConn.id);
+    setDraftDbIssue("Waiting for AWS sign-in…");
+    try {
+      await invoke("reauthenticate_connection", { profile: draftSqlConn });
+      if (mountedRef.current) reloadDraft();
+    } catch {
+      if (mountedRef.current) setDraftDbIssue("AWS sign-in didn’t finish. Try signing in again.");
+    } finally {
+      if (mountedRef.current) setReauthBusyId(null);
+    }
+  };
 
   const runTrace = async (opts?: {
     overrideTmdl?: string | null;
@@ -551,29 +747,42 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
 
     const seq = ++reqSeqRef.current;
+    // N07: Freeze the exact trace request payload on the graph so Sign In & Retry replays ONLY the
+    // original trace inputs (never picking up unsaved pending form changes!)
+    const frozenPayload = {
+      tabId,
+      profile: effTmdl || effMultiPbi.length > 0 || !effPbiConn ? null : modelForDatabase(effPbiConn, effPbiDb),
+      database: effTmdl || effMultiPbi.length > 0 ? null : effPbiDb || effPbiConn?.database || null,
+      pbiSources:
+        effTmdl || effMultiPbi.length === 0
+          ? null
+          : effMultiPbi.map((c) => ({ profile: modelForDatabase(c, "__ALL__"), database: "__ALL__" })),
+      tmdlPath: effTmdl || null,
+      reportPath: effReport || null,
+      sqlSources: effSources.map((s) => ({ profile: s.profile, database: s.database })),
+      sqlMaxObjects: sqlObjectLimit,
+      focusNode: effFocus.trim() ? effFocus.trim() : null,
+      includeLiveReports: effLiveReports,
+      includeUpstreamCode: effUpstreamCode,
+      repoPath: effRepo || null,
+      autoAttachSql: effAutoAttachSql,
+    };
     setLoading(true);
     setError(null);
     try {
       const g = await invoke<E2eLineageGraph>("dax_e2e_lineage", {
-        profile: effTmdl || effMultiPbi.length > 0 ? null : effPbiConn,
-        database: effTmdl || effMultiPbi.length > 0 ? null : effPbiDb || effPbiConn?.database || null,
-        pbiSources:
-          effTmdl || effMultiPbi.length === 0
-            ? null
-            : effMultiPbi.map((c) => ({ profile: c, database: "__ALL__" })),
-        tmdlPath: effTmdl || null,
-        reportPath: effReport || null,
-        sqlSources: effSources.map((s) => ({ profile: s.profile, database: s.database })),
-        sqlMaxObjects: 80,
-        focusNode: effFocus.trim() ? effFocus.trim() : null,
-        includeLiveReports: effLiveReports,
-        includeUpstreamCode: effUpstreamCode,
+        ...frozenPayload,
         forceRefreshCache: !!opts?.forceRefreshCache,
-        repoPath: effRepo || null,
-        autoAttachSql: effAutoAttachSql,
       });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      lastTracePayloadRef.current = frozenPayload;
       setGraph(g);
+      if (!graph) {
+        setSetupOpen(false);
+        setShowAddSqlPicker(false);
+      }
+      const focus = g.nodes.find((node) => node.id === g.focus_node);
+      onLabel(focus?.label || g.model_name || g.title);
       setColumnSpotlightSeed(null);
       setOutOfFocusVisual(null);
       setHasPendingChanges(false);
@@ -591,6 +800,14 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
   };
 
+  const lastTracePayloadRef = useRef<{
+    profile: ConnectionProfile | null;
+    database: string | null;
+    pbiSources: Array<{ profile: ConnectionProfile; database: string }> | null;
+    tmdlPath: string | null;
+    focusNode: string | null;
+  } | null>(null);
+
   const handleReauthAndRetry = async (conn: ConnectionProfile) => {
     setReauthBusyId(conn.id);
     onToast(`Signing in to ${conn.name}...`);
@@ -598,7 +815,32 @@ export const E2eLineageModal: React.FC<Props> = ({
       const msg = await invoke<string>("reauthenticate_connection", { profile: conn });
       if (!mountedRef.current) return;
       onToast(msg);
-      await runTrace({ forceRefreshCache: true });
+      const frozen = lastTracePayloadRef.current;
+      if (frozen) {
+        const seq = ++reqSeqRef.current;
+        setLoading(true);
+        setError(null);
+        try {
+          const g = await invoke<E2eLineageGraph>("dax_e2e_lineage", {
+            ...frozen,
+            forceRefreshCache: true,
+          });
+          if (!mountedRef.current || seq !== reqSeqRef.current) return;
+          setGraph(g);
+          if (!frozen.focusNode) {
+            setAllNodeChoices(g.nodes.map(({ id, label, stage, subtitle }) => ({ id, label, stage, subtitle })));
+          }
+          setColumnSpotlightSeed(null);
+          setOutOfFocusVisual(null);
+          setSelectedNodeId(g.focus_node ?? null);
+        } catch (traceErr) {
+          if (mountedRef.current && seq === reqSeqRef.current) setError(String(traceErr));
+        } finally {
+          if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
+        }
+      } else {
+        await runTrace({ forceRefreshCache: true });
+      }
     } catch (e) {
       if (mountedRef.current) onToast(`Sign-in failed: ${String(e)}`);
     } finally {
@@ -609,7 +851,8 @@ export const E2eLineageModal: React.FC<Props> = ({
   // Auto-run immediately when opened via One-Click "Trace Model End-to-End (Auto-Attach SQL)"
   const autoRanRef = useRef(false);
   useEffect(() => {
-    if (initialAutoAttachSql && !autoRanRef.current && initialPbiProfile) {
+    if (autoRanRef.current) return;
+    if (initialAutoAttachSql && initialPbiProfile) {
       autoRanRef.current = true;
       void runTrace({
         overridePbiConn: initialPbiProfile,
@@ -618,16 +861,15 @@ export const E2eLineageModal: React.FC<Props> = ({
         overrideUpstreamCode: true,
         overrideAutoAttachSql: true,
       });
+    } else if (initialAutoRun && (initialPbiProfile || initialSqlProfile)) {
+      autoRanRef.current = true;
+      void runTrace({ overrideUpstreamCode: true });
     }
-  }, [initialAutoAttachSql]);
+  }, [initialAutoAttachSql, initialAutoRun]);
 
-  const handleAddSqlSource = (explicitDb?: string) => {
-    if (!draftSqlConn) return;
-    if (sqlSources.length >= 16) {
-      onToast("Maximum 16 upstream SQL sources reached.");
-      return;
-    }
-    const db = (explicitDb ?? draftSqlDb ?? draftSqlConn.database ?? "").trim();
+  const handleAddSqlSource = () => {
+    if (!draftSqlConn || draftDbStatus === "loading" || (gluePicker && !draftSqlDb.trim())) return;
+    const db = draftSqlDb.trim();
     const key = `${draftSqlConn.id}::${db.toLowerCase()}`;
     if (sqlSources.some((s) => s.key === key)) {
       onToast(`${draftSqlConn.name}${db ? ` · ${db}` : ""} is already attached.`);
@@ -635,8 +877,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
     const item: SqlSourceItem = { key, profile: draftSqlConn, database: db };
     // Smart medallion ordering: place Bronze/Raw/Landing/Mirror sources BEFORE Silver/Gold automatically
-    const tag = `${draftSqlConn.name} ${db}`.toLowerCase();
-    const isBronze = /\b(bronze|raw|landing|staging|src|source|erp|mirror)\b/.test(tag);
+    const isBronze = isUpstreamSource(db, draftSqlConn.name);
     const next = isBronze && sqlSources.length > 0 ? [item, ...sqlSources] : [...sqlSources, item];
     setSqlSources(next);
     setShowAddSqlPicker(false);
@@ -757,59 +998,11 @@ export const E2eLineageModal: React.FC<Props> = ({
     const headerH = 44;
     const padY = 18;
 
-    const visibleIds = new Set(graph.nodes.map((n) => n.id));
-    const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-    const predsByStage = new Map<string, string[]>();
-    for (const e of graph.edges) {
-      if (!visibleIds.has(e.from_id) || !visibleIds.has(e.to_id) || e.from_id === e.to_id) continue;
-      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-      const a = nodeById.get(e.from_id);
-      const b = nodeById.get(e.to_id);
-      if (a && b && a.stage === b.stage) {
-        const arr = predsByStage.get(b.id) ?? [];
-        if (!arr.includes(a.id)) arr.push(a.id);
-        predsByStage.set(b.id, arr);
-      }
-    }
-
     const positioned: PositionedE2eNode[] = [];
     const bands: StageBand[] = [];
     const collapsedStageMap = new Map<string, string>();
     let globalColIdx = 0;
     let maxRows = 1;
-
-    // Helper to extract database/lakehouse label from sql_table subtitles:
-    // - Single DB covering >= 90% of the lane -> returns that DB name (e.g. "Bronze" or "SilverLakehouse")
-    // - Mixed DBs including Bronze -> returns "BRONZE / SOURCE" so Bronze isn't hidden under a Silver header
-    // - Mixed non-Bronze DBs -> returns null (falls back to "UPSTREAM / INPUT TABLES" or "TABLES · HOP N")
-    const inferDbLabel = (list: E2eLineageNode[]): string | null => {
-      const counts = new Map<string, number>();
-      for (const n of list) {
-        const parts = (n.subtitle || "").split("·").map((p) => p.trim()).filter(Boolean);
-        const cand = parts.length >= 2 ? parts[1] : "";
-        const dbName = cand.split(".")[0]?.trim() ?? "";
-        if (dbName && !/^(upstream|downstream|focus|model|table|view)$/i.test(dbName)) {
-          counts.set(dbName, (counts.get(dbName) ?? 0) + 1);
-        }
-      }
-      if (counts.size === 0) return null;
-      let best: string | null = null;
-      let bestCnt = 0;
-      for (const [db, cnt] of counts.entries()) {
-        if (cnt > bestCnt) {
-          best = db;
-          bestCnt = cnt;
-        }
-      }
-      if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) {
-        return best;
-      }
-      const hasBronze = Array.from(counts.keys()).some((k) => /bronze|raw|landing/i.test(k));
-      if (hasBronze) {
-        return "BRONZE / SOURCE";
-      }
-      return null;
-    };
 
     const sortLaneNodes = (list: E2eLineageNode[]) => {
       list.sort((a, b) => {
@@ -890,161 +1083,9 @@ export const E2eLineageModal: React.FC<Props> = ({
       emitSingleBand("source_system", "source_system", STAGE_META.source_system.title, [...sourceSystemNodes]);
     }
 
-    // 2. Medallion Ingestion Zone (Notebooks/Pipelines/Procs <-> Tables/Lakehouses):
-    //    Give EVERY hop its own dedicated left-to-right swim lane (e.g. Bronze Notebook -> Bronze Tables -> Silver Notebook -> Silver Tables)!
-    const medallionNodes = graph.nodes.filter((n) => n.stage === "upstream_code" || n.stage === "sql_table");
-    if (medallionNodes.length > 0) {
-      const medIds = new Set(medallionNodes.map((n) => n.id));
-      const medPreds = new Map<string, string[]>();
-      const medSuccs = new Map<string, string[]>();
-      const medHasOut = new Set<string>();
-      const pairSet = new Set<string>();
-      for (const e of graph.edges) {
-        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
-        if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-        pairSet.add(`${e.from_id}->${e.to_id}`);
-      }
-      for (const e of graph.edges) {
-        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
-        if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-        // Skip direct 2-cycles so layout always terminates cleanly
-        if (pairSet.has(`${e.to_id}->${e.from_id}`)) continue;
-        const pArr = medPreds.get(e.to_id) ?? [];
-        if (!pArr.includes(e.from_id)) pArr.push(e.from_id);
-        medPreds.set(e.to_id, pArr);
-        const sArr = medSuccs.get(e.from_id) ?? [];
-        if (!sArr.includes(e.to_id)) sArr.push(e.to_id);
-        medSuccs.set(e.from_id, sArr);
-        medHasOut.add(e.from_id);
-      }
-
-      // Pass 1: ASAP longest-path topological rank
-      const hop = new Map<string, number>();
-      for (const n of medallionNodes) hop.set(n.id, 0);
-      const maxPasses = Math.min(medallionNodes.length, 14);
-      for (let p = 0; p < maxPasses; p++) {
-        let changed = false;
-        for (const n of medallionNodes) {
-          const ps = medPreds.get(n.id);
-          if (!ps) continue;
-          let best = hop.get(n.id) ?? 0;
-          for (const pid of ps) {
-            const pr = hop.get(pid) ?? 0;
-            if (pr + 1 > best) best = Math.min(13, pr + 1);
-          }
-          if (best !== (hop.get(n.id) ?? 0)) {
-            hop.set(n.id, best);
-            changed = true;
-          }
-        }
-        if (!changed) break;
-      }
-
-      // Pass 2: Snap terminal SQL tables (feeding SQL Views / Model) strictly right of all notebooks
-      let maxTableHop = 0;
-      let maxCodeHop = -1;
-      for (const n of medallionNodes) {
-        if (n.stage === "sql_table") {
-          maxTableHop = Math.max(maxTableHop, hop.get(n.id) ?? 0);
-        } else if (n.stage === "upstream_code") {
-          maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) ?? 0);
-        }
-      }
-      const terminalTableHop = Math.max(maxTableHop, maxCodeHop + 1);
-      for (const n of medallionNodes) {
-        if (n.stage === "sql_table" && !medHasOut.has(n.id)) {
-          hop.set(n.id, terminalTableHop);
-        } else if (n.stage === "upstream_code" && !medHasOut.has(n.id)) {
-          hop.set(n.id, Math.max(hop.get(n.id) ?? 0, terminalTableHop - 1));
-        }
-      }
-
-      // Pass 3: ALAP (As-Late-As-Possible) pull-right so isolated source tables & parallel branches
-      // align right next to the notebooks that consume them — shorter arrows & fewer empty columns!
-      for (let p = 0; p < maxPasses; p++) {
-        let changed = false;
-        for (const n of medallionNodes) {
-          const ss = medSuccs.get(n.id);
-          if (!ss || ss.length === 0) continue;
-          let minSucc = Infinity;
-          for (const sid of ss) {
-            const sr = hop.get(sid) ?? 0;
-            if (sr < minSucc) minSucc = sr;
-          }
-          const targetHop = minSucc - 1;
-          const curHop = hop.get(n.id) ?? 0;
-          if (targetHop > curHop && Number.isFinite(targetHop)) {
-            hop.set(n.id, targetHop);
-            changed = true;
-          }
-        }
-        if (!changed) break;
-      }
-
-      const distinctHops = Array.from(new Set(medallionNodes.map((n) => hop.get(n.id) ?? 0))).sort((a, b) => a - b);
-      const rawLaneSpecs: { stage: "upstream_code" | "sql_table"; hopNum: number; nodes: E2eLineageNode[] }[] = [];
-      for (const h of distinctHops) {
-        const codes = medallionNodes.filter((n) => n.stage === "upstream_code" && (hop.get(n.id) ?? 0) === h);
-        const tables = medallionNodes.filter((n) => n.stage === "sql_table" && (hop.get(n.id) ?? 0) === h);
-        if (codes.length > 0) rawLaneSpecs.push({ stage: "upstream_code", hopNum: h, nodes: codes });
-        if (tables.length > 0) rawLaneSpecs.push({ stage: "sql_table", hopNum: h, nodes: tables });
-      }
-
-      // Pass 4: Compact consecutive same-stage lanes whenever ZERO edges run between them
-      const laneSpecs: { stage: "upstream_code" | "sql_table"; hopNum: number; nodes: E2eLineageNode[] }[] = [];
-      for (const lane of rawLaneSpecs) {
-        const prev = laneSpecs[laneSpecs.length - 1];
-        if (prev && prev.stage === lane.stage) {
-          const prevIds = new Set(prev.nodes.map((n) => n.id));
-          const hasEdgeBetween = lane.nodes.some((n) =>
-            (medPreds.get(n.id) ?? []).some((pid) => prevIds.has(pid))
-          );
-          if (!hasEdgeBetween) {
-            prev.nodes.push(...lane.nodes);
-            continue;
-          }
-        }
-        laneSpecs.push({ stage: lane.stage, hopNum: lane.hopNum, nodes: [...lane.nodes] });
-      }
-
-      const codeLaneCount = laneSpecs.filter((l) => l.stage === "upstream_code").length;
-      const tableLaneCount = laneSpecs.filter((l) => l.stage === "sql_table").length;
-      const usedTableLabels = new Set<string>();
-      let codeIdx = 0;
-      let tableIdx = 0;
-      for (const lane of laneSpecs) {
-        if (lane.stage === "upstream_code") {
-          codeIdx++;
-          const lbl =
-            codeLaneCount > 1
-              ? `NOTEBOOKS / PROCS · HOP ${codeIdx}`
-              : STAGE_META.upstream_code.title;
-          emitSingleBand(`upstream_code:hop${codeIdx}`, "upstream_code", lbl, lane.nodes);
-        } else {
-          tableIdx++;
-          const isLastTableLane = tableIdx === tableLaneCount;
-          const dbLbl = inferDbLabel(lane.nodes);
-          let lbl: string;
-          if (tableLaneCount > 1) {
-            if (dbLbl) {
-              const suffix = !isLastTableLane && dbLbl !== "BRONZE / SOURCE" ? "INPUTS" : "TABLES";
-              lbl = `${truncate(dbLbl.toUpperCase(), 20)} · ${suffix}`;
-            } else {
-              lbl = isLastTableLane ? "OUTPUT TABLES" : `UPSTREAM TABLES · HOP ${tableIdx}`;
-            }
-          } else {
-            lbl =
-              dbLbl && codeLaneCount > 0
-                ? `${truncate(dbLbl.toUpperCase(), 20)} · TABLES`
-                : STAGE_META.sql_table.title;
-          }
-          if (usedTableLabels.has(lbl)) {
-            lbl = `${lbl} (${tableIdx})`;
-          }
-          usedTableLabels.add(lbl);
-          emitSingleBand(`sql_table:hop${tableIdx}`, "sql_table", lbl, lane.nodes);
-        }
-      }
+    // 2. Keep actual database boundaries even when workspaces and table names coincide.
+    for (const lane of lineageLanes(graph.nodes, graph.edges)) {
+      emitSingleBand(lane.key, lane.stage, lane.label, lane.nodes);
     }
 
     // 3. Downstream stages (SQL Views -> Model Tables -> DAX Measures -> Report Pages -> Report Visuals)
@@ -1058,27 +1099,7 @@ export const E2eLineageModal: React.FC<Props> = ({
         continue;
       }
 
-      const subRank = new Map<string, number>();
-      for (const n of stageNodes) subRank.set(n.id, 0);
-      const maxPasses = Math.min(stageNodes.length, 6);
-      for (let p = 0; p < maxPasses; p++) {
-        let changed = false;
-        for (const n of stageNodes) {
-          const ps = predsByStage.get(n.id);
-          if (!ps) continue;
-          let best = subRank.get(n.id) ?? 0;
-          for (const pid of ps) {
-            const pr = subRank.get(pid) ?? 0;
-            if (pr + 1 > best) best = pr + 1;
-          }
-          if (best !== (subRank.get(n.id) ?? 0)) {
-            subRank.set(n.id, best);
-            changed = true;
-          }
-        }
-        if (!changed) break;
-      }
-
+      const subRank = dependencyRanks(stageNodes, graph.edges);
       const subBuckets = new Map<number, E2eLineageNode[]>();
       for (const n of stageNodes) {
         const r = subRank.get(n.id) ?? 0;
@@ -1165,33 +1186,7 @@ export const E2eLineageModal: React.FC<Props> = ({
     });
   }, [maximized, graph, layout.width, layout.nodes.length, setZoom]);
 
-  // Viewport culling tracker for smooth 60fps rendering on 500+ node graphs
-  useEffect(() => {
-    const el = canvasRef.current;
-    if (!el) return;
-    let rafId = 0;
-    const syncVp = () => {
-      rafId = 0;
-      const z = Math.max(0.15, zoom);
-      setViewport({
-        left: el.scrollLeft / z,
-        top: el.scrollTop / z,
-        width: el.clientWidth / z,
-        height: el.clientHeight / z,
-      });
-    };
-    const onScroll = () => {
-      if (!rafId) rafId = requestAnimationFrame(syncVp);
-    };
-    syncVp();
-    el.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      el.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
-    };
-  }, [zoom, graph, maximized]);
+  const viewport = useCanvasViewport(canvasRef, zoom, !!graph && !loading);
 
   const posById = useMemo(() => {
     const m = new Map<string, PositionedE2eNode>();
@@ -1203,6 +1198,18 @@ export const E2eLineageModal: React.FC<Props> = ({
     () => graph?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [graph, selectedNodeId]
   );
+
+  const [revealId, setRevealId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!revealId) return;
+    const pos = posById.get(revealId);
+    const canvas = canvasRef.current;
+    if (canvas && pos) {
+      canvas.scrollTo((pos.x + pos.w / 2) * zoom - canvas.clientWidth / 2,
+        (pos.y + pos.h / 2) * zoom - canvas.clientHeight / 2);
+    }
+    setRevealId(null);
+  }, [revealId, posById, zoom]);
 
   // Instant exact-chart Spotlight BFS: when a Measure is clicked, ONLY bound pages & exact bound charts glow!
   const spotlight = useMemo(() => {
@@ -1223,11 +1230,13 @@ export const E2eLineageModal: React.FC<Props> = ({
     const visParentPage = new Map<string, string>();
     const fkNeighbors = new Set<string>();
     for (const e of graph.edges) {
-      if (e.edge_type === "sql_fk") {
+      if (e.edge_type === "sql_fk" || e.edge_type === "code_maintains_table") {
         if (e.from_id === selectedNodeId) fkNeighbors.add(e.to_id);
         if (e.to_id === selectedNodeId) fkNeighbors.add(e.from_id);
         continue;
       }
+      // H05: Exclude stem-matched inferred edges from confirmed impact & reachability counts
+      if (e.edge_type === "sql_inferred") continue;
       if (e.edge_type === "visual_binding") {
         const arr = directVisSrc.get(e.to_id) ?? [];
         arr.push(e.from_id);
@@ -1402,7 +1411,7 @@ export const E2eLineageModal: React.FC<Props> = ({
   const relevantReportPages = useMemo<ReportPageLayout[]>(() => {
     const pages = graph?.report_pages ?? [];
     if (!pages.length) return [];
-    if (!selectedNode) return pages.slice(0, 2);
+    if (!selectedNode) return pages;
     return pages.filter((pg) => {
       if (pg.node_id === selectedNode.id) return true;
       if (spotlight.active && (spotlight.downstream.has(pg.node_id) || spotlight.upstream.has(pg.node_id))) {
@@ -1457,11 +1466,12 @@ export const E2eLineageModal: React.FC<Props> = ({
   }, [layout.nodes, viewport, selectedNodeId]);
 
   const isEdgeLit = (fromId: string, toId: string, edgeType: string): boolean => {
+    if (edgeType === "sql_inferred" && (columnSpotlight.active || spotlight.active)) return false;
     if (columnSpotlight.active) {
       return columnSpotlight.litPairs.has(`${fromId}->${toId}`);
     }
     if (!spotlight.active || !selectedNodeId) return true;
-    if (edgeType === "sql_fk") {
+    if (edgeType === "sql_fk" || edgeType === "code_maintains_table") {
       return fromId === selectedNodeId || toId === selectedNodeId;
     }
     const inUp =
@@ -1486,6 +1496,23 @@ export const E2eLineageModal: React.FC<Props> = ({
   const [descBoxMode, setDescBoxMode] = useState<"normal" | "expanded" | "minimized">("normal");
   const [codeBoxMode, setCodeBoxMode] = useState<"normal" | "expanded" | "minimized">("normal");
   const [colFilter, setColFilter] = useState("");
+  const metadataPage = usePageSize(selectedNode, colFilter);
+  const wireframePage = usePageSize(selectedNode, "", 6);
+  const chainPage = usePageSize(columnSpotlightSeed, "", 24);
+  const auditPage = usePageSize(graph, unusedFilter);
+  const filteredMetadata = useMemo(() => {
+    const q = colFilter.trim().toLowerCase();
+    return (selectedNode?.metadata ?? []).map((m, idx) => ({ m, idx }))
+      .filter(({ m }) => !q || m.toLowerCase().includes(q));
+  }, [selectedNode, colFilter]);
+  const filteredUnused = useMemo(() => {
+    const audit = graph?.unused_audit;
+    if (!audit) return [];
+    const q = unusedFilter.trim().toLowerCase();
+    return [...audit.unused_measures, ...audit.unused_columns].filter((u) =>
+      !q || `${u.object_type} ${u.model_name} ${u.table_name} ${u.name}`.toLowerCase().includes(q));
+  }, [graph, unusedFilter]);
+  const nodeLabels = useMemo(() => new Map(graph?.nodes.map((n) => [n.id, n.label])), [graph]);
   const [expandedColIdx, setExpandedColIdx] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
@@ -1533,38 +1560,10 @@ export const E2eLineageModal: React.FC<Props> = ({
   }, [selectedNode?.id, selectedNode?.stage, selectedNode?.detail_code]);
 
   const resolveMeasureTarget = (node: E2eLineageNode) => {
-    const rawName = node.label.replace(/^\[/, "").replace(/\]$/, "");
-    const parts = (node.subtitle || "").split(" · ").map((s) => s.trim()).filter(Boolean);
-    let targetModel = pbiDb && pbiDb !== "__ALL__" ? pbiDb : graph?.model_name || "";
-    let tableName = "";
-    if (parts.length >= 2) {
-      targetModel = parts[0];
-      tableName = parts[1];
-    } else if (parts.length === 1) {
-      tableName = parts[0];
-    }
-    const suffix = `:${rawName}`;
-    if (
-      parts.length < 2 &&
-      node.id.startsWith("measure:") &&
-      node.id.endsWith(suffix) &&
-      node.id.length > "measure:".length + suffix.length
-    ) {
-      targetModel = node.id.slice("measure:".length, node.id.length - suffix.length);
-    }
-    let targetPbiConn: ConnectionProfile | null = selectedPbiConn;
-    if (targetModel.includes(" / ")) {
-      const slashIdx = targetModel.indexOf(" / ");
-      const wsName = targetModel.slice(0, slashIdx).trim();
-      const realModel = targetModel.slice(slashIdx + 3).trim();
-      const foundWs = pbiConns.find((c) => c.name.toLowerCase() === wsName.toLowerCase());
-      if (foundWs) targetPbiConn = foundWs;
-      if (realModel) targetModel = realModel;
-    }
-    if (!targetPbiConn) {
-      targetPbiConn = selectedPbiGroupConns[0] || pbiConns[0] || null;
-    }
-    return { rawName, tableName, targetModel, targetPbiConn };
+    const trace = lastTracePayloadRef.current;
+    const profiles = trace?.profile ? [trace.profile] : trace?.pbiSources?.map(s => s.profile) ?? [];
+    const database = trace?.database && trace.database !== "__ALL__" ? trace.database : graph?.model_name;
+    return measureTarget(node, database, profiles);
   };
 
   const openOrRunNode = (node: E2eLineageNode, autoRun: boolean) => {
@@ -1587,51 +1586,25 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
 
     if (node.stage === "sql_view" || node.stage === "sql_table") {
-      const subAfterDot = (node.subtitle || "").includes(" · ")
-        ? node.subtitle.split(" · ").slice(1).join(" · ").trim()
-        : "";
-      const cleanedSub = subAfterDot.replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
-      const subParts = cleanedSub.split(".");
-      const dbHint = subParts[0]?.trim() || "";
-      const schemaHint = (subParts[1] || "").replace(/\s*\(Cross-Workspace\)\s*$/i, "").trim();
-      const matchedSrc = dbHint
-        ? sqlSources.find(
-            (s) => (s.database || s.profile.database || s.profile.name || "").toLowerCase() === dbHint.toLowerCase()
-          )
-        : sqlSources[0];
-      let targetConn: ConnectionProfile | null = matchedSrc?.profile ?? null;
-      if (!targetConn && (sqlSources.length === 0 || (graph?.auto_attached_sql_sources?.length ?? 0) > 0)) {
-        const engHint = (node.engine || "").toLowerCase();
-        targetConn =
-          sqlConns.find(
-            (c) =>
-              dbHint &&
-              (c.database || "").toLowerCase() === dbHint.toLowerCase() &&
-              (!engHint || c.engine.toLowerCase() === engHint)
-          ) ??
-          sqlConns.find((c) => dbHint && (c.database || "").toLowerCase() === dbHint.toLowerCase()) ??
-          sqlConns.find((c) => engHint && c.engine.toLowerCase() === engHint) ??
-          null;
+      const target = sqlPreviewTarget(node, sqlConns);
+      if (!target && autoRun) {
+        onToast("The original SQL connection is unavailable. Attach it and refresh the trace.");
+        return;
       }
-      const targetDb = matchedSrc?.database || dbHint || targetConn?.database || "";
-      const cleanName = node.label.trim();
-      const canAutoRunSql = !!targetConn && targetConn.engine !== "power_bi";
-      const sqlText = autoRun
-        ? targetConn && (targetConn.engine === "sql_server" || targetConn.engine === "fabric")
-          ? `SELECT TOP 100 *\nFROM ${schemaHint ? `[${schemaHint}].[${cleanName}]` : `[${cleanName}]`};\n`
-          : `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`
-        : node.detail_code || `SELECT *\nFROM ${schemaHint ? `${schemaHint}.${cleanName}` : cleanName}\nLIMIT 100;\n`;
-      onOpenCode(sqlText, `${cleanName}.sql`, false, {
-        conn: targetConn,
-        database: targetDb,
-        autoRun: autoRun && canAutoRunSql,
+      const sql = autoRun && target ? target.sql : node.detail_code || target?.sql || "";
+      onOpenCode(sql, `${node.label.trim()}.sql`, false, {
+        conn: target?.conn ?? null,
+        database: target?.db ?? "",
+        autoRun: autoRun && !!target,
       });
       return;
     }
 
+    const extension = /^code:(fabric_notebook|repo_ipynb|repo_py):/.test(node.id) ? "py"
+      : /^code:fabric_(copy_job|pipeline):/.test(node.id) ? "json" : "sql";
     onOpenCode(
       node.detail_code,
-      `${node.label.replace(/[\[\]]/g, "")}.sql`,
+      `${node.label.replace(/[\[\]\\/:*?"<>|]/g, "_")}.${extension}`,
       false,
       { autoRun: false }
     );
@@ -1647,19 +1620,14 @@ export const E2eLineageModal: React.FC<Props> = ({
     }
   };
 
+  const sourceSummary = [
+    ...sqlSources.map(({ profile, database }) => [profile.name, database].filter(Boolean).join(" · ")),
+    ...(!tmdlPath ? selectedPbiGroupConns.map((p) => [p.name, !isMultiPbiWs && pbiDb !== "__ALL__" ? pbiDb : "All models"].filter(Boolean).join(" · ")) : []),
+    ...[tmdlPath, reportPath, repoPath].filter(Boolean),
+  ];
+  const sourceTitle = [...sourceSummary, ...(graph?.auto_attached_sql_sources ?? []).map((s) => "Auto · " + s)].join("\n");
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="modal dax-select-text"
-        style={modalStyle}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+      <div {...surfaceProps}>
         {/* Header */}
         <div
           className="modal-header"
@@ -1671,13 +1639,12 @@ export const E2eLineageModal: React.FC<Props> = ({
             gap: 8,
             borderBottom: "1px solid var(--border)",
             flexWrap: "wrap",
-            ...headerChromeStyle,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <Workflow size={16} style={{ color: "var(--accent-sql)", flexShrink: 0 }} />
             <span style={{ fontWeight: 700, fontSize: 13.5, whiteSpace: "nowrap" }}>
-              End-to-End Cross-Stack Data Lineage
+              Cross-stack lineage
             </span>
             {graph && (
               <span
@@ -1691,55 +1658,6 @@ export const E2eLineageModal: React.FC<Props> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button
-              className="btn"
-              onClick={() => void handleBrowsePbip()}
-              title="Open a local Git PBIP folder or .SemanticModel folder (auto-discovers sibling .Report)"
-            >
-              <FileCode2 size={12} /> PBIP / TMDL
-            </button>
-            <button
-              className="btn"
-              onClick={() => void handleBrowseReport(false)}
-              title="Attach a Power BI .Report folder (PBIR or classic report.json)"
-            >
-              <FolderOpen size={12} /> {reportPath ? "Report Attached" : ".Report"}
-            </button>
-            <button
-              className="btn"
-              onClick={() => void handleBrowseReport(true)}
-              title="Attach a Power BI Desktop .pbix file directly (parses Report/Layout in memory)"
-            >
-              .pbix
-            </button>
-            <button
-              className="btn"
-              onClick={() => void handleBrowseRepo()}
-              title="Attach a local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)"
-            >
-              <GitBranch size={12} /> {repoPath ? "Repo Attached" : "Attach Repo"}
-            </button>
-            <button
-              className="btn"
-              onClick={zoomOut}
-              title="Zoom out (or scroll down)"
-            >
-              <ZoomOut size={12} />
-            </button>
-            <button
-              className="btn"
-              onClick={zoomIn}
-              title="Zoom in (or scroll up)"
-            >
-              <ZoomIn size={12} />
-            </button>
-            <button
-              className="btn"
-              onClick={() => fitToView(1.15)}
-              title="Fit full stack to view"
-            >
-              <Maximize2 size={12} />
-            </button>
             <button className="btn" onClick={() => void copyMermaid()} disabled={!graph}>
               <Copy size={12} /> Mermaid
             </button>
@@ -1805,231 +1723,32 @@ export const E2eLineageModal: React.FC<Props> = ({
             display: "flex",
             flexDirection: "column",
             gap: 8,
-            padding: "12px 18px 16px",
+            padding: "7px 14px 12px",
           }}
         >
-          {/* Multi-Workspace SQL Upstream Sources + Semantic Model / PBIP + Focus Blast Radius */}
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              padding: "8px 10px",
-              borderRadius: 8,
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              {/* Active SQL Sources (what you see here is EXACTLY what gets traced!) */}
-              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                <Database size={12} color="var(--accent-sql)" />
-                {sqlSources.length === 0 ? (
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>No SQL attached</span>
-                ) : (
-                  sqlSources.map((s, idx) => (
-                    <React.Fragment key={s.key}>
-                      {idx > 0 && (
-                        <span style={{ color: "var(--text-muted)", fontWeight: 700, fontSize: 11 }}>→</span>
-                      )}
-                      <span
-                        title={`${s.profile.engine.toUpperCase()} · ${s.profile.name}${s.database ? ` · ${s.database}` : ""}`}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
-                          height: 27,
-                          padding: "0 8px",
-                          borderRadius: 6,
-                          border: "1px solid var(--accent-sql)",
-                          background: "var(--bg-surface)",
-                          color: "var(--text-primary)",
-                          fontSize: 11.5,
-                        }}
-                      >
-                        {sqlSources.length > 1 && idx > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleMoveSqlSource(idx, -1)}
-                            style={{
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              padding: "0 1px",
-                              fontSize: 12,
-                              lineHeight: 1,
-                            }}
-                            title="Move upstream (earlier in chain)"
-                          >
-                            ‹
-                          </button>
-                        )}
-                        <strong style={{ color: "var(--accent-sql)", fontSize: 10.5 }}>
-                          {s.profile.engine.toUpperCase()}
-                        </strong>
-                        <span style={{ maxWidth: 190, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {s.database || s.profile.name}
-                        </span>
-                        {sqlSources.length > 1 && idx < sqlSources.length - 1 && (
-                          <button
-                            type="button"
-                            onClick={() => handleMoveSqlSource(idx, 1)}
-                            style={{
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              padding: "0 1px",
-                              fontSize: 12,
-                              lineHeight: 1,
-                            }}
-                            title="Move downstream (later in chain)"
-                          >
-                            ›
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveSqlSource(s.key)}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--text-muted)",
-                            cursor: "pointer",
-                            padding: 0,
-                            display: "inline-flex",
-                          }}
-                          title="Remove SQL source"
-                          aria-label={`Remove ${s.database || s.profile.name}`}
-                        >
-                          <X size={11} />
-                        </button>
-                      </span>
-                    </React.Fragment>
-                  ))
-                )}
-                {sqlConns.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{
-                      height: 27,
-                      fontSize: 11,
-                      padding: "0 8px",
-                      borderStyle: showAddSqlPicker ? "solid" : "dashed",
-                    }}
-                    onClick={() => setShowAddSqlPicker((v) => !v)}
-                    disabled={loading}
-                    title="Attach another SQL Lakehouse / Warehouse / Database (supports multi-workspace Bronze → Silver → Gold)"
-                  >
-                    <Plus size={11} /> Add SQL
-                  </button>
-                )}
-              </div>
-
-              <span style={{ color: "var(--text-muted)", fontSize: 12, fontWeight: 700 }}>→</span>
-
-              {/* Semantic Model (Live PBI or Offline PBIP/TMDL) */}
-              {tmdlPath ? (
-                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <span className="badge badge-power_bi" title={tmdlPath}>
-                    PBIP/TMDL: {tmdlPath.split(/[\\/]/).pop()}
-                  </span>
-                  {pbiConns.length > 0 && (
-                    <button
-                      className="btn"
-                      style={{ height: 26, fontSize: 11, padding: "0 8px" }}
-                      onClick={() => {
-                        setTmdlPath(null);
-                        setFocusNode("");
-                        setAllNodeChoices([]);
-                        if (graph) setHasPendingChanges(true);
-                      }}
-                    >
-                      Use Live PBI
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <select
-                    className="select-input"
-                    style={{ width: 215, height: 27, fontSize: 11.5 }}
-                    value={pbiConnId}
-                    title={
-                      pbiConnId === "__ALL_WS__"
-                        ? `All ${pbiConns.length} Power BI Workspaces`
-                        : pbiConnId.startsWith("__GROUP__:")
-                        ? `All Power BI Workspaces in folder "${pbiConnId.slice("__GROUP__:".length)}"`
-                        : selectedPbiConn?.name || "Select Power BI Workspace"
-                    }
-                    onChange={(e) => {
-                      const nid = e.target.value;
-                      setPbiConnId(nid);
-                      if (nid === "__ALL_WS__" || nid.startsWith("__GROUP__:")) {
-                        setPbiDb("__ALL__");
-                      } else {
-                        const nc = nid ? pbiConns.find((c) => c.id === nid) ?? null : null;
-                        setPbiDb(nc?.database || "");
-                      }
-                      // Preserve SQL view/table focus when switching Power BI models!
-                      if (/^(measure:|pbi_table:|visual:|page:)/i.test(focusNode)) {
-                        setFocusNode("");
-                      }
-                      setAllNodeChoices([]);
-                      if (graph) setHasPendingChanges(true);
-                    }}
-                  >
-                    <option value="">(None — SQL Workspaces Only)</option>
-                    {pbiConns.length > 1 && (
-                      <option value="__ALL_WS__">★ All Power BI Workspaces ({pbiConns.length})</option>
-                    )}
-                    {pbiFolderGroups.map(([grp, list]) => (
-                      <option key={`grp:${grp}`} value={`__GROUP__:${grp}`}>
-                        ★ All in Folder: {grp} ({list.length})
-                      </option>
-                    ))}
-                    {pbiConns.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        [PBI] {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  {isMultiPbiWs ? (
-                    <span
-                      className="badge badge-power_bi"
-                      style={{ height: 27, display: "inline-flex", alignItems: "center", fontSize: 11 }}
-                      title={selectedPbiGroupConns.map((c) => c.name).join(", ")}
-                    >
-                      All Models · {selectedPbiGroupConns.length} WS
-                    </span>
-                  ) : selectedPbiConn && pbiDbs.length > 0 ? (
-                    <select
-                      className="select-input"
-                      style={{ width: 170, height: 27, fontSize: 11.5 }}
-                      value={pbiDb}
-                      title={pbiDb === "__ALL__" ? `All Models in ${selectedPbiConn.name}` : pbiDb}
-                      onChange={(e) => {
-                        setPbiDb(e.target.value);
-                        if (/^(measure:|pbi_table:|visual:|page:)/i.test(focusNode)) {
-                          setFocusNode("");
-                        }
-                        setAllNodeChoices([]);
-                        if (graph) setHasPendingChanges(true);
-                      }}
-                    >
-                      <option value="__ALL__">★ All Models ({pbiDbs.length})</option>
-                      {pbiDbs.map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-                </div>
-              )}
-
+          <div className="trace-controls">
+            <button type="button" className="btn" aria-expanded={setupOpen}
+              aria-controls={`trace-setup-${tabId}`} title={sourceTitle || "Choose workspaces, local files and trace options"}
+              onClick={() => setSetupOpen((open) => !open)}>
+              <SlidersHorizontal size={13} /> Trace setup
+              <ChevronDown size={12} style={{ transform: setupOpen ? "rotate(180deg)" : undefined }} />
+            </button>
+            {sqlConns.length > 0 && (
+              <button type="button" className="btn" aria-expanded={showAddSqlPicker && setupOpen}
+                onClick={() => setupOpen && showAddSqlPicker ? setShowAddSqlPicker(false) :
+                  showAddSqlPicker ? setSetupOpen(true) : openSourcePicker()}
+                disabled={loading || !!reauthBusyId}
+                title="Attach a saved source, including Microsoft Fabric and Amazon Athena">
+                <Plus size={13} /> Add source
+              </button>
+            )}
+            {!setupOpen && sourceTitle && (
+              <span className="trace-sources" title={sourceTitle}>
+                {sourceSummary.length} {sourceSummary.length === 1 ? "source" : "sources"}
+                {!!graph?.auto_attached_sql_sources?.length && ` + ${graph.auto_attached_sql_sources.length} auto`}
+                {sourceSummary.length > 0 && " · " + sourceSummary[0]}
+              </span>
+            )}
               {/* Searchable Focus Node Blast Radius Picker */}
               <div
                 ref={focusBoxRef}
@@ -2053,11 +1772,12 @@ export const E2eLineageModal: React.FC<Props> = ({
                     style={{
                       width: "100%",
                       height: 27,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       paddingLeft: 24,
                       paddingRight: 24,
                     }}
                     value={focusOpen ? focusSearch : activeFocusLabel}
+                    aria-label="Search focus"
                     placeholder={`Search focus (${allNodeChoices.length || graph?.total_nodes || 0} nodes)...`}
                     title={activeFocusLabel || "Search any table, view, Excel sheet, measure, or visual to trace blast radius"}
                     onFocus={() => {
@@ -2070,6 +1790,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
+                        e.preventDefault();
                         setFocusOpen(false);
                         setFocusSearch("");
                       } else if (e.key === "Enter") {
@@ -2077,6 +1798,9 @@ export const E2eLineageModal: React.FC<Props> = ({
                         const q = focusSearch.trim();
                         if (!q) {
                           applyFocusChoice("");
+                        } else if (needsChoice) {
+                          // Keep the menu open so the user can pick a page or source.
+                          return;
                         } else if (filteredNodeChoices.length > 0) {
                           applyFocusChoice(filteredNodeChoices[0].id);
                         } else {
@@ -2136,7 +1860,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           color: "var(--text-primary)",
                           padding: "6px 8px",
                           borderRadius: 6,
-                          fontSize: 11.5,
+                          fontSize: 12,
                           fontWeight: !focusNode ? 700 : 500,
                           cursor: "pointer",
                           display: "flex",
@@ -2145,12 +1869,19 @@ export const E2eLineageModal: React.FC<Props> = ({
                         }}
                       >
                         <span>Full End-to-End Stack</span>
-                        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                          {allNodeChoices.length || graph?.total_nodes || 0} nodes
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {graph?.total_nodes || allNodeChoices.length} nodes
                         </span>
                       </button>
 
-                      {focusSearch.trim() && (
+                      {needsChoice && (
+                        <div role="status" style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-secondary)" }}>
+                          {multipleVisuals
+                            ? `${matches.length} visuals share this name. Choose the one to trace below.`
+                            : `${exactChoices.length} matches. Choose the one to trace below.`}
+                        </div>
+                      )}
+                      {focusSearch.trim() && exactChoices.length === 0 && !multipleVisuals && (
                         <button
                           type="button"
                           onClick={() => applyFocusChoice(focusSearch.trim())}
@@ -2162,7 +1893,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             color: "var(--accent-sql)",
                             padding: "6px 8px",
                             borderRadius: 6,
-                            fontSize: 11.5,
+                            fontSize: 12,
                             fontWeight: 600,
                             cursor: "pointer",
                             marginTop: 2,
@@ -2176,13 +1907,14 @@ export const E2eLineageModal: React.FC<Props> = ({
                         <div style={{ height: 1, background: "var(--border)", margin: "4px 2px" }} />
                       )}
 
-                      {filteredNodeChoices.slice(0, 120).map((c) => {
+                      {filteredNodeChoices.slice(0, focusPage.count).map((c) => {
                         const meta = STAGE_META[c.stage];
                         const isActive = c.id === focusNode;
                         return (
                           <button
                             key={c.id}
                             type="button"
+                            title={[c.label, c.subtitle].filter(Boolean).join(" — ")}
                             onClick={() => applyFocusChoice(c.id)}
                             style={{
                               width: "100%",
@@ -2215,7 +1947,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             <span style={{ minWidth: 0, flex: 1 }}>
                               <div
                                 style={{
-                                  fontSize: 11.5,
+                                  fontSize: 12,
                                   fontWeight: isActive ? 700 : 500,
                                   overflow: "hidden",
                                   textOverflow: "ellipsis",
@@ -2227,7 +1959,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               {c.subtitle && (
                                 <div
                                   style={{
-                                    fontSize: 10,
+                                    fontSize: 11,
                                     color: "var(--text-muted)",
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
@@ -2243,13 +1975,13 @@ export const E2eLineageModal: React.FC<Props> = ({
                       })}
 
                       {filteredNodeChoices.length === 0 && !focusSearch.trim() && (
-                        <div style={{ padding: "8px 10px", fontSize: 11, color: "var(--text-muted)" }}>
+                        <div style={{ padding: "8px 10px", fontSize: 11.5, color: "var(--text-muted)" }}>
                           Run a trace first, or type any table / view / measure name above and press Enter.
                         </div>
                       )}
-                      {filteredNodeChoices.length > 120 && (
-                        <div style={{ padding: "6px 8px", fontSize: 10.5, color: "var(--text-muted)", textAlign: "center" }}>
-                          Showing 120 of {filteredNodeChoices.length} matches — keep typing to narrow...
+                      {filteredNodeChoices.length > focusPage.count && (
+                        <div style={{ padding: "6px 8px", fontSize: 11, color: "var(--text-muted)", textAlign: "center" }}>
+                          {focusPage.more(filteredNodeChoices.length, "nodes")}
                         </div>
                       )}
                     </div>
@@ -2258,16 +1990,215 @@ export const E2eLineageModal: React.FC<Props> = ({
                 {focusNode && (
                   <button
                     className="btn"
-                    style={{ height: 27, fontSize: 11, padding: "0 8px" }}
+                    style={{ height: 27, fontSize: 11.5, padding: "0 8px" }}
                     onClick={() => applyFocusChoice("")}
                   >
                     Clear
                   </button>
                 )}
               </div>
+          </div>
+          <fieldset id={`trace-setup-${tabId}`} className="trace-setup" hidden={!setupOpen}
+            disabled={loading} aria-label="Trace setup">
+            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+              {/* Active SQL Sources (what you see here is EXACTLY what gets traced!) */}
+              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                <Database size={12} color="var(--accent-sql)" />
+                {sqlSources.length === 0 ? (
+                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>No database attached</span>
+                ) : (
+                  sqlSources.map((s, idx) => (
+                    <React.Fragment key={s.key}>
+                      {idx > 0 && (
+                        <span style={{ color: "var(--text-muted)", fontWeight: 700, fontSize: 11.5 }}>→</span>
+                      )}
+                      <span
+                        title={`${s.profile.engine.toUpperCase()} · ${s.profile.name}${s.database ? ` · ${s.database}` : ""}`}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          height: 27,
+                          padding: "0 8px",
+                          borderRadius: 6,
+                          border: "1px solid var(--accent-sql)",
+                          background: "var(--bg-surface)",
+                          color: "var(--text-primary)",
+                          fontSize: 12,
+                        }}
+                      >
+                        {sqlSources.length > 1 && idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleMoveSqlSource(idx, -1)}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--text-muted)",
+                              cursor: "pointer",
+                              padding: "0 1px",
+                              fontSize: 12,
+                              lineHeight: 1,
+                            }}
+                            title="Move upstream (earlier in chain)"
+                          >
+                            ‹
+                          </button>
+                        )}
+                        <strong style={{ color: "var(--accent-sql)", fontSize: 11 }}>
+                          {s.profile.engine.toUpperCase()}
+                        </strong>
+                        <span style={{ maxWidth: 190, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {s.database || s.profile.name}
+                        </span>
+                        {sqlSources.length > 1 && idx < sqlSources.length - 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleMoveSqlSource(idx, 1)}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--text-muted)",
+                              cursor: "pointer",
+                              padding: "0 1px",
+                              fontSize: 12,
+                              lineHeight: 1,
+                            }}
+                            title="Move downstream (later in chain)"
+                          >
+                            ›
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveSqlSource(s.key)}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--text-muted)",
+                            cursor: "pointer",
+                            padding: 0,
+                            display: "inline-flex",
+                          }}
+                          title="Remove SQL source"
+                          aria-label={`Remove ${s.database || s.profile.name}`}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    </React.Fragment>
+                  ))
+                )}
+
+              </div>
+
+              <span style={{ color: "var(--text-muted)", fontSize: 12, fontWeight: 700 }}>→</span>
+
+              {/* Semantic Model (Live PBI or Offline PBIP/TMDL) */}
+              {tmdlPath ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  <span className="badge badge-power_bi" title={tmdlPath}>
+                    PBIP/TMDL: {tmdlPath.split(/[\\/]/).pop()}
+                  </span>
+                  {pbiConns.length > 0 && (
+                    <button
+                      className="btn"
+                      style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                      onClick={() => {
+                        setTmdlPath(null);
+                        setFocusNode("");
+                        setAllNodeChoices([]);
+                        if (graph) setHasPendingChanges(true);
+                      }}
+                    >
+                      Use Live PBI
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  <select
+                    className="select-input"
+                    style={{ width: 215, height: 27, fontSize: 12 }}
+                    value={pbiConnId}
+                    title={
+                      pbiConnId === "__ALL_WS__"
+                        ? `All ${pbiConns.length} Power BI Workspaces`
+                        : pbiConnId.startsWith("__GROUP__:")
+                        ? `All Power BI Workspaces in folder "${pbiConnId.slice("__GROUP__:".length)}"`
+                        : selectedPbiConn?.name || "Select Power BI Workspace"
+                    }
+                    onChange={(e) => {
+                      const nid = e.target.value;
+                      setPbiConnId(nid);
+                      if (nid && !pbiConnId) setIncludeUpstreamCode(true);
+                      if (nid === "__ALL_WS__" || nid.startsWith("__GROUP__:")) {
+                        setPbiDb("__ALL__");
+                      } else {
+                        const nc = nid ? pbiConns.find((c) => c.id === nid) ?? null : null;
+                        setPbiDb(nc?.database || "");
+                      }
+                      // Preserve SQL view/table focus when switching Power BI models!
+                      if (/^(measure:|pbi_table:|visual:|page:|code:fabric_)/i.test(focusNode)) {
+                        setFocusNode("");
+                      }
+                      setAllNodeChoices([]);
+                      if (graph) setHasPendingChanges(true);
+                    }}
+                  >
+                    <option value="">(None — SQL Workspaces Only)</option>
+                    {pbiConns.length > 1 && (
+                      <option value="__ALL_WS__">★ All Power BI Workspaces ({pbiConns.length})</option>
+                    )}
+                    {pbiFolderGroups.map(([grp, list]) => (
+                      <option key={`grp:${grp}`} value={`__GROUP__:${grp}`}>
+                        ★ All in Folder: {grp} ({list.length})
+                      </option>
+                    ))}
+                    {pbiConns.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        [PBI] {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  {isMultiPbiWs ? (
+                    <span
+                      className="badge badge-power_bi"
+                      style={{ height: 27, display: "inline-flex", alignItems: "center", fontSize: 11.5 }}
+                      title={selectedPbiGroupConns.map((c) => c.name).join(", ")}
+                    >
+                      All Models · {selectedPbiGroupConns.length} WS
+                    </span>
+                  ) : selectedPbiConn && pbiDbs.length > 0 ? (
+                    <select
+                      className="select-input"
+                      style={{ width: 170, height: 27, fontSize: 12 }}
+                      value={pbiDb}
+                      title={pbiDb === "__ALL__" ? `All Models in ${selectedPbiConn.name}` : pbiDb}
+                      onChange={(e) => {
+                        setPbiDb(e.target.value);
+                        if (/^(measure:|pbi_table:|visual:|page:)/i.test(focusNode)) {
+                          setFocusNode("");
+                        }
+                        setAllNodeChoices([]);
+                        if (graph) setHasPendingChanges(true);
+                      }}
+                    >
+                      <option value="__ALL__">★ All Models ({pbiDbs.length})</option>
+                      {pbiDbs.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
+              )}
+
+
             </div>
 
-            {/* Collapsible Add SQL Workspace / Lakehouse Picker (only visible when clicking "+ Add SQL") */}
+            {/* SQL sources can be combined across engines and connection folders. */}
             {showAddSqlPicker && sqlConns.length > 0 && (
               <div
                 style={{
@@ -2277,66 +2208,141 @@ export const E2eLineageModal: React.FC<Props> = ({
                   flexWrap: "wrap",
                   paddingTop: 6,
                   borderTop: "1px solid var(--border)",
-                  fontSize: 11.5,
+                  fontSize: 12,
                 }}
               >
-                <span style={{ color: "var(--text-muted)", fontWeight: 700, fontSize: 10.5 }}>
-                  ATTACH SQL WORKSPACE / LAKEHOUSE:
-                </span>
+                <label htmlFor={`lineage-connection-${tabId}`}>Connection</label>
                 <select
+                  id={`lineage-connection-${tabId}`}
                   className="select-input"
-                  style={{ width: 205, height: 26, fontSize: 11.5 }}
+                  style={{ width: 235, height: 26, fontSize: 12 }}
                   value={draftSqlConnId}
-                  onChange={(e) => setDraftSqlConnId(e.target.value)}
+                  disabled={!!reauthBusyId}
+                  onChange={(e) => chooseSqlConnection(e.target.value)}
                 >
-                  {sqlConns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      [{c.engine.toUpperCase()}] {c.name}
-                    </option>
+                  {!draftSqlConn && <option value="">Choose a connection…</option>}
+                  {Array.from(sqlFolders, ([folder, conns]) => (
+                    <optgroup key={folder} label={folder || "Ungrouped"}>
+                      {conns.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          [{c.engine.toUpperCase()}] {c.name}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
-                {draftSqlDbs.length > 0 ? (
+                {draftSqlConn && <label htmlFor={`lineage-database-${tabId}`} style={{ marginLeft: 4 }}>
+                  {draftSqlConn.engine === "athena" ? "Glue database" : "Database"}
+                </label>}
+                {draftSqlConn && (draftDbStatus === "loading" ? (
+                  <select id={`lineage-database-${tabId}`} className="select-input" disabled style={{ width: 165, height: 26, fontSize: 12 }}>
+                    <option>Loading…</option>
+                  </select>
+                ) : gluePicker || draftSqlDbs.length > 0 ? (
                   <select
+                    id={`lineage-database-${tabId}`}
                     className="select-input"
-                    style={{ width: 165, height: 26, fontSize: 11.5 }}
+                    style={{ width: gluePicker ? 235 : 185, height: 28 }}
+                    disabled={!!reauthBusyId || !glueOptions.length}
+                    title={draftSqlDb}
                     value={draftSqlDb}
                     onChange={(e) => setDraftSqlDb(e.target.value)}
                   >
-                    {draftSqlDbs.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
+                    {!glueOptions.length && <option value="">No databases available</option>}
+                    {glueOptions.map((d) => (
+                      <option key={d} value={d}>{d}{!draftSqlDbs.length ? " (saved)" : ""}</option>
                     ))}
                   </select>
                 ) : (
                   <input
+                    id={`lineage-database-${tabId}`}
                     className="text-input"
-                    style={{ width: 145, height: 26, fontSize: 11.5 }}
+                    style={{ width: 145, height: 26, fontSize: 12 }}
                     value={draftSqlDb}
-                    placeholder="Database..."
+                    placeholder="Enter database name"
                     onChange={(e) => setDraftSqlDb(e.target.value)}
                   />
+                ))}
+                {gluePicker && draftDbStatus === "ready" && draftSqlDbs.length > 0 && (
+                  <button type="button" className="btn btn-ghost" title="Refresh Glue databases"
+                    aria-label="Refresh Glue databases" onClick={reloadDraft}><RefreshCw size={13} /></button>
+                )}
+                {(draftDbStatus === "failed" || (gluePicker && draftDbStatus === "ready" && !draftSqlDbs.length)) && (
+                  <div className="source-status" role="status">
+                    <span>{gluePicker ? draftDbIssue || "No Glue databases were returned." :
+                      "Couldn’t list databases. Enter a name or retry."}</span>
+                    <button type="button" className="btn btn-ghost" disabled={!!reauthBusyId} onClick={reloadDraft}>Retry</button>
+                    {gluePicker && draftDbStatus === "failed" &&
+                      (draftSqlConn.auth_mode === "aws_sso" || draftSqlConn.auth_mode === "aws_profile") && (
+                      <button type="button" className="btn" disabled={!!reauthBusyId} onClick={() => void signInDraft()}>
+                        <LogIn size={13} /> Sign in &amp; retry
+                      </button>
+                    )}
+                  </div>
                 )}
                 <button
                   type="button"
                   className="btn btn-primary"
-                  style={{ height: 26, fontSize: 11, padding: "0 10px" }}
-                  onClick={() => handleAddSqlSource()}
-                  disabled={!draftSqlConn}
+                  style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                  onClick={handleAddSqlSource}
+                  disabled={!draftSqlConn || !!reauthBusyId || loading || draftDbStatus === "loading" || (draftSqlConn.engine === "athena" && !draftSqlDb.trim())}
                 >
                   <Plus size={11} /> Add
                 </button>
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  style={{ height: 26, fontSize: 11, padding: "0 8px" }}
+                  style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                  disabled={!!reauthBusyId}
                   onClick={() => setShowAddSqlPicker(false)}
                 >
                   Cancel
                 </button>
+                {siblingSources.length === 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 26, fontSize: 12, color: "var(--accent-sql)" }}
+                    title={siblingSources[0].name}
+                    disabled={!!reauthBusyId}
+                    onClick={() => chooseSqlConnection(siblingSources[0].id)}
+                  >
+                    Switch to {siblingSources[0].engine === "athena" ? "Amazon Athena" : siblingSources[0].name}
+                  </button>
+                )}
               </div>
             )}
 
+            <div className="trace-files">
+            <button
+              className="btn"
+              onClick={() => void handleBrowsePbip()}
+              title="Open a local Git PBIP folder or .SemanticModel folder (auto-discovers sibling .Report)"
+            >
+              <FileCode2 size={12} /> PBIP / TMDL
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleBrowseReport(false)}
+              title="Attach a Power BI .Report folder (PBIR or classic report.json)"
+            >
+              <FolderOpen size={12} /> {reportPath ? "Report Attached" : ".Report"}
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleBrowseReport(true)}
+              title="Attach a Power BI Desktop .pbix file directly (parses Report/Layout in memory)"
+            >
+              .pbix
+            </button>
+            <button
+              className="btn"
+              onClick={() => void handleBrowseRepo()}
+              title="Attach a local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts, pipeline-content.json)"
+            >
+              <GitBranch size={12} /> {repoPath ? "Repo Attached" : "Attach Repo"}
+            </button>
+            </div>
             {/* Opt-in E2E Layer Toggles (Live Service Reports, Upstream Notebooks/Pipelines/Procs, Cache Refresh, Unused Audit) */}
             <div
               style={{
@@ -2346,10 +2352,10 @@ export const E2eLineageModal: React.FC<Props> = ({
                 flexWrap: "wrap",
                 paddingTop: 5,
                 borderTop: "1px solid var(--border)",
-                fontSize: 11.5,
+                fontSize: 12,
               }}
             >
-              <span style={{ fontSize: 10, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.05em" }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.05em" }}>
                 E2E LAYERS:
               </span>
               <label
@@ -2382,7 +2388,7 @@ export const E2eLineageModal: React.FC<Props> = ({
               </label>
               <label
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", color: "var(--text-primary)" }}
-                title="Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews, FDWs & Source Systems across all 13 Tier 1 & Tier 2 engines"
+                title="Discover upstream Copy Jobs, Notebooks, Pipelines, Stored Procs, Tasks, MatViews, FDWs & Source Systems across all 13 Tier 1 & Tier 2 engines"
               >
                 <input
                   type="checkbox"
@@ -2392,16 +2398,28 @@ export const E2eLineageModal: React.FC<Props> = ({
                     if (graph) setHasPendingChanges(true);
                   }}
                 />
-                <span>Notebooks / Pipelines / Procs</span>
+                <span>Copy Jobs / Pipelines / Notebooks / Procs</span>
               </label>
+              {(sqlSources.length > 0 || autoAttachSql) && (
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  SQL objects per source
+                  <select value={sqlObjectLimit} onChange={(event) => {
+                    setSqlObjectLimit(Number(event.target.value));
+                    if (graph) setHasPendingChanges(true);
+                  }}>
+                    <option value={0}>All</option>
+                    {[30, 80, 250].map((n) => <option key={n} value={n}>{n}</option>)}
+                  </select>
+                </label>
+              )}
               {(includeLiveReports || includeUpstreamCode) && graph && (
                 <button
                   type="button"
                   className="btn"
-                  style={{ height: 22, fontSize: 10.5, padding: "0 8px" }}
+                  style={{ height: 22, fontSize: 11, padding: "0 8px" }}
                   disabled={loading}
                   onClick={() => void runTrace({ forceRefreshCache: true })}
-                  title="Bypass 10-minute in-memory cache and re-fetch Live Reports & Upstream Notebooks/Procs"
+                  title="Bypass 10-minute in-memory cache and re-fetch Live Reports & Upstream Copy Jobs, Pipelines, Notebooks and Procs"
                 >
                   <RefreshCw size={10} /> Refresh Cache
                 </button>
@@ -2441,7 +2459,7 @@ export const E2eLineageModal: React.FC<Props> = ({
               {graph?.auto_attached_sql_sources && graph.auto_attached_sql_sources.length > 0 && (
                 <span
                   className="badge"
-                  style={{ color: "var(--accent-sql)", borderColor: "var(--accent-sql)", fontSize: 10.5 }}
+                  style={{ color: "var(--accent-sql)", borderColor: "var(--accent-sql)", fontSize: 11 }}
                   title={`Auto-attached from Semantic Model partitions: ${graph.auto_attached_sql_sources.join(", ")}`}
                 >
                   Auto-SQL: {graph.auto_attached_sql_sources.slice(0, 2).join(", ")}
@@ -2451,7 +2469,7 @@ export const E2eLineageModal: React.FC<Props> = ({
               {graph?.runtime_lineage_sources && graph.runtime_lineage_sources.length > 0 && (
                 <span
                   className="badge"
-                  style={{ color: "#0891b2", borderColor: "#0891b2", fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  style={{ color: "#0891b2", borderColor: "#0891b2", fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
                   title={`Runtime catalog lineage merged from: ${graph.runtime_lineage_sources.join(", ")}`}
                 >
                   <Sparkles size={10} /> Runtime: {graph.runtime_lineage_sources.join(" · ")}
@@ -2461,7 +2479,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                 <button
                   type="button"
                   className={showUnusedAudit ? "btn btn-primary" : "btn"}
-                  style={{ height: 22, fontSize: 10.5, padding: "0 8px", marginLeft: "auto" }}
+                  style={{ height: 22, fontSize: 11, padding: "0 8px", marginLeft: "auto" }}
                   onClick={() => setShowUnusedAudit((v) => !v)}
                   title="Measure Killer-style audit of unused DAX measures and orphan columns across all traced models & reports"
                 >
@@ -2470,7 +2488,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                 </button>
               )}
             </div>
-          </div>
+          </fieldset>
 
           {/* Inline Unused Measures & Orphan Columns Audit Drawer */}
           {showUnusedAudit && graph?.unused_audit && (
@@ -2490,14 +2508,14 @@ export const E2eLineageModal: React.FC<Props> = ({
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
                   Unused Measures ({graph.unused_audit.unused_measures.length}/{graph.unused_audit.total_measures}) &amp;
                   Orphan Columns ({graph.unused_audit.unused_columns.length}/{graph.unused_audit.total_columns})
-                  <span style={{ fontWeight: 400, color: "var(--text-muted)", marginLeft: 8, fontSize: 11 }}>
+                  <span style={{ fontWeight: 400, color: "var(--text-muted)", marginLeft: 8, fontSize: 11.5 }}>
                     {graph.unused_audit.note}
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <input
                     className="text-input"
-                    style={{ height: 24, width: 190, fontSize: 11 }}
+                    style={{ height: 24, width: 190, fontSize: 11.5 }}
                     placeholder="Filter unused objects..."
                     value={unusedFilter}
                     onChange={(e) => setUnusedFilter(e.target.value)}
@@ -2508,7 +2526,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                 </div>
               </div>
               <div style={{ overflow: "auto", flex: 1 }}>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead>
                     <tr style={{ textAlign: "left", color: "var(--text-muted)", borderBottom: "1px solid var(--border)" }}>
                       <th style={{ padding: "4px 6px" }}>Type</th>
@@ -2519,15 +2537,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {[...graph.unused_audit.unused_measures, ...graph.unused_audit.unused_columns]
-                      .filter(
-                        (u) =>
-                          !unusedFilter.trim() ||
-                          `${u.object_type} ${u.model_name} ${u.table_name} ${u.name}`
-                            .toLowerCase()
-                            .includes(unusedFilter.trim().toLowerCase())
-                      )
-                      .slice(0, 120)
+                    {filteredUnused.slice(0, auditPage.count)
                       .map((u, idx) => (
                         <tr key={`${u.object_type}-${u.table_name}-${u.name}-${idx}`} style={{ borderBottom: "1px solid var(--border)" }}>
                           <td style={{ padding: "4px 6px" }}>
@@ -2548,13 +2558,29 @@ export const E2eLineageModal: React.FC<Props> = ({
                       ))}
                   </tbody>
                 </table>
+                {auditPage.more(filteredUnused.length, "objects")}
               </div>
             </div>
           )}
 
+          {graph?.fabric_coverage && !loading && (
+            <FabricSummary graph={graph} inspect={(n) => {
+              setCollapsedStages((stages) => {
+                const next = new Set(stages);
+                const collapsed = layout.collapsedStageMap.get(n.id);
+                next.delete(collapsed?.replace(/^__collapsed__:/, "") ?? n.stage);
+                return next;
+              });
+              setOutOfFocusVisual(null);
+              setColumnSpotlightSeed(null);
+              setSelectedNodeId(n.id);
+              setRevealId(n.id);
+            }} />
+          )}
+
           {/* Stage Summary + Blast Radius Strip */}
           {graph && (
-            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", fontSize: 12, color: "var(--text-secondary)" }}>
               {STAGE_ORDER.map((st) => {
                 const cnt = graph.stage_counts[st] || 0;
                 if (cnt === 0) return null;
@@ -2593,7 +2619,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                   </span>
                   <button
                     className="btn"
-                    style={{ height: 20, fontSize: 10.5, padding: "0 7px", borderColor: "#0891b2", color: "#0891b2" }}
+                    style={{ height: 20, fontSize: 11, padding: "0 7px", borderColor: "#0891b2", color: "#0891b2" }}
                     onClick={() => setColumnSpotlightSeed(null)}
                   >
                     Clear Column
@@ -2608,23 +2634,23 @@ export const E2eLineageModal: React.FC<Props> = ({
                   </span>
                   <button
                     className="btn"
-                    style={{ height: 20, fontSize: 10.5, padding: "0 7px" }}
+                    style={{ height: 20, fontSize: 11, padding: "0 7px" }}
                     onClick={() => setSelectedNodeId(null)}
                   >
                     Show All
                   </button>
                 </>
               )}
-              <span style={{ marginLeft: "auto", fontSize: 11 }}>
+              <span style={{ marginLeft: "auto", fontSize: 11.5 }}>
                 Click any node to spotlight its lineage · Double-click to isolate blast radius
               </span>
             </div>
           )}
 
           {hasPendingChanges && !loading && (
-            <div style={{ padding: "7px 12px", borderRadius: 7, background: "rgba(56, 189, 248, 0.10)", border: "1px solid var(--accent-sql)", color: "var(--text-primary)", fontSize: 11.5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ padding: "7px 12px", borderRadius: 7, background: "rgba(56, 189, 248, 0.10)", border: "1px solid var(--accent-sql)", color: "var(--text-primary)", fontSize: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span>Workspace or source selection changed — finish attaching any additional workspaces, then click <strong>Run Trace</strong>.</span>
-              <button className="btn btn-primary" style={{ height: 24, fontSize: 11, padding: "0 10px" }} onClick={() => void runTrace()}>
+              <button className="btn btn-primary" style={{ height: 24, fontSize: 11.5, padding: "0 10px" }} onClick={() => void runTrace()}>
                 <Play size={11} /> Run Trace Now
               </button>
             </div>
@@ -2638,13 +2664,28 @@ export const E2eLineageModal: React.FC<Props> = ({
                 background: "rgba(245, 158, 11, 0.10)",
                 border: "1px solid var(--accent-warn)",
                 color: "var(--accent-warn)",
-                fontSize: 11.5,
+                fontSize: 12,
+                maxHeight: "18vh",
+                overflowY: "auto",
                 display: "flex",
                 flexDirection: "column",
                 gap: 6,
               }}
             >
-              {graph.warnings.length > 0 && <div>{graph.warnings.join(" · ")}</div>}
+              {graph.warnings.map((warning, i) => (
+                <div key={i} style={{ overflowWrap: "anywhere" }}>{warning}</div>
+              ))}
+              {ambiguousTitle && (
+                <button type="button" className="btn" style={{ alignSelf: "flex-start" }}
+                  onClick={() => {
+                    focusBoxRef.current?.querySelector("input")?.focus();
+                    setFocusSearch(ambiguousTitle);
+                    setFocusOpen(true);
+                  }}
+                >
+                  Choose another visual
+                </button>
+              )}
               {graph.auth_expired_connections && graph.auth_expired_connections.length > 0 && (
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   {graph.auth_expired_connections.map((hint, i) => {
@@ -2662,7 +2703,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                         disabled={!!reauthBusyId || loading}
                         style={{
                           height: 24,
-                          fontSize: 11,
+                          fontSize: 11.5,
                           padding: "0 9px",
                           borderColor: "var(--accent-warn)",
                           color: "var(--text-primary)",
@@ -2704,7 +2745,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                   <button
                     type="button"
                     className="btn"
-                    style={{ height: 26, fontSize: 11, borderColor: "var(--accent-warn)", color: "var(--text-primary)" }}
+                    style={{ height: 26, fontSize: 11.5, borderColor: "var(--accent-warn)", color: "var(--text-primary)" }}
                     disabled={!!reauthBusyId || loading}
                     onClick={() => {
                       const target = selectedPbiConn || selectedPbiGroupConns[0] || sqlSources[0]?.profile;
@@ -2722,7 +2763,7 @@ export const E2eLineageModal: React.FC<Props> = ({
             style={{
               flex: 1,
               display: "grid",
-              gridTemplateColumns: `minmax(0, 1fr) 8px ${inspectorWidth}px`,
+              gridTemplateColumns: `minmax(0, 1fr) 8px min(48%, ${inspectorWidth}px)`,
               minHeight: 0,
             }}
           >
@@ -2768,7 +2809,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                     onClick={cancelTrace}
                     style={{
                       height: 28,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       padding: "0 12px",
                       borderColor: "var(--accent-red)",
                       color: "var(--accent-red)",
@@ -2805,11 +2846,11 @@ export const E2eLineageModal: React.FC<Props> = ({
                       </>
                     ) : (
                       <>
-                        Attach as many upstream SQL Lakehouses / Warehouses as needed (e.g. Bronze, Silver, Gold across up to 16 workspaces), pick your Power BI Semantic Model or PBIP folder above, and click <strong>Run Trace</strong> when ready.
+                        Use <strong>Add source</strong> to combine sources such as Microsoft Fabric and Amazon Athena. Choose a connection and database for each source, then click <strong>Run Trace</strong>.
                       </>
                     )}
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                     {repoPath ? `Repo: ${repoPath.split(/[\\/]/).pop()} → ` : ""}
                     {sqlSources.length > 0
                       ? `${sqlSources.length} SQL source${sqlSources.length === 1 ? "" : "s"} attached`
@@ -2873,13 +2914,13 @@ export const E2eLineageModal: React.FC<Props> = ({
                   }}
                 >
                   <defs>
-                    <marker id="e2e-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <marker id={`e2e-arrow-${tabId}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-sql)" />
                     </marker>
-                    <marker id="e2e-arrow-fk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                    <marker id={`e2e-arrow-fk-${tabId}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-warn)" />
                     </marker>
-                    <marker id="e2e-arrow-col" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <marker id={`e2e-arrow-col-${tabId}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="#0891b2" />
                     </marker>
                   </defs>
@@ -2953,7 +2994,8 @@ export const E2eLineageModal: React.FC<Props> = ({
                     const a = posById.get(e.fromId);
                     const b = posById.get(e.toId);
                     if (!a || !b) return null;
-                    const isFk = e.edgeType === "sql_fk";
+                    const inferred = e.edgeType === "sql_inferred";
+                    const indirect = inferred || e.edgeType === "sql_fk" || e.edgeType === "code_maintains_table";
                     let dPath: string;
                     if (a.x < b.x) {
                       const x1 = a.x + a.w;
@@ -2985,18 +3027,18 @@ export const E2eLineageModal: React.FC<Props> = ({
                         <path
                           d={dPath}
                           fill="none"
-                          stroke={isColLit ? "#0891b2" : isFk ? "var(--accent-warn)" : "var(--accent-sql)"}
-                          strokeWidth={isColLit ? 2.6 : hi ? 2.1 : isFk ? 1.1 : 1.4}
-                          strokeDasharray={isFk ? "4 3" : undefined}
-                          strokeOpacity={dim ? 0.04 : hi ? 0.96 : isFk ? 0.55 : 0.72}
+                          stroke={isColLit ? "#0891b2" : indirect ? "var(--accent-warn)" : "var(--accent-sql)"}
+                          strokeWidth={isColLit ? 2.6 : hi ? 2.1 : indirect ? 1.1 : 1.4}
+                          strokeDasharray={inferred ? "2 5" : indirect ? "4 3" : undefined}
+                          strokeOpacity={dim ? 0.04 : hi ? 0.96 : indirect ? 0.55 : 0.72}
                           markerEnd={
                             dim
                               ? undefined
                               : isColLit
-                              ? "url(#e2e-arrow-col)"
-                              : isFk
-                              ? "url(#e2e-arrow-fk)"
-                              : "url(#e2e-arrow)"
+                              ? `url(#e2e-arrow-col-${tabId})`
+                              : indirect
+                              ? `url(#e2e-arrow-fk-${tabId})`
+                              : `url(#e2e-arrow-${tabId})`
                           }
                         />
                       </g>
@@ -3028,6 +3070,8 @@ export const E2eLineageModal: React.FC<Props> = ({
                     const badgeText =
                       matchedColList.length > 0
                         ? `COL: ${matchedColList.join(", ")}`
+                        : pn.node.sql_reference_only
+                        ? "REFERENCE ONLY"
                         : pn.node.page_visibility
                         ? pn.node.page_visibility.toUpperCase()
                         : pn.node.stage === "report_visual" && pn.node.is_hidden
@@ -3044,7 +3088,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                         ? "#7c3aed"
                         : pn.node.page_visibility === "Drillthrough"
                         ? "#db2777"
-                        : pn.node.page_visibility === "Hidden" || pn.node.is_hidden
+                        : pn.node.sql_reference_only || pn.node.page_visibility === "Hidden" || pn.node.is_hidden
                         ? "var(--accent-warn)"
                         : "var(--accent-sql)";
                     return (
@@ -3144,7 +3188,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                   background: "var(--bg-elevated)",
                   border: "1px solid var(--border-strong)",
                   boxShadow: "0 4px 14px rgba(0, 0, 0, 0.18)",
-                  fontSize: 11,
+                  fontSize: 11.5,
                 }}
               >
                 <button
@@ -3152,14 +3196,14 @@ export const E2eLineageModal: React.FC<Props> = ({
                   className="btn btn-ghost"
                   style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }}
                   onClick={zoomOut}
-                  title="Zoom out"
+                  title="Zoom out" aria-label="Zoom out"
                 >
                   −
                 </button>
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  style={{ height: 22, padding: "0 6px", fontSize: 11, fontFamily: "var(--font-mono)", minWidth: 44 }}
+                  style={{ height: 22, padding: "0 6px", fontSize: 11.5, fontFamily: "var(--font-mono)", minWidth: 44 }}
                   onClick={resetZoom}
                   title="Reset zoom to 100% (1:1 readable size)"
                 >
@@ -3170,7 +3214,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                   className="btn btn-ghost"
                   style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }}
                   onClick={zoomIn}
-                  title="Zoom in"
+                  title="Zoom in" aria-label="Zoom in"
                 >
                   +
                 </button>
@@ -3178,7 +3222,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  style={{ height: 22, padding: "0 6px", fontSize: 10.5 }}
+                  style={{ height: 22, padding: "0 6px", fontSize: 11 }}
                   onClick={() => fitToView(1.15)}
                   title="Fit entire lineage graph in view"
                 >
@@ -3187,14 +3231,14 @@ export const E2eLineageModal: React.FC<Props> = ({
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  style={{ height: 22, padding: "0 6px", fontSize: 10.5 }}
+                  style={{ height: 22, padding: "0 6px", fontSize: 11 }}
                   onClick={resetZoom}
                   title="Snap to crisp 100% readable scale"
                 >
                   1:1
                 </button>
-                <span style={{ color: "var(--text-muted)", fontSize: 10, padding: "0 4px", whiteSpace: "nowrap" }}>
-                  Drag to pan · Pinch or ⌘/Ctrl+Scroll to zoom
+                <span style={{ color: "var(--text-muted)", fontSize: 11, padding: "0 4px", whiteSpace: "nowrap" }}>
+                  Drag to pan · Pinch or {shortcut("⌘Scroll")} to zoom
                 </span>
               </div>
             )}
@@ -3249,27 +3293,32 @@ export const E2eLineageModal: React.FC<Props> = ({
                       >
                         {STAGE_META[selectedNode.stage]?.short ?? selectedNode.stage}
                       </span>
-                      <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase" }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase" }}>
                         {selectedNode.engine} &middot; {selectedNode.role}
                       </span>
                     </div>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-primary)", marginTop: 4, wordBreak: "break-word" }}>
                       {selectedNode.label}
                     </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
                       {selectedNode.subtitle}
                     </div>
+                    {selectedNode.sql_reference_only && (
+                      <div style={{ fontSize: 12, marginTop: 6, color: "var(--accent-warn)" }}>
+                        Reference only. No matching object was found in the SQL catalogs loaded for this trace.
+                      </div>
+                    )}
                   </div>
 
                   {codeBoxMode !== "expanded" && (
                     <>
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
                         <div style={{ padding: 8, borderRadius: 6, background: "var(--bg-surface)", border: "1px solid var(--border)" }}>
-                          <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 700 }}>UPSTREAM</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 700 }}>UPSTREAM</div>
                           <div style={{ fontSize: 16, fontWeight: 700, color: "var(--accent-green)" }}>{selectedNode.upstream_count}</div>
                         </div>
                         <div style={{ padding: 8, borderRadius: 6, background: "var(--bg-surface)", border: "1px solid var(--border)" }}>
-                          <div style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 700 }}>DOWNSTREAM</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 700 }}>DOWNSTREAM</div>
                           <div style={{ fontSize: 16, fontWeight: 700, color: "var(--accent-red)" }}>{selectedNode.downstream_count}</div>
                         </div>
                       </div>
@@ -3302,45 +3351,9 @@ export const E2eLineageModal: React.FC<Props> = ({
                           );
                         })()}
                         {onOpenCode &&
-                          (() => {
-                            if (selectedNode.stage === "dax_measure") return pbiConns.length > 0;
-                            if (selectedNode.stage !== "sql_view" && selectedNode.stage !== "sql_table") {
-                              return false;
-                            }
-                            const eng = (selectedNode.engine || "").toLowerCase();
-                            const nonSqlEngines = new Set([
-                              "excel", "csv", "parquet", "json", "xml", "file", "folder",
-                              "adls", "sharepoint", "odata", "web_api", "dataverse",
-                              "salesforce", "enter_data", "pbip_report", "power_bi",
-                            ]);
-                            if (nonSqlEngines.has(eng)) return false;
-                            if (/\(Cross-Workspace\)/i.test(selectedNode.subtitle || "")) return false;
-                            const hasAutoSql = (graph?.auto_attached_sql_sources?.length ?? 0) > 0;
-                            if (sqlSources.length === 0 && !hasAutoSql) return false;
-                            const subAfterDot = (selectedNode.subtitle || "").includes(" · ")
-                              ? selectedNode.subtitle.split(" · ").slice(1).join(" · ").trim()
-                              : "";
-                            const dbHint = subAfterDot.split(".")[0]?.trim() || "";
-                            if (sqlSources.length > 0 && dbHint) {
-                              const graphDbs = (graph?.sql_database || "")
-                                .split("→")
-                                .map((s) => s.trim().toLowerCase())
-                                .filter(Boolean);
-                              return (
-                                sqlSources.some(
-                                  (s) =>
-                                    (s.database || s.profile.database || s.profile.name || "").toLowerCase() ===
-                                    dbHint.toLowerCase()
-                                ) ||
-                                (hasAutoSql &&
-                                  (graphDbs.includes(dbHint.toLowerCase()) ||
-                                    sqlConns.some(
-                                      (c) => (c.database || "").toLowerCase() === dbHint.toLowerCase()
-                                    )))
-                              );
-                            }
-                            return true;
-                          })() && (
+                          (selectedNode.stage === "dax_measure"
+                            ? !!resolveMeasureTarget(selectedNode).targetPbiConn
+                            : !!sqlPreviewTarget(selectedNode, sqlConns)) && (
                             <button
                               className="btn btn-primary"
                               onClick={() => openOrRunNode(selectedNode, true)}
@@ -3371,10 +3384,15 @@ export const E2eLineageModal: React.FC<Props> = ({
                             className="btn"
                             onClick={() => {
                               const { rawName, tableName, targetModel, targetPbiConn } = resolveMeasureTarget(selectedNode);
+                              const path = lastTracePayloadRef.current?.tmdlPath ?? null;
+                              if (!targetPbiConn && !path) {
+                                onToast("Select a single model and run the trace again before editing.");
+                                return;
+                              }
                               onEditMeasure({
                                 profile: targetPbiConn,
                                 database: targetModel,
-                                tmdlPath,
+                                tmdlPath: path,
                                 tableName,
                                 measureName: rawName,
                                 expression: selectedNode.detail_code || "",
@@ -3403,7 +3421,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           }}
                         >
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                            <span style={{ fontSize: 10, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.04em" }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", letterSpacing: "0.04em" }}>
                               DESCRIPTION
                             </span>
                             <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
@@ -3411,7 +3429,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                 <button
                                   type="button"
                                   className="btn btn-ghost"
-                                  style={{ height: 18, fontSize: 10, padding: "0 5px" }}
+                                  style={{ height: 18, fontSize: 11, padding: "0 5px" }}
                                   onClick={() => setDescBoxMode((m) => (m === "expanded" ? "normal" : "expanded"))}
                                   title={descBoxMode === "expanded" ? "Restore description height" : "Expand description box"}
                                 >
@@ -3421,7 +3439,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               <button
                                 type="button"
                                 className="btn btn-ghost"
-                                style={{ height: 18, fontSize: 10, padding: "0 5px" }}
+                                style={{ height: 18, fontSize: 11, padding: "0 5px" }}
                                 onClick={() => setDescBoxMode((m) => (m === "minimized" ? "normal" : "minimized"))}
                                 title={descBoxMode === "minimized" ? "Show description" : "Minimize description"}
                               >
@@ -3432,7 +3450,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           {descBoxMode !== "minimized" && (
                             <div
                               style={{
-                                fontSize: 11.5,
+                                fontSize: 12,
                                 lineHeight: 1.45,
                                 color: "var(--text-primary)",
                                 whiteSpace: "pre-wrap",
@@ -3475,7 +3493,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             height: 26,
                             border: "none",
                             borderRadius: 5,
-                            fontSize: 11,
+                            fontSize: 11.5,
                             fontWeight: effectiveInspectorTab === "code" ? 700 : 500,
                             cursor: "pointer",
                             background: effectiveInspectorTab === "code" ? "var(--bg-elevated)" : "transparent",
@@ -3503,7 +3521,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             height: 26,
                             border: "none",
                             borderRadius: 5,
-                            fontSize: 11,
+                            fontSize: 11.5,
                             fontWeight: effectiveInspectorTab === "details" ? 700 : 500,
                             cursor: "pointer",
                             background: effectiveInspectorTab === "details" ? "var(--bg-elevated)" : "transparent",
@@ -3527,7 +3545,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             height: 26,
                             border: "none",
                             borderRadius: 5,
-                            fontSize: 11,
+                            fontSize: 11.5,
                             fontWeight: effectiveInspectorTab === "wireframe" ? 700 : 500,
                             cursor: "pointer",
                             display: "inline-flex",
@@ -3557,7 +3575,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                         gap: 10,
                       }}
                     >
-                      {relevantReportPages.map((pg) => {
+                      {relevantReportPages.slice(0, wireframePage.count).map((pg) => {
                         const pw = pg.width > 0 ? pg.width : 1280;
                         const ph = pg.height > 0 ? pg.height : 720;
                         const visColor =
@@ -3584,7 +3602,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                               <span
                                 style={{
-                                  fontSize: 11.5,
+                                  fontSize: 12,
                                   fontWeight: 700,
                                   color: "var(--text-primary)",
                                   cursor: graphNodeIdSet.has(pg.node_id) ? "pointer" : "default",
@@ -3696,12 +3714,13 @@ export const E2eLineageModal: React.FC<Props> = ({
                                 );
                               })}
                             </div>
-                            <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               {pg.report_name} · {pg.visuals.length} visual(s) · Click any chart to inspect bindings
                             </div>
                           </div>
                         );
                       })}
+                      {wireframePage.more(relevantReportPages.length, "report pages")}
                       {outOfFocusVisual && (
                         <div
                           style={{
@@ -3716,10 +3735,10 @@ export const E2eLineageModal: React.FC<Props> = ({
                         >
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {outOfFocusVisual.visual.title || outOfFocusVisual.visual.visual_type}
                               </div>
-                              <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                                 {outOfFocusVisual.visual.visual_type} · {outOfFocusVisual.pageName}
                                 {outOfFocusVisual.visual.is_hidden ? " · HIDDEN" : ""}
                               </div>
@@ -3733,19 +3752,11 @@ export const E2eLineageModal: React.FC<Props> = ({
                             <button
                               type="button"
                               className="btn btn-primary"
-                              style={{ height: 24, fontSize: 10.5, padding: "0 8px" }}
-                              disabled={loading}
+                              style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                              disabled={loading || !outOfFocusVisual.visual.node_id}
                               onClick={() => {
-                                const v = outOfFocusVisual.visual;
-                                const target =
-                                  v.title?.trim() ||
-                                  (v.measure_bindings[0] ? v.measure_bindings[0][0] : "") ||
-                                  (v.column_bindings[0] ? v.column_bindings[0][0] : "");
-                                if (target) {
-                                  setFocusNode(target);
-                                  setOutOfFocusVisual(null);
-                                  void runTrace({ overrideFocus: target });
-                                }
+                                // Titles and measures are often reused across report pages.
+                                applyFocusChoice(outOfFocusVisual.visual.node_id);
                               }}
                               title="Re-run E2E trace focused on this chart and its upstream SQL & DAX measures"
                             >
@@ -3754,7 +3765,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             <button
                               type="button"
                               className="btn"
-                              style={{ height: 24, fontSize: 10.5, padding: "0 8px" }}
+                              style={{ height: 24, fontSize: 11, padding: "0 8px" }}
                               disabled={loading}
                               onClick={() => {
                                 setFocusNode("");
@@ -3782,7 +3793,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                     justifyContent: "space-between",
                                     height: "auto",
                                     padding: "3px 6px",
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     textAlign: "left",
                                     border: "1px solid var(--border)",
                                     borderRadius: 5,
@@ -3809,7 +3820,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                     display: "flex",
                                     justifyContent: "space-between",
                                     padding: "3px 6px",
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     border: "1px solid var(--border)",
                                     borderRadius: 5,
                                     background: "var(--bg-surface)",
@@ -3825,7 +3836,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               ))}
                             </div>
                           ) : (
-                            <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               No direct measure or column bindings detected on this visual.
                             </div>
                           )}
@@ -3844,7 +3855,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: codeBoxMode === "minimized" ? 0 : 4, gap: 4 }}>
-                        <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-muted)" }}>
+                        <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)" }}>
                           {selectedNode.stage === "dax_measure"
                             ? "DAX EXPRESSION"
                             : selectedNode.stage === "pbi_table"
@@ -3859,7 +3870,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               <button
                                 type="button"
                                 className="btn btn-ghost"
-                                style={{ height: 20, fontSize: 10, padding: "0 5px" }}
+                                style={{ height: 20, fontSize: 11, padding: "0 5px" }}
                                 onClick={() => setCodeBoxMode((m) => (m === "expanded" ? "normal" : "expanded"))}
                                 title={codeBoxMode === "expanded" ? "Restore inspector summary" : "Expand code viewer to full drawer height"}
                               >
@@ -3868,7 +3879,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               <button
                                 type="button"
                                 className="btn btn-ghost"
-                                style={{ height: 20, fontSize: 10, padding: "0 5px" }}
+                                style={{ height: 20, fontSize: 11, padding: "0 5px" }}
                                 onClick={() => setWrapDetailCode((w) => !w)}
                                 title={wrapDetailCode ? "Switch to horizontal scroll (no line wrapping)" : "Wrap long lines"}
                               >
@@ -3879,7 +3890,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           <button
                             type="button"
                             className="btn btn-ghost"
-                            style={{ height: 20, fontSize: 10, padding: "0 5px" }}
+                            style={{ height: 20, fontSize: 11, padding: "0 5px" }}
                             onClick={() => setCodeBoxMode((m) => (m === "minimized" ? "normal" : "minimized"))}
                             title={codeBoxMode === "minimized" ? "Show code box" : "Minimize code box"}
                           >
@@ -3888,7 +3899,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           <button
                             type="button"
                             className="btn btn-ghost"
-                            style={{ height: 20, fontSize: 10, padding: "0 5px" }}
+                            style={{ height: 20, fontSize: 11, padding: "0 5px" }}
                             onClick={async () => {
                               try {
                                 await navigator.clipboard.writeText(selectedNode.detail_code);
@@ -3911,7 +3922,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                             border: "1px solid var(--border)",
                             background: "var(--bg-surface)",
                             fontFamily: "var(--font-mono)",
-                            fontSize: 11,
+                            fontSize: 11.5,
                             lineHeight: 1.5,
                             whiteSpace: wrapDetailCode ? "pre-wrap" : "pre",
                             overflowWrap: wrapDetailCode ? "break-word" : "normal",
@@ -3942,33 +3953,36 @@ export const E2eLineageModal: React.FC<Props> = ({
                           }}
                         >
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                            <span style={{ fontSize: 10.5, fontWeight: 700, color: "#0891b2", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: "#0891b2", display: "inline-flex", alignItems: "center", gap: 4 }}>
                               <Columns3 size={11} /> Column Trace: {columnSpotlightSeed.columnName}
                             </span>
                             <button
                               type="button"
                               className="btn btn-ghost"
-                              style={{ height: 18, fontSize: 10, padding: "0 5px", color: "#0891b2" }}
+                              style={{ height: 18, fontSize: 11, padding: "0 5px", color: "#0891b2" }}
                               onClick={() => setColumnSpotlightSeed(null)}
                             >
                               Clear
                             </button>
                           </div>
                           {columnSpotlight.chain.length > 0 ? (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 110, overflowY: "auto", fontSize: 10.5, fontFamily: "var(--font-mono)" }}>
-                              {columnSpotlight.chain.slice(0, 18).map((ce, ci) => {
-                                const fn = graph?.nodes.find((x) => x.id === ce.from_node_id)?.label ?? ce.from_node_id;
-                                const tn = graph?.nodes.find((x) => x.id === ce.to_node_id)?.label ?? ce.to_node_id;
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 110, overflowY: "auto", fontSize: 11, fontFamily: "var(--font-mono)" }}>
+                              {columnSpotlight.chain.slice(0, chainPage.count).map((ce, ci) => {
+                                const fn = nodeLabels.get(ce.from_node_id) ?? ce.from_node_id;
+                                const tn = nodeLabels.get(ce.to_node_id) ?? ce.to_node_id;
                                 return (
                                   <div key={ci} style={{ color: "var(--text-primary)", wordBreak: "break-word" }}>
                                     {fn}[<strong>{ce.from_column}</strong>] → {tn}[<strong>{ce.to_column}</strong>]{" "}
-                                    <span style={{ color: "var(--text-muted)", fontSize: 9.5 }}>({ce.transform || "direct"})</span>
+                                    <span style={{ color: "var(--text-muted)", fontSize: 9.5 }}>
+                                      ({ce.transform || "direct"}{ce.confidence && ` · ${ce.confidence}`})
+                                    </span>
                                   </div>
                                 );
                               })}
+                              {chainPage.more(columnSpotlight.chain.length, "links")}
                             </div>
                           ) : (
-                            <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                            <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
                               No cross-layer column lineage links detected for this column in the current slice.
                             </div>
                           )}
@@ -3989,7 +4003,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           />
                           <input
                             className="text-input"
-                            style={{ width: "100%", height: 26, fontSize: 11.5, paddingLeft: 24 }}
+                            style={{ width: "100%", height: 26, fontSize: 12, paddingLeft: 24 }}
                             placeholder={`Filter ${selectedNode.metadata.length} items...`}
                             value={colFilter}
                             onChange={(e) => setColFilter(e.target.value)}
@@ -4007,10 +4021,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                           paddingRight: 2,
                         }}
                       >
-                        {selectedNode.metadata
-                          .map((m, idx) => ({ m, idx }))
-                          .filter(({ m }) => !colFilter.trim() || m.toLowerCase().includes(colFilter.trim().toLowerCase()))
-                          .slice(0, 120)
+                        {filteredMetadata.slice(0, metadataPage.count)
                           .map(({ m, idx }) => {
                             const sepIdx = m.indexOf(" — ");
                             const head = sepIdx >= 0 ? m.slice(0, sepIdx) : m;
@@ -4067,7 +4078,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                   <span
                                     style={{
                                       fontFamily: "var(--font-mono)",
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       fontWeight: 600,
                                       color: isActiveCol ? "#0891b2" : "var(--text-primary)",
                                       overflow: "hidden",
@@ -4096,7 +4107,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                     {colType && (
                                       <span
                                         style={{
-                                          fontSize: 10,
+                                          fontSize: 11,
                                           fontFamily: "var(--font-mono)",
                                           padding: "1px 6px",
                                           borderRadius: 4,
@@ -4116,7 +4127,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                     <div
                                       style={{
                                         fontFamily: "var(--font-sans)",
-                                        fontSize: 11.5,
+                                        fontSize: 12,
                                         lineHeight: 1.48,
                                         color: "var(--text-secondary)",
                                         marginTop: 5,
@@ -4134,7 +4145,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                                       <div
                                         style={{
                                           marginTop: 4,
-                                          fontSize: 10.5,
+                                          fontSize: 11,
                                           fontWeight: 600,
                                           color: "var(--accent-sql)",
                                         }}
@@ -4147,6 +4158,7 @@ export const E2eLineageModal: React.FC<Props> = ({
                               </div>
                             );
                           })}
+                        {metadataPage.more(filteredMetadata.length, "items")}
                       </div>
                     </div>
                   )}
@@ -4159,42 +4171,6 @@ export const E2eLineageModal: React.FC<Props> = ({
             </div>
           </div>
         </div>
-        {!maximized && (
-          <>
-            <div
-              onMouseDown={startResize("e")}
-              title="Drag to resize width"
-              style={{ position: "absolute", top: 10, right: 0, bottom: 16, width: 6, cursor: "ew-resize" }}
-            />
-            <div
-              onMouseDown={startResize("s")}
-              title="Drag to resize height"
-              style={{ position: "absolute", left: 10, right: 16, bottom: 0, height: 6, cursor: "ns-resize" }}
-            />
-            <div
-              onMouseDown={startResize("se")}
-              title="Drag to resize window"
-              style={{
-                position: "absolute",
-                right: 2,
-                bottom: 2,
-                width: 16,
-                height: 16,
-                cursor: "nwse-resize",
-                display: "flex",
-                alignItems: "flex-end",
-                justifyContent: "flex-end",
-                padding: 2,
-                opacity: 0.55,
-              }}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <path d="M9 1 L1 9 M9 5 L5 9" stroke="var(--text-muted)" strokeWidth="1.4" strokeLinecap="round" />
-              </svg>
-            </div>
-          </>
-        )}
       </div>
-    </div>
   );
 };

@@ -1,3 +1,4 @@
+import { dependencyRanks, lineageLanes } from "./lineageLanes";
 import * as crypto from "crypto";
 import * as os from "os";
 import * as path from "path";
@@ -32,6 +33,101 @@ function shortTabTitle(prefix: string, label: string, maxLen = 28): string {
   return full.length > maxLen ? `${full.slice(0, maxLen - 1)}…` : full;
 }
 
+// M19 & M20: Shared UTC parser & live cross-panel time-mode broadcaster for VS Code / Cursor
+const activeTimeModePanels = new Set<vscode.WebviewPanel>();
+
+export function registerTimeModePanel(panel: vscode.WebviewPanel): void {
+  activeTimeModePanels.add(panel);
+  panel.onDidDispose(() => activeTimeModePanels.delete(panel));
+}
+
+export function broadcastTimeMode(mode: "local" | "utc", sourcePanel?: vscode.WebviewPanel): void {
+  for (const p of activeTimeModePanels) {
+    if (p === sourcePanel) continue;
+    try {
+      void p.webview.postMessage({ type: "syncTimeMode", mode });
+    } catch {
+      activeTimeModePanels.delete(p);
+    }
+  }
+}
+
+export function parseUtcTimestampShared(
+  raw: string | number | null | undefined,
+  epochUnit?: "s" | "ms"
+): Date | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    const ms =
+      epochUnit === "ms"
+        ? raw
+        : epochUnit === "s"
+        ? raw * 1000
+        : Math.abs(raw) < 1e11
+        ? raw * 1000
+        : raw;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (/^-?\d{1,13}$/.test(s)) {
+    const num = Number(s);
+    if (Number.isFinite(num)) {
+      const ms =
+        epochUnit === "ms"
+          ? num
+          : epochUnit === "s"
+          ? num * 1000
+          : Math.abs(num) < 1e11
+          ? num * 1000
+          : num;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+  }
+  let norm = s
+    .replace(/\s+UTC$/i, "Z")
+    .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)/, "$1T$2");
+  if (
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(norm) &&
+    !/(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(norm)
+  ) {
+    norm += "Z";
+  }
+  const d = new Date(norm);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function inlineParseUtcFn(): string {
+  return `function parseUtc(raw, epochUnit) {
+          if (raw === null || raw === undefined || raw === "") return null;
+          if (typeof raw === "number") {
+            if (!Number.isFinite(raw)) return null;
+            const ms = epochUnit === "ms" ? raw : epochUnit === "s" ? raw * 1000 : (Math.abs(raw) < 1e11 ? raw * 1000 : raw);
+            const d = new Date(ms);
+            return Number.isNaN(d.getTime()) ? null : d;
+          }
+          const s = String(raw).trim();
+          if (!s) return null;
+          if (/^-?\\d{1,13}$/.test(s)) {
+            const num = Number(s);
+            if (Number.isFinite(num)) {
+              const ms = epochUnit === "ms" ? num : epochUnit === "s" ? num * 1000 : (Math.abs(num) < 1e11 ? num * 1000 : num);
+              const d = new Date(ms);
+              return Number.isNaN(d.getTime()) ? null : d;
+            }
+          }
+          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
+          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
+            norm += "Z";
+          }
+          const d = new Date(norm);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }`;
+}
+
 function escapeHtml(val: unknown): string {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -52,12 +148,26 @@ function safeDiffStatusClass(status: unknown): string {
   return "st-same";
 }
 
+// Analyses open as tabs in the current editor group. Opening one after
+// another must not split the workbench into progressively narrower columns.
 function baseStyle(nonce: string, extraCss = ""): string {
   return `<style nonce="${nonce}">
     * { box-sizing: border-box; }
     body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; padding: 14px; font-size: 12px; }
     .hdr { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--vscode-panel-border); flex-wrap: wrap; }
-    .hdr h2 { margin: 0; font-size: 14px; }
+    .hdr h2 { margin: 0; font-size: 14px; min-width: 0; }
+    body { overflow-wrap: anywhere; }
+    .hdr > *, .btn, .pill, .card { min-width: 0; max-width: 100%; }
+    .btn { font-family: inherit; }
+    .btn:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+    .table-scroll { max-width: 100%; overflow-x: auto; }
+    @media (max-width: 600px) {
+      body { padding: 8px; }
+      .hdr { gap: 6px; margin-bottom: 8px; }
+      .hdr h2 { flex-basis: 100%; }
+      .hdr .spacer { display: none; }
+      body > table { display: block; overflow-x: auto; }
+    }
     .pill { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); padding: 2px 8px; border-radius: 10px; font-size: 11px; }
     .btn { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; border-radius: 4px; padding: 4px 9px; cursor: pointer; font-size: 11px; }
     .btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
@@ -77,7 +187,7 @@ function baseStyle(nonce: string, extraCss = ""): string {
     .st-removed { color: #ef4444; font-weight: 700; }
     pre { background: var(--vscode-sideBar-background); border: 1px solid var(--vscode-panel-border); padding: 10px; border-radius: 6px; overflow: auto; font-size: 11px; max-height: 45vh; }
     h3 { margin: 14px 0 6px; font-size: 12px; text-transform: uppercase; opacity: 0.78; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; margin-top: 8px; }
     .card { border: 1px solid var(--vscode-panel-border); border-radius: 6px; padding: 8px 10px; background: var(--vscode-sideBar-background); }
     .card-title { font-weight: 700; margin-bottom: 4px; font-family: var(--vscode-editor-font-family); }
     .muted { opacity: 0.7; font-size: 11px; }
@@ -89,7 +199,7 @@ export function showProfilePanel(report: TableProfileReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.profiler",
     shortTabTitle("Profile", report.title),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: false, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -153,6 +263,52 @@ function svgPanZoomAssets(): { css: string; toolbarHtml: string; script: string 
     </div>
   `;
   const script = `
+    function attachGraphViewport(svgEl, svgNodes, svgEdges) {
+    // Keep the complete index for search and impact. Attach only geometry
+    // intersecting the visible SVG (plus overscan) while panning or zooming.
+    const wrap = svgEl.parentElement;
+    const nodeLayer = document.getElementById("graphNodes");
+    const edgeLayer = document.getElementById("graphEdges");
+    const positions = new Map();
+    const bounds = [];
+    for (const node of svgNodes) {
+      const t = node.transform.baseVal.getItem(0).matrix;
+      const box = [t.e, t.f, t.e + 204, t.f + 56];
+      positions.set(node.dataset.id, box);
+      bounds.push([node, nodeLayer, box]);
+    }
+    for (const edge of svgEdges) {
+      const a = positions.get(edge.dataset.from), b = positions.get(edge.dataset.to);
+      if (!a || !b) continue;
+      bounds.push([edge, edgeLayer, [Math.min(a[0], b[0]), Math.min(a[1], b[1]),
+        Math.max(a[2], b[2]) + 28, Math.max(a[3], b[3])]]);
+    }
+    let frame = 0;
+    function updateViewport() {
+      frame = 0;
+      const matrix = svgEl.getScreenCTM();
+      if (!matrix || !matrix.a || !matrix.d) return;
+      const rect = wrap.getBoundingClientRect();
+      const left = (rect.left - matrix.e - 160) / matrix.a;
+      const top = (rect.top - matrix.f - 160) / matrix.d;
+      const right = (rect.right - matrix.e + 160) / matrix.a;
+      const bottom = (rect.bottom - matrix.f + 160) / matrix.d;
+      for (const [element, layer, box] of bounds) {
+        const show = box[2] >= left && box[0] <= right && box[3] >= top && box[1] <= bottom;
+        if (show && !element.isConnected) layer.appendChild(element);
+        else if (!show && element.isConnected) element.remove();
+      }
+    }
+    function queueViewport() {
+      if (!frame) frame = requestAnimationFrame(updateViewport);
+    }
+    const resize = new ResizeObserver(queueViewport);
+    resize.observe(wrap);
+    resize.observe(svgEl);
+    wrap.addEventListener("scroll", queueViewport, {passive:true});
+    updateViewport();
+    }
+
     (function initSvgPanZoom() {
       const wrap = document.querySelector(".svg-wrap");
       const svg = wrap ? wrap.querySelector("svg") : null;
@@ -259,7 +415,7 @@ function buildSqlLineageSvg(graph: ErGraph): string {
   if (!graph.nodes.length) {
     return `<div class="muted">No tables or views to draw.</div>`;
   }
-  const nodes = graph.nodes.slice(0, 60);
+  const nodes = graph.nodes;
   const nodeIds = new Set(nodes.map((n) => n.id));
   const rank = new Map<string, number>();
   const preds = new Map<string, string[]>();
@@ -272,23 +428,26 @@ function buildSqlLineageSvg(graph: ErGraph): string {
     if (!arr.includes(leftId)) arr.push(leftId);
     preds.set(rightId, arr);
   }
-  const maxPasses = Math.min(nodes.length, 10);
-  for (let p = 0; p < maxPasses; p++) {
-    let changed = false;
-    for (const n of nodes) {
-      const ps = preds.get(n.id);
-      if (!ps) continue;
-      let best = rank.get(n.id) ?? 0;
-      for (const pid of ps) {
-        const pr = rank.get(pid) ?? 0;
-        if (pr + 1 > best) best = pr + 1;
-      }
-      if (best !== (rank.get(n.id) ?? 0)) {
-        rank.set(n.id, best);
-        changed = true;
-      }
+  // Each dependency is visited once. Cycles keep their current incoming rank.
+  const children = new Map<string, string[]>();
+  const remaining = new Map<string, number>();
+  for (const [child, parents] of preds) {
+    remaining.set(child, parents.length);
+    for (const parent of parents) {
+      const list = children.get(parent) ?? [];
+      list.push(child);
+      children.set(parent, list);
     }
-    if (!changed) break;
+  }
+  const queue = nodes.filter((n) => !remaining.has(n.id)).map((n) => n.id);
+  for (let i = 0; i < queue.length; i++) {
+    const parent = queue[i];
+    for (const child of children.get(parent) ?? []) {
+      rank.set(child, Math.max(rank.get(child) ?? 0, (rank.get(parent) ?? 0) + 1));
+      const pending = (remaining.get(child) ?? 1) - 1;
+      remaining.set(child, pending);
+      if (!pending) queue.push(child);
+    }
   }
 
   const buckets = new Map<number, typeof nodes>();
@@ -353,7 +512,7 @@ function buildSqlLineageSvg(graph: ErGraph): string {
       const tip = escapeHtml(
         isLin ? `${e.from_id} → ${e.to_id} (view reads source)` : `${e.from_id} → ${e.to_id} (FK: ${e.label})`
       );
-      return `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${isLin ? "1.6" : "1.2"}"${dash} marker-end="${marker}"><title>${tip}</title></path>`;
+      return `<path class="er-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" d="${d}" fill="none" stroke="${stroke}" stroke-width="${isLin ? "1.6" : "1.2"}"${dash} marker-end="${marker}"><title>${tip}</title></path>`;
     })
     .join("");
 
@@ -364,7 +523,7 @@ function buildSqlLineageSvg(graph: ErGraph): string {
       const label = n.name.length > 24 ? `${n.name.slice(0, 23)}…` : n.name;
       const meta = `${n.schema} · ${n.kind} · ${n.columns.length} cols`;
       const metaTrim = meta.length > 30 ? `${meta.slice(0, 29)}…` : meta;
-      return `<g transform="translate(${p.x},${p.y})">
+      return `<g class="er-node" data-id="${escapeHtml(n.id)}" transform="translate(${p.x},${p.y})">
         <title>${escapeHtml(`${n.id} (${n.kind} · ${n.columns.length} columns)`)}</title>
         <rect width="${nodeW}" height="${nodeH}" rx="7" ry="7" fill="rgba(128,128,128,0.10)" stroke="${stroke}" stroke-width="1.4" />
         <text x="10" y="21" fill="currentColor" font-size="11.5" font-weight="700">${escapeHtml(label)}</text>
@@ -373,18 +532,13 @@ function buildSqlLineageSvg(graph: ErGraph): string {
     })
     .join("");
 
-  const capNote =
-    graph.nodes.length > nodes.length
-      ? `<div class="muted">Showing top ${nodes.length} of ${graph.nodes.length} objects in visual graph.</div>`
-      : "";
-
-  return `${capNote}<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="vsc-lin" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" /></marker>
       <marker id="vsc-fk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" /></marker>
     </defs>
-    ${edgeSvg}
-    ${nodeSvg}
+    <g id="graphEdges">${edgeSvg}</g>
+    <g id="graphNodes">${nodeSvg}</g>
   </svg>`;
 }
 
@@ -392,8 +546,8 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.lineage",
     shortTabTitle("Lineage", title),
-    vscode.ViewColumn.Beside,
-    { enableScripts: true, localResourceRoots: [] }
+    vscode.ViewColumn.Active,
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   panel.webview.onDidReceiveMessage(async (msg) => {
     if (!msg || typeof msg !== "object") return;
@@ -453,7 +607,7 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
     )}
   </head><body>
     <div class="hdr">
-      <h2>ER &amp; View Lineage: ${escapeHtml(title)}</h2>
+      <h2>ER &amp; view lineage · ${escapeHtml(title)}</h2>
       <span class="pill">${graph.nodes.length} objects</span>
       <span class="pill">${graph.edges.length} links</span>
       <span class="spacer"></span>
@@ -461,19 +615,19 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
       <button class="btn" data-action="copy" data-kind="er">Copy ER Mermaid</button>
       <button class="btn" data-action="open" data-kind="lineage">Open as Markdown</button>
     </div>
-    <h3>Visual Lineage &amp; ER Graph</h3>
     <div class="legend">
       <span><strong class="dot-tbl">■</strong> Table</span>
       <span><strong class="dot-view">■</strong> View</span>
       <span><strong class="dot-tbl">──►</strong> View Lineage</span>
-      <span><strong class="dot-fk">- -►</strong> Foreign Key</span>
+      <span><strong class="dot-fk">- -►</strong> Inferred foreign key</span>
     </div>
+    ${(graph.warnings ?? []).map((w) => `<p class="muted">${escapeHtml(w)}</p>`).join("")}
     ${panZoom.toolbarHtml}
     <div class="svg-wrap">${svgGraph}</div>
     <h3>Dependencies &amp; Relationships (${graph.edges.length})</h3>
     ${
       graph.edges.length > 0
-        ? `<table><thead><tr><th>From</th><th>Type</th><th>To</th><th>Detail</th></tr></thead><tbody>${edgesRows}</tbody></table>`
+        ? `<div class="table-scroll"><table><thead><tr><th>From</th><th>Type</th><th>To</th><th>Detail</th></tr></thead><tbody>${edgesRows}</tbody></table></div>`
         : `<div class="muted">No FK or view lineage edges found in scope.</div>`
     }
     <h3>Objects (${graph.nodes.length})</h3>
@@ -493,6 +647,9 @@ export function showLineagePanel(title: string, graph: ErGraph): void {
         });
       });
       ${panZoom.script}
+      const svgEl = document.querySelector(".svg-wrap svg");
+      if (svgEl) attachGraphViewport(svgEl,
+        Array.from(svgEl.querySelectorAll(".er-node")), Array.from(svgEl.querySelectorAll(".er-edge")));
     </script>
   </body></html>`;
 }
@@ -501,7 +658,7 @@ export function showDiffPanel(title: string, report: DiffReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.diff",
     shortTabTitle("Diff", title),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, localResourceRoots: [] }
   );
   panel.webview.onDidReceiveMessage(async (msg) => {
@@ -581,7 +738,7 @@ export async function showActivityPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.activity",
     shortTabTitle("Activity", conn.name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, localResourceRoots: [] }
   );
 
@@ -700,7 +857,7 @@ export async function openVertiPaqPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.vertipaq",
     shortTabTitle("VertiPaq", database || conn.database || conn.name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
 
@@ -879,7 +1036,7 @@ export function openDaxBenchmarkPanel(rep: BenchmarkReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxBenchmark",
     shortTabTitle("Benchmark", rep.query_name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: false, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -912,7 +1069,7 @@ export function openOfflineVpaxPanel(rep: VertiPaqReport, fileName: string): voi
   const panel = vscode.window.createWebviewPanel(
     "streamline.vpaxViewer",
     shortTabTitle("VPAX", rep.summary.model_name || fileName),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -997,7 +1154,7 @@ export function openAllQueriesPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxAllQueries",
     shortTabTitle("All Queries", modelName),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1048,23 +1205,7 @@ export function openAllQueriesPanel(
             return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
           } catch { return "Local"; }
         })();
-        function parseUtc(raw) {
-          const s = String(raw || "").trim();
-          if (!s) return null;
-          if (/^-?\\d{10,13}$/.test(s)) {
-            const num = Number(s);
-            if (Number.isFinite(num)) {
-              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
-              return Number.isNaN(d.getTime()) ? null : d;
-            }
-          }
-          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
-          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
-            norm += "Z";
-          }
-          const d = new Date(norm);
-          return Number.isNaN(d.getTime()) ? null : d;
-        }
+        ${inlineParseUtcFn()}
         function renderTs() {
           const btn = document.getElementById("tzToggleBtn");
           const hdr = document.getElementById("tsHeader");
@@ -1103,6 +1244,12 @@ export function openAllQueriesPanel(
           vscode.postMessage({ type: "setTimeMode", mode });
           renderTs();
         });
+        window.addEventListener("message", (ev) => {
+          if (ev.data && ev.data.type === "syncTimeMode" && (ev.data.mode === "local" || ev.data.mode === "utc")) {
+            mode = ev.data.mode;
+            renderTs();
+          }
+        });
         renderTs();
       })();
       const preview = document.getElementById("previewBox");
@@ -1132,10 +1279,12 @@ export function openAllQueriesPanel(
     </script>
   </body></html>`;
 
+  registerTimeModePanel(panel);
   panel.webview.onDidReceiveMessage(async (msg) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
       onTimeModeChange?.(msg.mode);
+      broadcastTimeMode(msg.mode, panel);
       return;
     }
     const ev = events[Number(msg.index)];
@@ -1156,7 +1305,7 @@ export function openVpaxDiffPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.vpaxDiff",
     shortTabTitle("VPAX Diff", diff.summary.after_model),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1249,7 +1398,7 @@ export function openBpaPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxBpa",
     shortTabTitle("BPA", report.model_name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1331,7 +1480,7 @@ export function openLoadTestPanel(report: LoadTestReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxLoadTest",
     shortTabTitle("Load Test", report.model),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: false, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1376,7 +1525,7 @@ export function openMeasureLineagePanel(graph: MeasureLineageGraph): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxLineage",
     shortTabTitle("Lineage", graph.focus_measure || graph.model_name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1430,7 +1579,7 @@ export function openRefreshHistoryPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxRefreshes",
     shortTabTitle("Refreshes", modelName),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -1474,23 +1623,7 @@ export function openRefreshHistoryPanel(
             return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
           } catch { return "Local"; }
         })();
-        function parseUtc(raw) {
-          const s = String(raw || "").trim();
-          if (!s) return null;
-          if (/^-?\\d{10,13}$/.test(s)) {
-            const num = Number(s);
-            if (Number.isFinite(num)) {
-              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
-              return Number.isNaN(d.getTime()) ? null : d;
-            }
-          }
-          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
-          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
-            norm += "Z";
-          }
-          const d = new Date(norm);
-          return Number.isNaN(d.getTime()) ? null : d;
-        }
+        ${inlineParseUtcFn()}
         function renderTs() {
           const btn = document.getElementById("tzToggleBtn");
           const hdr = document.getElementById("tsHeader");
@@ -1529,20 +1662,28 @@ export function openRefreshHistoryPanel(
           vscode.postMessage({ type: "setTimeMode", mode });
           renderTs();
         });
+        window.addEventListener("message", (ev) => {
+          if (ev.data && ev.data.type === "syncTimeMode" && (ev.data.mode === "local" || ev.data.mode === "utc")) {
+            mode = ev.data.mode;
+            renderTs();
+          }
+        });
         renderTs();
       })();
     </script>
   </body></html>`;
+  registerTimeModePanel(panel);
   panel.webview.onDidReceiveMessage((msg) => {
     if (msg && msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
       onTimeModeChange?.(msg.mode);
+      broadcastTimeMode(msg.mode, panel);
     }
   });
 }
 
 const E2E_STAGES = [
   { key: "source_system", title: "SOURCE SYSTEMS", accent: "var(--vscode-charts-lines, #475569)" },
-  { key: "upstream_code", title: "NOTEBOOKS / PIPELINES / PROCS", accent: "var(--vscode-charts-orange, #ea580c)" },
+  { key: "upstream_code", title: "COPY JOBS / PIPELINES / NOTEBOOKS / PROCS", accent: "var(--vscode-charts-orange, #ea580c)" },
   { key: "sql_table", title: "SOURCES & TABLES", accent: "var(--vscode-charts-blue, #0284c7)" },
   { key: "sql_view", title: "SQL VIEWS", accent: "var(--vscode-charts-blue, #0891b2)" },
   { key: "upstream_model", title: "MODELS / DATAFLOWS / SHEETS", accent: "var(--vscode-charts-yellow, #d97706)" },
@@ -1566,17 +1707,6 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
   const padY = 16;
 
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-  const predsByStage = new Map<string, string[]>();
-  for (const e of graph.edges) {
-    if (e.from_id === e.to_id || e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-    const fromN = nodeById.get(e.from_id);
-    const toN = nodeById.get(e.to_id);
-    if (!fromN || !toN || fromN.stage !== toN.stage) continue;
-    const arr = predsByStage.get(toN.id) ?? [];
-    if (!arr.includes(fromN.id)) arr.push(fromN.id);
-    predsByStage.set(toN.id, arr);
-  }
-
   const pos = new Map<string, { x: number; y: number }>();
   const bands: string[] = [];
   let colIdx = 0;
@@ -1590,25 +1720,6 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
       const deg = b.upstream_count + b.downstream_count - (a.upstream_count + a.downstream_count);
       return deg !== 0 ? deg : a.label.localeCompare(b.label);
     });
-  };
-  const inferDbLabel = (list: typeof graph.nodes): string | null => {
-    const counts = new Map<string, number>();
-    for (const n of list) {
-      const parts = (n.subtitle || "").split("·").map((p) => p.trim()).filter(Boolean);
-      const dbName = (parts.length >= 2 ? parts[1] : "").split(".")[0]?.trim() ?? "";
-      if (dbName && !/^(upstream|downstream|focus|model|table|view)$/i.test(dbName)) {
-        counts.set(dbName, (counts.get(dbName) ?? 0) + 1);
-      }
-    }
-    if (counts.size === 0) return null;
-    let best: string | null = null;
-    let bestCnt = 0;
-    for (const [db, cnt] of counts.entries()) {
-      if (cnt > bestCnt) { best = db; bestCnt = cnt; }
-    }
-    if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) return best;
-    if (Array.from(counts.keys()).some((k) => /bronze|raw|landing/i.test(k))) return "BRONZE / SOURCE";
-    return null;
   };
   const emitLane = (stageKey: string, title: string, accent: string, list: typeof graph.nodes) => {
     if (!list.length) return;
@@ -1627,164 +1738,22 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
   };
 
   // 1. Source Systems
-  const srcNodes = graph.nodes.filter((n) => n.stage === "source_system").slice(0, 150);
+  const srcNodes = graph.nodes.filter((n) => n.stage === "source_system");
   if (srcNodes.length > 0) {
     emitLane("source_system", "SOURCE SYSTEMS", stages[0].accent, srcNodes);
   }
 
-  // 2. Medallion Hop Swim Lanes (Notebooks/Pipelines <-> Bronze/Silver/Gold Tables)
-  const medNodes = graph.nodes.filter((n) => n.stage === "upstream_code" || n.stage === "sql_table").slice(0, 300);
-  if (medNodes.length > 0) {
-    const medIds = new Set(medNodes.map((n) => n.id));
-    const medPreds = new Map<string, string[]>();
-    const medSuccs = new Map<string, string[]>();
-    const medHasOut = new Set<string>();
-    const pairSet = new Set<string>();
-    for (const e of graph.edges) {
-      if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
-      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-      pairSet.add(`${e.from_id}->${e.to_id}`);
-    }
-    for (const e of graph.edges) {
-      if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) continue;
-      if (e.edge_type === "sql_fk" || e.edge_type === "visual_binding") continue;
-      if (pairSet.has(`${e.to_id}->${e.from_id}`)) continue;
-      const pArr = medPreds.get(e.to_id) ?? [];
-      if (!pArr.includes(e.from_id)) pArr.push(e.from_id);
-      medPreds.set(e.to_id, pArr);
-      const sArr = medSuccs.get(e.from_id) ?? [];
-      if (!sArr.includes(e.to_id)) sArr.push(e.to_id);
-      medSuccs.set(e.from_id, sArr);
-      medHasOut.add(e.from_id);
-    }
-    const hop = new Map<string, number>();
-    for (const n of medNodes) hop.set(n.id, 0);
-    const maxPasses = Math.min(medNodes.length, 14);
-    for (let p = 0; p < maxPasses; p++) {
-      let changed = false;
-      for (const n of medNodes) {
-        const ps = medPreds.get(n.id);
-        if (!ps) continue;
-        let best = hop.get(n.id) ?? 0;
-        for (const pid of ps) {
-          const pr = hop.get(pid) ?? 0;
-          if (pr + 1 > best) best = Math.min(13, pr + 1);
-        }
-        if (best !== (hop.get(n.id) ?? 0)) { hop.set(n.id, best); changed = true; }
-      }
-      if (!changed) break;
-    }
-    let maxTableHop = 0;
-    let maxCodeHop = -1;
-    for (const n of medNodes) {
-      if (n.stage === "sql_table") maxTableHop = Math.max(maxTableHop, hop.get(n.id) ?? 0);
-      else if (n.stage === "upstream_code") maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) ?? 0);
-    }
-    const terminalTableHop = Math.max(maxTableHop, maxCodeHop + 1);
-    for (const n of medNodes) {
-      if (n.stage === "sql_table" && !medHasOut.has(n.id)) hop.set(n.id, terminalTableHop);
-      else if (n.stage === "upstream_code" && !medHasOut.has(n.id)) hop.set(n.id, Math.max(hop.get(n.id) ?? 0, terminalTableHop - 1));
-    }
-    // ALAP pull-right compaction
-    for (let p = 0; p < maxPasses; p++) {
-      let changed = false;
-      for (const n of medNodes) {
-        const ss = medSuccs.get(n.id);
-        if (!ss || ss.length === 0) continue;
-        let minSucc = Infinity;
-        for (const sid of ss) {
-          const sr = hop.get(sid) ?? 0;
-          if (sr < minSucc) minSucc = sr;
-        }
-        const targetHop = minSucc - 1;
-        const curHop = hop.get(n.id) ?? 0;
-        if (targetHop > curHop && Number.isFinite(targetHop)) {
-          hop.set(n.id, targetHop);
-          changed = true;
-        }
-      }
-      if (!changed) break;
-    }
-    const distinctHops = Array.from(new Set(medNodes.map((n) => hop.get(n.id) ?? 0))).sort((a, b) => a - b);
-    const rawLanes: { stage: "upstream_code" | "sql_table"; list: typeof graph.nodes }[] = [];
-    for (const h of distinctHops) {
-      const codes = medNodes.filter((n) => n.stage === "upstream_code" && (hop.get(n.id) ?? 0) === h);
-      const tables = medNodes.filter((n) => n.stage === "sql_table" && (hop.get(n.id) ?? 0) === h);
-      if (codes.length > 0) rawLanes.push({ stage: "upstream_code", list: codes });
-      if (tables.length > 0) rawLanes.push({ stage: "sql_table", list: tables });
-    }
-    const lanes: { stage: "upstream_code" | "sql_table"; list: typeof graph.nodes }[] = [];
-    for (const lane of rawLanes) {
-      const prev = lanes[lanes.length - 1];
-      if (prev && prev.stage === lane.stage) {
-        const prevIds = new Set(prev.list.map((n) => n.id));
-        const hasEdgeBetween = lane.list.some((n) => (medPreds.get(n.id) ?? []).some((pid) => prevIds.has(pid)));
-        if (!hasEdgeBetween) {
-          prev.list.push(...lane.list);
-          continue;
-        }
-      }
-      lanes.push({ stage: lane.stage, list: [...lane.list] });
-    }
-    const codeCnt = lanes.filter((l) => l.stage === "upstream_code").length;
-    const tblCnt = lanes.filter((l) => l.stage === "sql_table").length;
-    const usedTblLabels = new Set<string>();
-    let cIdx = 0;
-    let tIdx = 0;
-    for (const lane of lanes) {
-      if (lane.stage === "upstream_code") {
-        cIdx++;
-        emitLane("upstream_code", codeCnt > 1 ? `NOTEBOOKS / PROCS · HOP ${cIdx}` : "NOTEBOOKS / PIPELINES / PROCS", stages[1].accent, lane.list);
-      } else {
-        tIdx++;
-        const isLastTbl = tIdx === tblCnt;
-        const dbLbl = inferDbLabel(lane.list);
-        let title: string;
-        if (tblCnt > 1) {
-          if (dbLbl) {
-            const shortDb = dbLbl.length > 16 ? dbLbl.slice(0, 15) + "…" : dbLbl;
-            const suf = !isLastTbl && dbLbl !== "BRONZE / SOURCE" ? "INPUTS" : "TABLES";
-            title = `${shortDb.toUpperCase()} · ${suf}`;
-          } else {
-            title = isLastTbl ? "OUTPUT TABLES" : `UPSTREAM TABLES · HOP ${tIdx}`;
-          }
-        } else {
-          const shortDb = dbLbl && dbLbl.length > 16 ? dbLbl.slice(0, 15) + "…" : dbLbl;
-          title = shortDb && codeCnt > 0 ? `${shortDb.toUpperCase()} · TABLES` : "SOURCES & TABLES";
-        }
-        if (usedTblLabels.has(title)) title = `${title} (${tIdx})`;
-        usedTblLabels.add(title);
-        emitLane("sql_table", title, stages[2].accent, lane.list);
-      }
-    }
+  for (const lane of lineageLanes(graph.nodes, graph.edges)) {
+    const accent = lane.stage === "upstream_code" ? stages[1].accent : stages[2].accent;
+    emitLane(lane.stage, lane.label, accent, lane.nodes);
   }
 
   for (const st of stages) {
     if (st.key === "source_system" || st.key === "upstream_code" || st.key === "sql_table") continue;
-    const stageNodes = graph.nodes.filter((n) => n.stage === st.key).slice(0, 150);
+    const stageNodes = graph.nodes.filter((n) => n.stage === st.key);
     if (stageNodes.length === 0) continue;
 
-    const subRank = new Map<string, number>();
-    for (const n of stageNodes) subRank.set(n.id, 0);
-    const maxPasses = Math.min(stageNodes.length, 6);
-    for (let p = 0; p < maxPasses; p++) {
-      let changed = false;
-      for (const n of stageNodes) {
-        const ps = predsByStage.get(n.id);
-        if (!ps) continue;
-        let best = subRank.get(n.id) ?? 0;
-        for (const pid of ps) {
-          const pr = subRank.get(pid) ?? 0;
-          if (pr + 1 > best) best = pr + 1;
-        }
-        if (best !== (subRank.get(n.id) ?? 0)) {
-          subRank.set(n.id, best);
-          changed = true;
-        }
-      }
-      if (!changed) break;
-    }
-
+    const subRank = dependencyRanks(stageNodes, graph.edges);
     const buckets = new Map<number, typeof stageNodes>();
     for (const n of stageNodes) {
       const r = subRank.get(n.id) ?? 0;
@@ -1824,7 +1793,8 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
       if (!a || !b) return "";
       const fromStage = nodeById.get(e.from_id)?.stage || "";
       const toStage = nodeById.get(e.to_id)?.stage || "";
-      const isFk = e.edge_type === "sql_fk";
+      const inferred = e.edge_type === "sql_inferred";
+      const indirect = inferred || e.edge_type === "sql_fk" || e.edge_type === "code_maintains_table";
       const x1 = a.x + nodeW;
       const y1 = a.y + nodeH / 2;
       const x2 = b.x;
@@ -1840,9 +1810,9 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
       } else {
         d = `M ${x1} ${y1} C ${x1 + 28} ${y1}, ${x1 + 28} ${y2}, ${b.x + nodeW} ${y2}`;
       }
-      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" data-from-stage="${escapeHtml(fromStage)}" data-to-stage="${escapeHtml(toStage)}" data-edge-type="${escapeHtml(e.edge_type)}" d="${d}" fill="none" stroke="${isFk ? "#fbbf24" : "#38bdf8"}" stroke-width="${
-        isFk ? "1.1" : "1.5"
-      }"${isFk ? ` stroke-dasharray="4 3"` : ""} marker-end="${isFk ? "url(#e2e-vsc-fk)" : "url(#e2e-vsc-arr)"}" />`;
+      return `<path class="e2e-edge" data-from="${escapeHtml(e.from_id)}" data-to="${escapeHtml(e.to_id)}" data-from-stage="${escapeHtml(fromStage)}" data-to-stage="${escapeHtml(toStage)}" data-edge-type="${escapeHtml(e.edge_type)}" d="${d}" fill="none" stroke="${indirect ? "#fbbf24" : "#38bdf8"}" stroke-width="${
+        indirect ? "1.1" : "1.5"
+      }"${inferred ? ` stroke-dasharray="2 5"` : indirect ? ` stroke-dasharray="4 3"` : ""} marker-end="${indirect ? "url(#e2e-vsc-fk)" : "url(#e2e-vsc-arr)"}"><title>${escapeHtml(e.label || e.edge_type)}</title></path>`;
     })
     .join("");
 
@@ -1862,6 +1832,7 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
       const lbl = n.label.length > 24 ? `${n.label.slice(0, 23)}…` : n.label;
       const sub = n.subtitle.length > 30 ? `${n.subtitle.slice(0, 29)}…` : n.subtitle;
       const badgeParts: string[] = [];
+      if (n.sql_reference_only) badgeParts.push("REFERENCE ONLY");
       if (n.page_visibility && n.page_visibility !== "Visible") {
         badgeParts.push(n.page_visibility.toUpperCase());
       } else if (n.is_hidden) {
@@ -1892,14 +1863,12 @@ function buildE2eLineageSvg(graph: E2eLineageGraph): string {
       <marker id="e2e-vsc-fk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" /></marker>
     </defs>
     ${bands.join("")}
-    ${edgeSvg}
-    ${nodeSvg}
+    <g id="graphEdges">${edgeSvg}</g>
+    <g id="graphNodes">${nodeSvg}</g>
   </svg>`;
 }
 
 export interface E2ePanelActions {
-  hasSqlSources?: boolean;
-  attachedSqlDbs?: string[];
   hasPbiConnection?: boolean;
   onOpenOrRun?: (node: E2eLineageGraph["nodes"][number], autoRun: boolean) => Promise<void>;
   onExportHtmlPack?: () => Promise<void>;
@@ -1920,18 +1889,30 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxE2eLineage",
     shortTabTitle("E2E Lineage", graph.title),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
   const svg = buildE2eLineageSvg(graph);
+  const coverage = graph.fabric_coverage;
+  const summary = coverage && [
+    `Fabric · ${coverage.definitions_loaded}/${coverage.total_items} definitions loaded`,
+    `${coverage.unlinked_items} without static links`,
+    `${coverage.unresolved_calls} unresolved calls`,
+    `${coverage.copy_destinations} copy destinations`,
+    `${coverage.maintenance_only} maintenance only`,
+    `${coverage.no_consumer} without a known consumer`,
+  ].join(" · ");
+  const gapCaption = (id: string) => {
+    const gap = coverage?.gaps[id];
+    return gap ? `<br/><span class="muted">${escapeHtml(gap.replace(/_/g, " "))}</span>` : "";
+  };
   const rows = graph.nodes
-    .slice(0, 200)
     .map(
       (n) => `<tr class="e2e-row" data-id="${escapeHtml(n.id)}">
         <td><span class="pill">${escapeHtml(n.stage)}</span></td>
         <td><code>${escapeHtml(n.label)}</code></td>
-        <td>${escapeHtml(n.subtitle)}</td>
+        <td>${escapeHtml(n.subtitle)}${gapCaption(n.id)}</td>
         <td>${escapeHtml(n.role.toUpperCase())}</td>
         <td>${n.upstream_count}</td>
         <td>${n.downstream_count}</td>
@@ -1985,7 +1966,6 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
               unusedMeasures.length === 0
                 ? `<div class="muted">All measures are referenced in downstream reports or other measures.</div>`
                 : `<table><thead><tr><th>Model</th><th>Table</th><th>Measure</th><th>Reason</th></tr></thead><tbody>${unusedMeasures
-                    .slice(0, 100)
                     .map(
                       (u) =>
                         `<tr><td>${escapeHtml(u.model_name)}</td><td>${escapeHtml(u.table_name)}</td><td><code>${escapeHtml(u.name)}</code></td><td class="muted">${escapeHtml(u.reason)}</td></tr>`
@@ -1999,7 +1979,6 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
               unusedColumns.length === 0
                 ? `<div class="muted">No orphan columns detected.</div>`
                 : `<table><thead><tr><th>Model</th><th>Table</th><th>Column</th><th>Reason</th></tr></thead><tbody>${unusedColumns
-                    .slice(0, 100)
                     .map(
                       (u) =>
                         `<tr><td>${escapeHtml(u.model_name)}</td><td>${escapeHtml(u.table_name)}</td><td><code>${escapeHtml(u.name)}</code></td><td class="muted">${escapeHtml(u.reason)}</td></tr>`
@@ -2022,20 +2001,26 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     ${baseStyle(
       nonce,
       `${panZoom.css}
-       .e2e-split { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 12px; align-items: stretch; margin-bottom: 14px; }
-       @media (max-width: 900px) { .e2e-split { grid-template-columns: 1fr; } }
+       .e2e-split { display: grid; grid-template-columns: minmax(0, 1fr) clamp(290px, 34%, 390px); gap: 12px; align-items: stretch; margin-bottom: 14px; }
+       @media (max-width: 735px) { .e2e-split { grid-template-columns: minmax(0, 1fr); } }
        .e2e-canvas-col { min-width: 0; display: flex; flex-direction: column; }
        .e2e-canvas-col .svg-wrap { flex: 1; margin-bottom: 0; max-height: 72vh; min-height: 440px; }
        .stage-bar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
        .stage-toggle.is-collapsed { opacity: 0.42; text-decoration: line-through; }
-       .e2e-inspector { border: 1px solid var(--vscode-panel-border, #333); border-radius: 6px; background: var(--vscode-sideBar-background); padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: 72vh; min-height: 440px; overflow: hidden; }
+       .e2e-inspector { border: 1px solid var(--vscode-panel-border, #333); border-radius: 6px; background: var(--vscode-sideBar-background); padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: 72vh; min-height: 440px; min-width: 0; overflow: auto; }
+       .stage-toggle { max-width: 100%; overflow-wrap: anywhere; }
+       .insp-pane, .insp-box, .insp-cols { min-width: 0; }
+       @media (max-width: 735px) {
+         .e2e-canvas-col .svg-wrap { min-height: 260px; max-height: 50vh; }
+         .e2e-inspector { min-height: 300px; max-height: 65vh; }
+       }
        .insp-empty { color: var(--vscode-descriptionForeground); font-size: 12px; line-height: 1.5; padding: 8px 4px; }
        .insp-hdr-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
        .insp-title { font-size: 14px; font-weight: 700; margin-top: 4px; word-break: break-word; }
        .insp-sub { font-size: 11px; color: var(--vscode-descriptionForeground); margin-top: 2px; }
-       .insp-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+       .insp-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
        .insp-stat { padding: 7px 9px; border-radius: 5px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); }
-       .insp-stat-lbl { font-size: 9.5px; font-weight: 700; opacity: 0.7; }
+       .insp-stat-lbl { font-size: 11px; font-weight: 700; opacity: 0.7; }
        .insp-stat-up { font-size: 15px; font-weight: 700; color: #34d399; }
        .insp-stat-dn { font-size: 15px; font-weight: 700; color: #f87171; }
        .insp-box { padding: 7px 9px; border-radius: 5px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); display: flex; flex-direction: column; gap: 4px; }
@@ -2077,7 +2062,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .mt-6 { margin-top: 6px; }
        .audit-drawer summary { cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
        .audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
-       @media (max-width: 900px) { .audit-grid { grid-template-columns: 1fr; } }
+       @media (max-width: 900px) { .audit-grid { grid-template-columns: minmax(0, 1fr); } }
        .audit-grid h4 { margin: 0 0 6px; font-size: 11.5px; }
        .is-hidden { display: none; }
        .e2e-node { cursor: pointer; transition: opacity 140ms ease; }
@@ -2096,12 +2081,12 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
        .col-trace-box { padding: 7px 9px; border-radius: 5px; border: 1px solid #0891b2; background: rgba(8, 145, 178, 0.08); display: flex; flex-direction: column; gap: 4px; }
        .col-trace-step { font-family: var(--vscode-editor-font-family); font-size: 10.5px; line-height: 1.4; }
        .insp-col-card.is-col-active { border-color: #0891b2; background: rgba(8, 145, 178, 0.14); }
-       .insp-col-badge { font-size: 9.5px; font-weight: 700; color: #0891b2; margin-left: 6px; }
+       .insp-col-badge { font-size: 11px; font-weight: 700; color: #0891b2; margin-left: 6px; }
        pre { padding: 10px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; overflow: auto; }`
     )}
   </head><body>
     <div class="hdr">
-      <h2>End-to-End Cross-Stack Lineage: ${escapeHtml(graph.title)}</h2>
+      <h2>Cross-stack lineage · ${escapeHtml(graph.title)}</h2>
       <span class="pill">${graph.nodes.length} nodes</span>
       <span class="pill">${graph.edges.length} edges</span>
       ${graph.auto_attached_sql_sources && graph.auto_attached_sql_sources.length > 0 ? `<span class="pill" title="${escapeHtml(graph.auto_attached_sql_sources.join(", "))}">Auto-SQL (${graph.auto_attached_sql_sources.length})</span>` : ""}
@@ -2114,6 +2099,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
       <button class="btn" id="copyMermaid">Copy Mermaid</button>
     </div>
     ${warnBanner}
+    ${summary ? `<p class="muted" id="fabricCoverage">${escapeHtml(summary)}. Counts cover the full trace. See each item's context below for gaps.</p>` : ""}
     <div class="stage-bar"><span class="muted">Stages (click to toggle):</span>${stageToggleHtml}</div>
     ${panZoom.toolbarHtml}
     <div class="e2e-split">
@@ -2126,7 +2112,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
     </div>
     ${unusedHtml}
     <h3>Nodes (${graph.nodes.length})</h3>
-    <table><thead><tr><th>Stage</th><th>Object</th><th>Source / Context</th><th>Role</th><th>Up</th><th>Down</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="table-scroll"><table><thead><tr><th>Stage</th><th>Object</th><th>Source / Context</th><th>Role</th><th>Up</th><th>Down</th></tr></thead><tbody>${rows}</tbody></table></div>
     <h3>Mermaid Flowchart</h3>
     <pre>${escapeHtml(graph.mermaid)}</pre>
     <script id="e2eNodesData" type="application/json">${safeNodesJson}</script>
@@ -2410,7 +2396,8 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         const fkAdj = new Map();
         allEdges.forEach((e) => {
           if (!e.from_id || !e.to_id) return;
-          if (e.edge_type === "sql_fk") {
+          if (e.edge_type === "sql_inferred") return;
+          if (e.edge_type === "sql_fk" || e.edge_type === "code_maintains_table") {
             if (!fkAdj.has(e.from_id)) fkAdj.set(e.from_id, []);
             fkAdj.get(e.from_id).push(e.to_id);
             if (!fkAdj.has(e.to_id)) fkAdj.set(e.to_id, []);
@@ -2519,6 +2506,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
             hdr.appendChild(meta);
             hdr.appendChild(el("div", "insp-title", node.label || ""));
             if (node.subtitle) hdr.appendChild(el("div", "insp-sub", node.subtitle));
+            if (node.sql_reference_only) hdr.appendChild(el("div", "insp-sub", "Reference only. No matching object was found in the SQL catalogs loaded for this trace."));
             if (Array.isArray(node.binding_roles) && node.binding_roles.length > 0) {
               const rolesWrap = el("div", "insp-hdr-meta");
               node.binding_roles.forEach((r) => rolesWrap.appendChild(el("span", "chip", r)));
@@ -2537,27 +2525,10 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
               stats.append(upCard, dnCard);
               inspector.appendChild(stats);
 
-              const hasSqlSources = ${safeInlineJson(actions?.hasSqlSources ?? Boolean(graph.sql_engine))};
-              const attachedSqlDbs = new Set(${safeInlineJson(actions?.attachedSqlDbs ?? [])});
               const hasPbiConnection = ${safeInlineJson(actions?.hasPbiConnection ?? true)};
               const hasEditMeasure = ${safeInlineJson(Boolean(actions?.onEditMeasure))};
-              const nonSqlEngines = new Set([
-                "excel", "csv", "parquet", "json", "xml", "file", "folder",
-                "adls", "sharepoint", "odata", "web_api", "dataverse",
-                "salesforce", "enter_data", "pbip_report", "power_bi",
-              ]);
-              const nodeSubAfterDot = String(node.subtitle || "").includes(" · ")
-                ? String(node.subtitle || "").split(" · ").slice(1).join(" · ").trim()
-                : "";
-              const nodeDbHint = nodeSubAfterDot.split(".")[0]?.trim().toLowerCase() || "";
-              const dbMatched =
-                attachedSqlDbs.size === 0 || !nodeDbHint || attachedSqlDbs.has(nodeDbHint);
-              const isRunnableSql =
-                hasSqlSources &&
-                dbMatched &&
-                (node.stage === "sql_view" || node.stage === "sql_table") &&
-                !nonSqlEngines.has(String(node.engine || "").toLowerCase()) &&
-                !/\\(Cross-Workspace\\)/i.test(String(node.subtitle || ""));
+              const isRunnableSql = !node.sql_reference_only && Boolean(node.sql_origin?.connection_id) &&
+                (node.stage === "sql_view" || node.stage === "sql_table");
               const canRun = (node.stage === "dax_measure" && hasPbiConnection) || isRunnableSql;
               if (
                 canRun ||
@@ -2610,14 +2581,15 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
                 clr.addEventListener("click", () => { applyColumnSpotlight(null); rerender(); });
                 ch.appendChild(clr);
                 cbox.appendChild(ch);
-                colSpotPathSteps.slice(0, 12).forEach((st) => {
+                colSpotPathSteps.forEach((st) => {
                   const fn = nodeById.get(st.from_node_id);
                   const tn = nodeById.get(st.to_node_id);
                   const line =
                     (fn ? fn.label : st.from_node_id) + "." + st.from_column +
                     " → " +
                     (tn ? tn.label : st.to_node_id) + "." + st.to_column +
-                    (st.transform ? " [" + st.transform + "]" : "");
+                    (st.transform ? " [" + st.transform + "]" : "") +
+                    (st.confidence ? " · " + st.confidence : "");
                   cbox.appendChild(el("div", "col-trace-step", line));
                 });
                 inspector.appendChild(cbox);
@@ -2928,7 +2900,11 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
             const f = e.getAttribute("data-from");
             const t = e.getAttribute("data-to");
             const et = e.getAttribute("data-edge-type");
-            if (et === "sql_fk") {
+            if (et === "sql_inferred") {
+              e.classList.add("is-edge-dim");
+              return;
+            }
+            if (et === "sql_fk" || et === "code_maintains_table") {
               e.classList.toggle("is-edge-dim", !(f === activeId || t === activeId));
               return;
             }
@@ -2953,6 +2929,7 @@ export function openE2eLineagePanel(graph: E2eLineageGraph, actions?: E2ePanelAc
         });
         const svgEl = document.querySelector(".svg-wrap svg");
         if (svgEl) {
+          attachGraphViewport(svgEl, svgNodes, svgEdges);
           svgEl.addEventListener("click", () => {
             if (window.__streamlineConsumeDrag && window.__streamlineConsumeDrag()) return;
             selectNode(null, false);
@@ -3017,6 +2994,23 @@ export interface MeasureAuthoringOptions {
     display_folder?: string;
     is_hidden?: boolean;
   }[];
+  hydrated?: boolean;
+  hydrationError?: string;
+  requestedExisting?: boolean;
+  onRetryHydrate?: () => Promise<{
+    spec: MeasureEditSpec;
+    measures: Array<{
+      table_name: string;
+      name: string;
+      expression?: string;
+      description?: string;
+      format_string?: string;
+      display_folder?: string;
+      is_hidden?: boolean;
+    }>;
+    hydrated: boolean;
+    hydrationError?: string;
+  }>;
   onFormatDax: (expr: string) => Promise<string>;
   onPreview: (spec: MeasureEditSpec) => Promise<MeasureEditPreview>;
   onApply: (spec: MeasureEditSpec) => Promise<MeasureEditApplyResult>;
@@ -3026,11 +3020,16 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxAuthoring",
     shortTabTitle("Edit Measure", opts.initialSpec.measure_name || opts.targetLabel),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
-  const safeInit = safeInlineJson(opts.initialSpec);
+  const safeInit = safeInlineJson({
+    spec: opts.initialSpec,
+    hydrated: opts.hydrated !== false,
+    hydrationError: opts.hydrationError || "",
+    requestedExisting: Boolean(opts.requestedExisting),
+  });
   const safeMeasures = safeInlineJson(opts.existingMeasures || []);
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
@@ -3065,6 +3064,7 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       <span class="muted">${escapeHtml(opts.targetLabel)}</span>
       <span class="spacer"></span>
       <button class="btn" id="fmtBtn">Format DAX</button>
+      <button class="btn" id="retryHydrateBtn" style="display:none">Retry Metadata Load</button>
       <button class="btn" id="previewBtn">Preview Diff &amp; 36-Rule BPA</button>
       <button class="btn btn-primary" id="applyBtn" disabled title="Run Preview Diff & BPA Pre-Check before applying">${opts.mode === "tmdl" ? "Save to TMDL" : "Deploy via TMSL"}</button>
     </div>
@@ -3091,8 +3091,11 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
     <script id="existingMeasures" type="application/json">${safeMeasures}</script>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
-      const init = JSON.parse(document.getElementById("initSpec").textContent || "{}");
-      const existingList = JSON.parse(document.getElementById("existingMeasures").textContent || "[]");
+      const initBundle = JSON.parse(document.getElementById("initSpec").textContent || "{}");
+      let init = initBundle.spec || {};
+      let isHydrated = Boolean(initBundle.hydrated);
+      const requestedExisting = Boolean(initBundle.requestedExisting);
+      let existingList = JSON.parse(document.getElementById("existingMeasures").textContent || "[]");
       const existingWrap = document.getElementById("existingWrap");
       const fExisting = document.getElementById("fExisting");
       const fTable = document.getElementById("fTable");
@@ -3102,21 +3105,24 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       const fDesc = document.getElementById("fDesc");
       const fHidden = document.getElementById("fHidden");
       const fExpr = document.getElementById("fExpr");
+      const previewBtn = document.getElementById("previewBtn");
+      const retryHydrateBtn = document.getElementById("retryHydrateBtn");
       const applyBtn = document.getElementById("applyBtn");
       const statusBar = document.getElementById("statusBar");
       const previewBox = document.getElementById("previewBox");
       let previewSeq = 0;
+      let frozenPreviewSpec = null;
       let currentBaseRevision = null;
+      let baseline = null;
 
-      fTable.value = init.table_name || "";
-      fMeasure.value = init.measure_name || "";
-      fFmt.value = init.format_string || "";
-      fFolder.value = init.display_folder || "";
-      fDesc.value = init.description || "";
-      fHidden.checked = Boolean(init.is_hidden);
-      fExpr.value = init.expression || "";
-
-      if (Array.isArray(existingList) && existingList.length > 0 && existingWrap && fExisting) {
+      function populateMeasuresDropdown(list, currentSpec) {
+        existingList = Array.isArray(list) ? list : [];
+        if (!existingWrap || !fExisting) return;
+        fExisting.replaceChildren();
+        if (existingList.length === 0) {
+          existingWrap.classList.remove("is-visible");
+          return;
+        }
         existingWrap.classList.add("is-visible");
         const blankOpt = document.createElement("option");
         blankOpt.value = "";
@@ -3127,32 +3133,75 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
           opt.value = String(idx);
           opt.textContent = (m.table_name || "") + " · [" + (m.name || "") + "]";
           if (
-            init.measure_name &&
-            String(m.name || "").toLowerCase() === String(init.measure_name).toLowerCase() &&
-            (!init.table_name || String(m.table_name || "").toLowerCase() === String(init.table_name).toLowerCase())
+            currentSpec.measure_name &&
+            String(m.name || "").toLowerCase() === String(currentSpec.measure_name).toLowerCase() &&
+            (!currentSpec.table_name || String(m.table_name || "").toLowerCase() === String(currentSpec.table_name).toLowerCase())
           ) {
             opt.selected = true;
           }
           fExisting.appendChild(opt);
         });
-        fExisting.addEventListener("change", () => {
-          const idx = Number(fExisting.value);
-          if (!Number.isInteger(idx) || !existingList[idx]) return;
-          const m = existingList[idx];
-          fTable.value = m.table_name || "";
-          fMeasure.value = m.name || "";
-          fFmt.value = m.format_string || "";
-          fFolder.value = m.display_folder || "";
-          fDesc.value = m.description || "";
-          fHidden.checked = Boolean(m.is_hidden);
-          fExpr.value = m.expression || "";
-          invalidatePreview();
-        });
       }
+
+      function applyHydratedState(spec, list, hydrated, errMsg) {
+        init = spec || {};
+        isHydrated = Boolean(hydrated);
+        fTable.value = init.table_name || "";
+        fMeasure.value = init.measure_name || "";
+        fFmt.value = init.format_string || "";
+        fFolder.value = init.display_folder || "";
+        fDesc.value = init.description || "";
+        fHidden.checked = Boolean(init.is_hidden);
+        fExpr.value = init.expression || "";
+        baseline = isHydrated && init.measure_name
+          ? {
+              table_name: (init.table_name || "").trim().toLowerCase(),
+              measure_name: (init.measure_name || "").trim().toLowerCase(),
+              format_string: (init.format_string || "").trim(),
+              display_folder: (init.display_folder || "").trim(),
+              description: (init.description || "").trim(),
+              is_hidden: Boolean(init.is_hidden),
+            }
+          : null;
+        populateMeasuresDropdown(list, init);
+        invalidatePreview();
+        const blocked = requestedExisting && !isHydrated;
+        previewBtn.disabled = blocked;
+        retryHydrateBtn.style.display = blocked ? "inline-flex" : "none";
+        if (blocked) {
+          showStatus(
+            "Failed to load existing measure metadata (" + (errMsg || "unknown error") + "). Click Retry Metadata Load before editing so formatString, displayFolder, and isHidden are not lost.",
+            true
+          );
+        }
+      }
+
+      fExisting.addEventListener("change", () => {
+        const idx = Number(fExisting.value);
+        if (!Number.isInteger(idx) || !existingList[idx]) return;
+        const m = existingList[idx];
+        fTable.value = m.table_name || "";
+        fMeasure.value = m.name || "";
+        fFmt.value = m.format_string || "";
+        fFolder.value = m.display_folder || "";
+        fDesc.value = m.description || "";
+        fHidden.checked = Boolean(m.is_hidden);
+        fExpr.value = m.expression || "";
+        baseline = {
+          table_name: (m.table_name || "").trim().toLowerCase(),
+          measure_name: (m.name || "").trim().toLowerCase(),
+          format_string: (m.format_string || "").trim(),
+          display_folder: (m.display_folder || "").trim(),
+          description: (m.description || "").trim(),
+          is_hidden: Boolean(m.is_hidden),
+        };
+        invalidatePreview();
+      });
 
       function invalidatePreview() {
         previewSeq += 1;
         currentBaseRevision = null;
+        frozenPreviewSpec = null;
         applyBtn.disabled = true;
         previewBox.style.display = "none";
       }
@@ -3163,16 +3212,24 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
       fHidden.addEventListener("change", invalidatePreview);
 
       function readSpec(expectedRev) {
-        return {
-          table_name: fTable.value.trim(),
-          measure_name: fMeasure.value.trim(),
+        const tbl = fTable.value.trim();
+        const meas = fMeasure.value.trim();
+        const sameBase =
+          baseline &&
+          baseline.table_name === tbl.toLowerCase() &&
+          baseline.measure_name === meas.toLowerCase();
+        const spec = {
+          table_name: tbl,
+          measure_name: meas,
           expression: fExpr.value,
-          description: fDesc.value.trim(),
-          format_string: fFmt.value.trim(),
-          display_folder: fFolder.value.trim(),
-          is_hidden: Boolean(fHidden.checked),
           expected_revision: expectedRev || null,
         };
+        // H02/C02: Leave untouched metadata fields absent in the patch so untouched properties stay verbatim
+        if (!sameBase || fDesc.value.trim() !== baseline.description) spec.description = fDesc.value.trim();
+        if (!sameBase || fFmt.value.trim() !== baseline.format_string) spec.format_string = fFmt.value.trim();
+        if (!sameBase || fFolder.value.trim() !== baseline.display_folder) spec.display_folder = fFolder.value.trim();
+        if (!sameBase || Boolean(fHidden.checked) !== baseline.is_hidden) spec.is_hidden = Boolean(fHidden.checked);
+        return spec;
       }
 
       function showStatus(msg, isErr) {
@@ -3180,21 +3237,36 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
         statusBar.className = "status-bar " + (isErr ? "err" : "ok");
       }
 
+      applyHydratedState(init, existingList, isHydrated, initBundle.hydrationError || "");
+
+      retryHydrateBtn.addEventListener("click", () => {
+        retryHydrateBtn.disabled = true;
+        showStatus("Retrying measure metadata load...", false);
+        vscode.postMessage({ type: "retryHydrate" });
+      });
       document.getElementById("fmtBtn").addEventListener("click", () => {
         vscode.postMessage({ type: "format", expression: fExpr.value });
       });
-      document.getElementById("previewBtn").addEventListener("click", () => {
+      previewBtn.addEventListener("click", () => {
+        if (requestedExisting && !isHydrated) {
+          showStatus("Retry Metadata Load before previewing edits to an existing measure.", true);
+          return;
+        }
         const reqSeq = ++previewSeq;
         currentBaseRevision = null;
+        frozenPreviewSpec = readSpec(null);
         applyBtn.disabled = true;
         showStatus("Running diff & 36-rule BPA pre-check...", false);
-        vscode.postMessage({ type: "preview", reqSeq, spec: readSpec(null) });
+        vscode.postMessage({ type: "preview", reqSeq, spec: frozenPreviewSpec });
       });
       applyBtn.addEventListener("click", () => {
-        if (applyBtn.disabled) return;
+        if (applyBtn.disabled || !frozenPreviewSpec || !currentBaseRevision) return;
         applyBtn.disabled = true;
         showStatus("Applying change...", false);
-        vscode.postMessage({ type: "apply", spec: readSpec(currentBaseRevision) });
+        vscode.postMessage({
+          type: "apply",
+          spec: Object.assign({}, frozenPreviewSpec, { expected_revision: currentBaseRevision }),
+        });
       });
 
       window.addEventListener("message", (ev) => {
@@ -3238,9 +3310,16 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
             });
           }
           showStatus("Preview ready — review diff and BPA pre-check before saving/deploying.", false);
+        } else if (msg.type === "hydratedResult") {
+          retryHydrateBtn.disabled = false;
+          applyHydratedState(msg.spec, msg.measures, msg.hydrated, msg.hydrationError || "");
+          if (msg.hydrated) {
+            showStatus("Loaded existing measure metadata cleanly. You can now edit and preview.", false);
+          }
         } else if (msg.type === "applyResult") {
           showStatus(msg.result.message || "Measure saved successfully.", false);
         } else if (msg.type === "error") {
+          retryHydrateBtn.disabled = false;
           showStatus(msg.message || "Operation failed.", true);
         }
       });
@@ -3250,7 +3329,16 @@ export function openMeasureAuthoringPanel(opts: MeasureAuthoringOptions): void {
   panel.webview.onDidReceiveMessage(async (msg) => {
     if (!msg || typeof msg !== "object") return;
     try {
-      if (msg.type === "format" && typeof msg.expression === "string") {
+      if (msg.type === "retryHydrate" && opts.onRetryHydrate) {
+        const res = await opts.onRetryHydrate();
+        panel.webview.postMessage({
+          type: "hydratedResult",
+          spec: res.spec,
+          measures: res.measures,
+          hydrated: res.hydrated,
+          hydrationError: res.hydrationError || "",
+        });
+      } else if (msg.type === "format" && typeof msg.expression === "string") {
         const formatted = await opts.onFormatDax(msg.expression);
         panel.webview.postMessage({ type: "formatted", expression: formatted });
       } else if (msg.type === "preview" && msg.spec) {
@@ -3276,7 +3364,7 @@ export function showDriftSnapshotsPanel(
   const panel = vscode.window.createWebviewPanel(
     "streamline.daxSnapshots",
     shortTabTitle("Drift Snapshots", modelName),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -3379,23 +3467,7 @@ export function showDriftSnapshotsPanel(
             return (parts.find((p) => p.type === "timeZoneName") || {}).value || "Local";
           } catch { return "Local"; }
         })();
-        function parseUtc(raw) {
-          const s = String(raw || "").trim();
-          if (!s) return null;
-          if (/^-?\\d{10,13}$/.test(s)) {
-            const num = Number(s);
-            if (Number.isFinite(num)) {
-              const d = new Date(Math.abs(num) < 1e11 ? num * 1000 : num);
-              return Number.isNaN(d.getTime()) ? null : d;
-            }
-          }
-          let norm = s.replace(/\\s+UTC$/i, "Z").replace(/^(\\d{4}-\\d{2}-\\d{2})\\s+(\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)/, "$1T$2");
-          if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(norm) && !/(?:[zZ]|[+-]\\d{2}(?::?\\d{2})?)$/.test(norm)) {
-            norm += "Z";
-          }
-          const d = new Date(norm);
-          return Number.isNaN(d.getTime()) ? null : d;
-        }
+        ${inlineParseUtcFn()}
         function renderTs() {
           const btn = document.getElementById("tzToggleBtn");
           const hdr = document.getElementById("tsHeader");
@@ -3434,13 +3506,21 @@ export function showDriftSnapshotsPanel(
           vscode.postMessage({ type: "setTimeMode", mode });
           renderTs();
         });
+        window.addEventListener("message", (ev) => {
+          if (ev.data && ev.data.type === "syncTimeMode" && (ev.data.mode === "local" || ev.data.mode === "utc")) {
+            mode = ev.data.mode;
+            renderTs();
+          }
+        });
         renderTs();
       })();
     </script>
   </body></html>`;
+  registerTimeModePanel(panel);
   panel.webview.onDidReceiveMessage((msg) => {
     if (msg && msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
       onTimeModeChange?.(msg.mode);
+      broadcastTimeMode(msg.mode, panel);
     }
   });
 }
@@ -3449,7 +3529,7 @@ export function showCiGatePanel(report: CiGateReport): void {
   const panel = vscode.window.createWebviewPanel(
     "streamline.ciGate",
     shortTabTitle("CI Gate", report.model_name),
-    vscode.ViewColumn.Beside,
+    vscode.ViewColumn.Active,
     { enableScripts: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");

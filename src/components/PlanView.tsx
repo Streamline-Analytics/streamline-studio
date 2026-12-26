@@ -5,7 +5,7 @@ import { MissingIndexHint, PlanOperator } from "../types";
 interface Props {
   tree: PlanOperator | null;
   xml: string | null;
-  mode?: "estimated" | "actual" | null;
+  mode?: "estimated" | "actual" | "cost_estimated" | "pipeline" | "logical" | null;
   missingIndexes?: MissingIndexHint[];
   onOpenSql?: (title: string, sql: string) => void;
   onExplainPlan?: (summary: string) => void;
@@ -154,7 +154,15 @@ export const PlanView: React.FC<Props> = ({ tree, xml, mode, missingIndexes, onO
         }}
       >
         <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 600 }}>
-          {mode === "actual" ? "Actual Execution Plan" : "Estimated Execution Plan"}
+          {mode === "actual"
+            ? "Actual Execution Plan"
+            : mode === "cost_estimated"
+            ? "Cost-Estimated Execution Plan"
+            : mode === "pipeline"
+            ? "Pipeline Execution Plan"
+            : mode === "logical"
+            ? "Logical Execution Plan"
+            : "Estimated Execution Plan"}
         </span>
         <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
           (drag to pan, scrollbars always visible)

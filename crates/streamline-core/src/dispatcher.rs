@@ -88,15 +88,7 @@ pub async fn list_objects(
     }
 }
 
-pub async fn list_fabric_workspace_items(
-    profile: &ConnectionProfile,
-    databases: &[String],
-) -> Vec<ObjectItem> {
-    if !matches!(profile.engine, EngineKind::Fabric | EngineKind::PowerBi) {
-        return Vec::new();
-    }
-    crate::upstream_lineage::list_fabric_workspace_code_objects(profile, databases).await
-}
+pub use crate::fabric::list_workspace_items as list_fabric_workspace_items;
 
 pub async fn list_columns(
     profile: &ConnectionProfile,
@@ -143,19 +135,29 @@ pub async fn script_object(
     name: &str,
     kind: &str,
 ) -> Result<String, String> {
+    script_object_by_id(profile, database, schema, name, kind, None).await
+}
+
+pub async fn script_object_by_id(
+    profile: &ConnectionProfile,
+    database: &str,
+    schema: &str,
+    name: &str,
+    kind: &str,
+    item_id: Option<&str>,
+) -> Result<String, String> {
+    if matches!(profile.engine, EngineKind::Fabric | EngineKind::PowerBi)
+        && crate::fabric::CodeKind::parse(kind).is_some()
+    {
+        return crate::fabric::script(profile, database, name, kind, item_id).await;
+    }
     let (p, _tunnel) = ssh_tunnel::maybe_open_tunnel(profile).await?;
     let db = database.to_string();
     let sch = schema.to_string();
     let nm = name.to_string();
     let kd = kind.to_string();
     match p.engine {
-        EngineKind::Fabric => {
-            if kd.eq_ignore_ascii_case("NOTEBOOK") || kd.eq_ignore_ascii_case("PIPELINE") {
-                crate::upstream_lineage::fetch_fabric_code_definition(&p, &db, &nm, &kd).await
-            } else {
-                mssql::script_object(&p, &db, &sch, &nm, &kd).await
-            }
-        }
+        EngineKind::Fabric => mssql::script_object(&p, &db, &sch, &nm, &kd).await,
         EngineKind::SqlServer => mssql::script_object(&p, &db, &sch, &nm, &kd).await,
         EngineKind::Athena => {
             tokio::task::spawn_blocking(move || athena::script_object(&p, &db, &nm, &kd))
@@ -177,13 +179,7 @@ pub async fn script_object(
         EngineKind::Sqlite => tokio::task::spawn_blocking(move || sqlite::script_object(&p, &nm))
             .await
             .map_err(|e| format!("SQLite task failed: {}", e))?,
-        EngineKind::PowerBi => {
-            if kd.eq_ignore_ascii_case("NOTEBOOK") || kd.eq_ignore_ascii_case("PIPELINE") {
-                crate::upstream_lineage::fetch_fabric_code_definition(&p, &db, &nm, &kd).await
-            } else {
-                powerbi::script_object(&p, &db, &sch, &nm, &kd).await
-            }
-        }
+        EngineKind::PowerBi => powerbi::script_object(&p, &db, &sch, &nm, &kd).await,
     }
 }
 
@@ -396,7 +392,7 @@ pub async fn reauthenticate_connection(profile: &ConnectionProfile) -> Result<St
             tokio::task::spawn_blocking(move || {
                 crate::aws_sso::clear_cached_credentials(&pid);
                 if !pid.trim().is_empty() {
-                    crate::store::delete_secret_field(&pid, crate::aws_sso::TAG_AWS_SSO_TOKEN);
+                    crate::store::delete_secret_field(&pid, crate::aws_sso::TAG_AWS_SSO_TOKEN)?;
                 }
                 crate::aws_sso::interactive_sign_in(&pid, &start_url, &sso_region, &acct, &role)?;
                 crate::upstream_lineage::clear_upstream_cache();
@@ -417,7 +413,7 @@ pub async fn reauthenticate_connection(profile: &ConnectionProfile) -> Result<St
                 &profile.tenant_id,
                 &profile.username,
                 tag,
-            );
+            )?;
             if matches!(profile.engine, EngineKind::PowerBi | EngineKind::Fabric) {
                 crate::entra_sso::clear_tokens_and_keychain_for_group(
                     &profile.id,
@@ -425,7 +421,7 @@ pub async fn reauthenticate_connection(profile: &ConnectionProfile) -> Result<St
                     &profile.tenant_id,
                     &profile.username,
                     crate::entra_sso::TAG_FABRIC,
-                );
+                )?;
                 crate::powerbi::clear_powerbi_az_token_cache();
                 crate::powerbi::clear_schema_cache();
                 crate::powerbi::clear_live_report_cache();
@@ -478,7 +474,7 @@ pub async fn reauthenticate_connection(profile: &ConnectionProfile) -> Result<St
             let name = profile.name.clone();
             tokio::task::spawn_blocking(move || {
                 crate::google_sso::clear_cached_token(&pid);
-                crate::store::delete_secret_field(&pid, "google_refresh_token");
+                crate::store::delete_secret_field(&pid, "google_refresh_token")?;
                 crate::google_sso::interactive_google_sso_login(&pid, &cid, &csec)?;
                 crate::upstream_lineage::clear_upstream_cache();
                 Ok(format!("Google Cloud SSO sign-in succeeded for '{}'!", name))

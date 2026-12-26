@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     Fabric,
+    #[default]
     SqlServer,
     Athena,
     Snowflake,
@@ -41,7 +42,7 @@ impl EngineKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
     EntraSso,
@@ -61,10 +62,11 @@ pub enum AuthMode {
     LocalFile,
     MotherDuck,
     LocalDesktop,
+    #[default]
     None,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     pub id: String,
     pub name: String,
@@ -403,6 +405,8 @@ pub struct E2eTraceOptions {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExplorerOrder {
     #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
     pub folder_order: Vec<String>,
     /// Maps folder name (`""` for ungrouped root) -> ordered list of connection IDs
     #[serde(default)]
@@ -420,6 +424,8 @@ pub struct ErEdge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErGraph {
     pub database: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub nodes: Vec<ErNode>,
     pub edges: Vec<ErEdge>,
     pub mermaid_er: String,

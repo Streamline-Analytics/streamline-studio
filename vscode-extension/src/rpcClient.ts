@@ -14,12 +14,18 @@ export interface ConnectionProfile {
   port: number;
   database: string;
   catalog?: string;
+  warehouse?: string;
+  tenant_id?: string;
+  username?: string;
   project_id?: string;
   file_path?: string;
   [key: string]: unknown;
 }
 
 export interface ObjectItem {
+  item_id?: string;
+  item_type?: string;
+  lineage_id?: string | null;
   schema: string;
   name: string;
   kind: string;
@@ -436,9 +442,9 @@ export interface MeasureEditSpec {
   measure_name: string;
   new_name?: string | null;
   expression: string;
-  description: string;
-  format_string: string;
-  display_folder: string;
+  description?: string | null;
+  format_string?: string | null;
+  display_folder?: string | null;
   is_hidden?: boolean | null;
   expected_revision?: string | null;
 }
@@ -549,11 +555,24 @@ export interface AuthExpiredHint {
 }
 
 export interface ExplorerOrder {
+  revision?: number;
   folder_order: string[];
   connection_order: Record<string, string[]>;
 }
 
+export interface FabricCoverage {
+  total_items: number;
+  definitions_loaded: number;
+  unlinked_items: number;
+  unresolved_calls: number;
+  copy_destinations: number;
+  maintenance_only: number;
+  no_consumer: number;
+  gaps: Record<string, "definition_unavailable" | "no_static_links" | "maintenance_only" | "no_consumer">;
+}
+
 export interface E2eLineageGraph {
+  fabric_coverage?: FabricCoverage;
   title: string;
   focus_node: string | null;
   sql_engine: string | null;
@@ -564,6 +583,9 @@ export interface E2eLineageGraph {
   upstream_count: number;
   downstream_count: number;
   nodes: {
+    sql_database?: string;
+    sql_reference_only?: boolean;
+    sql_origin?: import("./sqlPreview").SqlOrigin;
     id: string;
     stage: string;
     label: string;
@@ -671,6 +693,7 @@ export interface ErEdge {
 }
 
 export interface ErGraph {
+  warnings?: string[];
   database: string;
   nodes: ErNode[];
   edges: ErEdge[];
@@ -786,6 +809,9 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   "export_data",
   "import_data",
   "dax_e2e_lineage",
+  "list_fabric_workspace_items",
+  "list_explorer_workspace_items",
+  "list_fabric_workspace_choices",
   "dax_all_queries",
   "dax_load_test",
   "dax_benchmark",

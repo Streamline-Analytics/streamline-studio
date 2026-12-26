@@ -80,6 +80,26 @@ pub struct ReportVisualBinding {
     pub columns: Vec<ReportFieldBinding>,
 }
 
+impl ReportVisualBinding {
+    // The title shown in the wireframe is also a valid focus search term.
+    fn display_title(&self) -> String {
+        if !self.visual_title.is_empty() {
+            self.visual_title.clone()
+        } else if let Some(m) = self.measures.first() {
+            format!("{} · {}", pretty_visual_type(&self.visual_type), m.property)
+        } else if let Some(c) = self.columns.first() {
+            format!(
+                "{} · {}[{}]",
+                pretty_visual_type(&self.visual_type),
+                c.entity,
+                c.property
+            )
+        } else {
+            pretty_visual_type(&self.visual_type)
+        }
+    }
+}
+
 /// Parsed Power BI `.Report` / `.pbix` metadata.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedPbipReport {
@@ -91,6 +111,42 @@ pub struct ParsedPbipReport {
     pub visuals: Vec<ReportVisualBinding>,
     pub report_filter_measures: Vec<ReportFieldBinding>,
     pub report_filter_columns: Vec<ReportFieldBinding>,
+}
+
+fn report_prefix(index: usize, count: usize) -> String {
+    if count > 1 {
+        format!("r{index}:")
+    } else {
+        String::new()
+    }
+}
+
+impl ParsedPbipReport {
+    /// Check report ownership before routing a focus request to the SQL catalog.
+    /// Copied pages and reports can reuse a visual ID, so compare the full path.
+    pub fn matches_focus(&self, focus: &str, index: usize, count: usize) -> bool {
+        if let Some((kind, path)) = focus.split_once(':') {
+            let prefix = report_prefix(index, count);
+            if kind.eq_ignore_ascii_case("visual") {
+                return self
+                    .visuals
+                    .iter()
+                    .any(|v| format!("{prefix}{}:{}", v.page_id, v.visual_id).eq_ignore_ascii_case(path));
+            }
+            if kind.eq_ignore_ascii_case("page") {
+                return self
+                    .pages
+                    .iter()
+                    .any(|p| format!("{prefix}{}", p.page_id).eq_ignore_ascii_case(path));
+            }
+        }
+        self.pages
+            .iter()
+            .any(|p| p.display_name.eq_ignore_ascii_case(focus) || p.page_id.eq_ignore_ascii_case(focus))
+            || self.visuals.iter().any(|v| {
+                v.visual_id.eq_ignore_ascii_case(focus) || v.display_title().eq_ignore_ascii_case(focus)
+            })
+    }
 }
 
 /// Parse upstream SQL / Lakehouse / Warehouse sources from a partition definition
@@ -403,6 +459,17 @@ pub fn extract_partition_sources(
         });
     }
 
+    // Power Query presents AwsDataCatalog as a database and its Glue
+    // databases as schemas. The Athena collector uses the Glue database
+    // for both coordinates. Keep explicit non-default catalogs distinct.
+    for source in &mut results {
+        if source.engine == "athena"
+            && !source.schema.is_empty()
+            && (source.database.is_empty() || source.database.eq_ignore_ascii_case("AwsDataCatalog"))
+        {
+            source.database.clone_from(&source.schema);
+        }
+    }
     results
 }
 
@@ -3020,6 +3087,159 @@ pub fn build_e2e_lineage_full(
     )
 }
 
+fn split_sql_dot_parts(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '[' => {
+                    quote = Some(']');
+                    cur.push(ch);
+                }
+                '"' | '`' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '.' => {
+                    let p = strip_sql_ident_quotes(&cur);
+                    if !p.is_empty() {
+                        parts.push(p);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    let p = strip_sql_ident_quotes(&cur);
+    if !p.is_empty() {
+        parts.push(p);
+    }
+    parts
+}
+
+/// Normalize `(db, schema, table)` SQL references, also splitting dotted qualified table paths
+/// like `dbo.Orders`, `public.Orders`, or `dw.dbo.Orders` when `schema` is empty.
+fn split_qualified_sql_ref(raw_db: &str, raw_schema: &str, raw_table: &str) -> (String, String, String) {
+    let mut db = strip_sql_ident_quotes(raw_db.trim());
+    let mut sch = strip_sql_ident_quotes(raw_schema.trim());
+    let tbl_raw = raw_table.trim();
+    if tbl_raw.is_empty() {
+        return (db, sch, String::new());
+    }
+    if sch.is_empty()
+        && tbl_raw.contains('.')
+        && !tbl_raw.contains(':')
+        && !tbl_raw.contains('/')
+        && !tbl_raw.contains('\\')
+    {
+        let parts = split_sql_dot_parts(tbl_raw);
+        let is_file_ext = parts.last().is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "parquet" | "csv" | "json" | "xlsx" | "xls" | "txt" | "tsv" | "avro" | "orc" | "xml" | "delta"
+            )
+        });
+        if !is_file_ext {
+            if parts.len() >= 3 && db.is_empty() {
+                db = parts[parts.len() - 3].clone();
+                sch = parts[parts.len() - 2].clone();
+                return (db, sch, parts[parts.len() - 1].clone());
+            } else if parts.len() >= 2 {
+                sch = parts[parts.len() - 2].clone();
+                return (db, sch, parts[parts.len() - 1].clone());
+            }
+        }
+    }
+    (db, sch, strip_sql_ident_quotes(tbl_raw))
+}
+
+fn parse_sql_node_id_coords(nid: &str) -> (String, String) {
+    let Some(rest) = nid.strip_prefix("sql:") else {
+        return (String::new(), String::new());
+    };
+    let (node_db, obj_part) = match rest.split_once("::").or_else(|| rest.split_once(':')) {
+        Some((d, o)) => (d.trim().to_ascii_lowercase(), o),
+        None => (String::new(), rest),
+    };
+    let node_sch = obj_part
+        .rsplit_once('.')
+        .map(|(s, _)| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    (node_db, node_sch)
+}
+
+fn sql_db_and_schema_compatible(
+    nid: &str,
+    db_low: &str,
+    sch_low: &str,
+    coords: &HashMap<String, (String, String)>,
+) -> bool {
+    if !nid.starts_with("sql:") {
+        return false;
+    }
+    let (node_db, node_sch) = coords
+        .get(nid)
+        .cloned()
+        .unwrap_or_else(|| parse_sql_node_id_coords(nid));
+    if !db_low.is_empty() && !node_db.is_empty() && node_db != "inferred" && db_low != node_db {
+        return false;
+    }
+    // H06: Every explicitly supplied schema (including `dbo` and `public`) requires an exact schema match.
+    if !sch_low.is_empty() && sch_low != node_sch {
+        return false;
+    }
+    true
+}
+
+// Power Query identifies an engine, unlike a bare SQL identifier in a
+// notebook. Keep all candidates until the connector and scope are known.
+struct PartitionTable<'a> {
+    id: String,
+    engine: &'a str,
+    name: String,
+}
+
+fn partition_table_id(
+    tables: &HashMap<String, Vec<PartitionTable<'_>>>,
+    coords: &HashMap<String, (String, String)>,
+    engine: &str,
+    db: &str,
+    schema: &str,
+    name: &str,
+) -> Option<String> {
+    let key = normalize_ident(name);
+    let candidates = tables.get(&key)?;
+    let compatible = |t: &&PartitionTable<'_>| {
+        let same_connector = engine == "sql"
+            || t.engine.eq_ignore_ascii_case(engine)
+            || matches!(
+                (engine, t.engine),
+                ("fabric", "sql_server") | ("sql_server", "fabric")
+            );
+        same_connector && sql_db_and_schema_compatible(&t.id, db, schema, coords)
+    };
+    let mut matches = candidates.iter().filter(compatible).filter(|t| t.name == name);
+    if let Some(first) = matches.next() {
+        return matches.next().is_none().then(|| first.id.clone());
+    }
+    if !schema.is_empty() || key.is_empty() {
+        return None;
+    }
+    // Only use a normalized name if it identifies one unambiguous source.
+    let mut similar = candidates.iter().filter(compatible);
+    let first = similar.next()?;
+    similar.next().is_none().then(|| first.id.clone())
+}
+
 /// v1.1.0 End-to-End Cross-Stack Lineage builder with Runtime Catalog Column-Level Lineage
 /// (`external_column_edges`) merged cleanly with SQL View projections, Power Query M renames,
 /// DAX measure column references, and Report Visual field bindings.
@@ -3056,15 +3276,10 @@ pub fn build_e2e_lineage_v2(
     let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
     let mut col_edges: Vec<ColumnLineageEdge> = Vec::new();
     let mut seen_col_edges: HashSet<(String, String, String, String)> = HashSet::new();
-    let mut col_edges_dropped: usize = 0;
     let mut warnings: Vec<String> = Vec::new();
     let mut structured_node_cols: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut add_col_edge = |from_node_id: String, from_column: String, to_node_id: String, to_column: String, transform: &str| {
-        if col_edges.len() >= 5000 {
-            col_edges_dropped += 1;
-            return;
-        }
         let fc = from_column.trim();
         let tc = to_column.trim();
         if from_node_id.is_empty()
@@ -3084,7 +3299,7 @@ pub fn build_e2e_lineage_v2(
         if seen_col_edges.insert(key) {
             let confidence = match transform {
                 "runtime" => "runtime",
-                "dax" | "dax_measure" | "renamed" | "Values/Axis" | "Tooltip" | "Visual Filter"
+                "Fabric Copy" | "dax" | "dax_measure" | "renamed" | "Values/Axis" | "Tooltip" | "Visual Filter"
                 | "Page Filter" | "Report Filter" | "Conditional Formatting" => "exact",
                 _ => "inferred",
             };
@@ -3103,6 +3318,13 @@ pub fn build_e2e_lineage_v2(
         if from_id == to_id || from_id.is_empty() || to_id.is_empty() {
             return;
         }
+        // SQL dependencies are collected before any name-based suggestions.
+        if edge_type == "sql_inferred"
+            && (seen_edges.contains(&(from_id.clone(), to_id.clone(), "sql_lineage".to_string()))
+                || seen_edges.contains(&(to_id.clone(), from_id.clone(), "sql_lineage".to_string())))
+        {
+            return;
+        }
         let key = (from_id.clone(), to_id.clone(), edge_type.to_string());
         if seen_edges.insert(key) {
             edges.push(E2eLineageEdge {
@@ -3117,8 +3339,14 @@ pub fn build_e2e_lineage_v2(
     // -------------------------------------------------------------------------
     // Stage 1 & 2: External SQL Tables & Views (Single or Multi-Workspace / Multi-DB!)
     // -------------------------------------------------------------------------
-    let mut sql_lookup_db_schema_name: HashMap<String, String> = HashMap::new(); // db.schema.name -> node_id
-    let mut sql_lookup_db_name: HashMap<String, String> = HashMap::new(); // db.name -> node_id
+    let mut sql_node_coords: HashMap<String, (String, String)> = HashMap::new(); // sql_node_id -> (db_low, schema_low)
+    let mut partition_tables: HashMap<String, Vec<PartitionTable<'_>>> = HashMap::new();
+    let mut sql_lookup_db_schema_name: HashMap<String, String> = HashMap::new(); // db.schema.name -> node_id (upstream-first)
+    let mut sql_lookup_db_schema_name_last: HashMap<String, String> = HashMap::new(); // db.schema.name -> node_id (downstream-last)
+    let mut sql_lookup_db_name: HashMap<String, String> = HashMap::new(); // db.name -> node_id (upstream-first)
+    let mut sql_lookup_db_name_last: HashMap<String, String> = HashMap::new(); // db.name -> node_id (downstream-last)
+    let mut sql_lookup_db_norm: HashMap<String, String> = HashMap::new(); // db.norm -> node_id (upstream-first)
+    let mut sql_lookup_db_norm_last: HashMap<String, String> = HashMap::new(); // db.norm -> node_id (downstream-last)
     let mut sql_lookup_full: HashMap<String, String> = HashMap::new(); // schema.name -> node_id (upstream-first)
     let mut sql_lookup_name: HashMap<String, String> = HashMap::new(); // bare name -> node_id (upstream-first)
     let mut sql_lookup_norm: HashMap<String, String> = HashMap::new(); // normalized alnum -> node_id (upstream-first)
@@ -3146,6 +3374,7 @@ pub fn build_e2e_lineage_v2(
                 id: nid.clone(),
                 stage: stage.to_string(),
                 label: sn.name.clone(),
+                sql_database: sn.database.clone(),
                 subtitle,
                 engine: sn.engine.clone(),
                 role: "model".to_string(),
@@ -3158,16 +3387,37 @@ pub fn build_e2e_lineage_v2(
                 ..Default::default()
             },
         );
-        let db_low = sn.database.to_ascii_lowercase();
-        let sch_low = sn.schema.to_ascii_lowercase();
-        let name_low = sn.name.to_ascii_lowercase();
+        let (id_db, id_sch) = parse_sql_node_id_coords(&nid);
+        let (norm_db, norm_sch, norm_name) = split_qualified_sql_ref(&sn.database, &sn.schema, &sn.name);
+        let db_low = if !norm_db.is_empty() {
+            norm_db.to_ascii_lowercase()
+        } else {
+            id_db
+        };
+        let sch_low = if !norm_sch.is_empty() {
+            norm_sch.to_ascii_lowercase()
+        } else {
+            id_sch
+        };
+        let name_low = if !norm_name.is_empty() {
+            norm_name.to_ascii_lowercase()
+        } else {
+            sn.name.to_ascii_lowercase()
+        };
+        sql_node_coords.insert(nid.clone(), (db_low.clone(), sch_low.clone()));
         if !db_low.is_empty() && !sch_low.is_empty() {
-            sql_lookup_db_schema_name.insert(format!("{}.{}.{}", db_low, sch_low, name_low), nid.clone());
+            let key = format!("{}.{}.{}", db_low, sch_low, name_low);
+            sql_lookup_db_schema_name
+                .entry(key.clone())
+                .or_insert_with(|| nid.clone());
+            sql_lookup_db_schema_name_last.insert(key, nid.clone());
         }
         if !db_low.is_empty() {
+            let key = format!("{}.{}", db_low, name_low);
             sql_lookup_db_name
-                .entry(format!("{}.{}", db_low, name_low))
+                .entry(key.clone())
                 .or_insert_with(|| nid.clone());
+            sql_lookup_db_name_last.insert(key, nid.clone());
         }
         if !sch_low.is_empty() {
             let fq = format!("{}.{}", sch_low, name_low);
@@ -3179,9 +3429,21 @@ pub fn build_e2e_lineage_v2(
         sql_lookup_name
             .entry(name_low.clone())
             .or_insert_with(|| nid.clone());
+        let norm = normalize_ident(&norm_name);
+        if !schemas.is_empty() || sn.engine.eq_ignore_ascii_case("athena") {
+            partition_tables.entry(norm.clone()).or_default().push(PartitionTable {
+                id: nid.clone(), engine: &sn.engine, name: name_low.clone(),
+            });
+        }
         sql_lookup_name_last.insert(name_low, nid.clone());
-        let norm = normalize_ident(&sn.name);
         if !norm.is_empty() {
+            if !db_low.is_empty() {
+                let db_norm_key = format!("{}.{}", db_low, norm);
+                sql_lookup_db_norm
+                    .entry(db_norm_key.clone())
+                    .or_insert_with(|| nid.clone());
+                sql_lookup_db_norm_last.insert(db_norm_key, nid.clone());
+            }
             sql_lookup_norm.entry(norm.clone()).or_insert_with(|| nid.clone());
             sql_lookup_norm_last.insert(norm, nid.clone());
         }
@@ -3200,8 +3462,14 @@ pub fn build_e2e_lineage_v2(
         }
     }
 
-    // Cross-Database / Cross-Workspace 3-Part SQL View Stitching!
-    // e.g. Gold Lakehouse view reading `[SilverLakehouse].[silver].[vw_gl]` -> `[BronzeLakehouse].[dbo].[gl_entries]`
+    // A two-part reference belongs to the view's own connection. Duplicate
+    // database labels get an explicit source prefix from the SQL collector.
+    let mut ddl_sources: HashMap<(String, String), Vec<&ExternalSqlNode>> = HashMap::new();
+    for sn in sql_nodes {
+        ddl_sources.entry((sn.database.to_ascii_lowercase(), sn.name.to_ascii_lowercase()))
+            .or_default().push(sn);
+    }
+    let mut ambiguous_refs = 0usize;
     for sn in sql_nodes {
         if !sn.kind.eq_ignore_ascii_case("VIEW") || sn.ddl.trim().is_empty() {
             continue;
@@ -3213,37 +3481,19 @@ pub fn build_e2e_lineage_v2(
             let rsch_low = ref_sch.to_ascii_lowercase();
             let rtbl_low = ref_tbl.to_ascii_lowercase();
 
-            let is_explicit_non_default_sch = !rsch_low.is_empty() && !matches!(rsch_low.as_str(), "dbo" | "public");
-            let matched = if !rdb_low.is_empty() {
-                (!rsch_low.is_empty())
-                    .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", rdb_low, rsch_low, rtbl_low)).cloned())
-                    .flatten()
-                    .or_else(|| {
-                        if is_explicit_non_default_sch {
-                            None
-                        } else {
-                            sql_lookup_db_name.get(&format!("{}.{}", rdb_low, rtbl_low)).cloned()
-                        }
-                    })
-            } else if !sn.database.is_empty() {
-                // 2-part same-DB reference: strictly scope to the view's own database to avoid false cross-workspace edges
-                let own_db = sn.database.to_ascii_lowercase();
-                (!rsch_low.is_empty())
-                    .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", own_db, rsch_low, rtbl_low)).cloned())
-                    .flatten()
-                    .or_else(|| {
-                        if is_explicit_non_default_sch {
-                            None
-                        } else {
-                            sql_lookup_db_name.get(&format!("{}.{}", own_db, rtbl_low)).cloned()
-                        }
-                    })
-            } else {
-                (!rsch_low.is_empty())
-                    .then(|| sql_lookup_full.get(&format!("{}.{}", rsch_low, rtbl_low)).cloned())
-                    .flatten()
-            };
-
+            let local = ref_db.is_empty() || ref_db.eq_ignore_ascii_case(&sn.database);
+            let db = if local { sn.database.to_ascii_lowercase() } else { rdb_low.clone() };
+            let prefix = sn.id.split_once("::").map(|(p, _)| p);
+            let mut candidates = ddl_sources.get(&(db, rtbl_low.clone()))
+                .into_iter().flatten().filter(|source| {
+                    (rsch_low.is_empty() || source.schema.eq_ignore_ascii_case(&rsch_low))
+                        && (!local || prefix == source.id.split_once("::").map(|(p, _)| p))
+                });
+            let matched = candidates.next().map(|source| format!("sql:{}", source.id));
+            if candidates.next().is_some() {
+                ambiguous_refs += 1;
+                continue;
+            }
             if let Some(src_nid) = matched {
                 if src_nid != view_nid {
                     let lbl = if !ref_db.is_empty() && !ref_db.eq_ignore_ascii_case(&sn.database) {
@@ -3266,6 +3516,8 @@ pub fn build_e2e_lineage_v2(
                     id: ext_nid.clone(),
                     stage: if looks_view { "sql_view" } else { "sql_table" }.to_string(),
                     label: ref_tbl.clone(),
+                    sql_database: ref_db.clone(),
+                    sql_reference_only: true,
                     subtitle: format!(
                         "{} · {}{} (Cross-Workspace)",
                         sn.engine.to_uppercase(),
@@ -3285,9 +3537,19 @@ pub fn build_e2e_lineage_v2(
                     metadata: vec![format!("External Database: {}", ref_db)],
                     ..Default::default()
                 });
+                sql_node_coords
+                    .entry(ext_nid.clone())
+                    .or_insert_with(|| (rdb_low.clone(), rsch_low.clone()));
                 add_edge(ext_nid, view_nid.clone(), "sql_lineage", format!("cross-db ({})", ref_db));
             }
         }
+    }
+
+    drop(ddl_sources);
+    if ambiguous_refs > 0 {
+        warnings.push(format!(
+            "Skipped {ambiguous_refs} ambiguous SQL view references. Use a unique database and schema to identify the source."
+        ));
     }
 
     // Ordered Medallion Cross-Lakehouse Table Stitching (e.g. Bronze -> SilverLakehouse -> Gold):
@@ -3302,10 +3564,22 @@ pub fn build_e2e_lineage_v2(
         }
     }
     if db_order_rank.len() >= 2 {
-        let mut by_rank_schema_name: HashMap<(usize, String), String> = HashMap::new();
-        let mut by_rank_name: HashMap<(usize, String), String> = HashMap::new();
-        let mut by_rank_norm: HashMap<(usize, String), String> = HashMap::new();
-        let mut by_rank_stem: HashMap<(usize, String), String> = HashMap::new();
+        // A second candidate invalidates this key. In particular, the catalog
+        // iteration order must never choose between live.Orders and archive.Orders.
+        type RankIndex = HashMap<(usize, String), Option<String>>;
+        fn remember(index: &mut RankIndex, rank: usize, name: String, id: &str) {
+            index.entry((rank, name))
+                .and_modify(|current| {
+                    if current.as_deref() != Some(id) {
+                        *current = None;
+                    }
+                })
+                .or_insert_with(|| Some(id.to_owned()));
+        }
+        let mut by_rank_schema_name = RankIndex::new();
+        let mut by_rank_name = RankIndex::new();
+        let mut by_rank_norm = RankIndex::new();
+        let mut by_rank_stem = RankIndex::new();
 
         for sn in sql_nodes {
             let dl = sn.database.trim().to_ascii_lowercase();
@@ -3314,28 +3588,19 @@ pub fn build_e2e_lineage_v2(
             let sch_low = sn.schema.to_ascii_lowercase();
             let name_low = sn.name.to_ascii_lowercase();
             if !sch_low.is_empty() {
-                by_rank_schema_name
-                    .entry((rank, format!("{}.{}", sch_low, name_low)))
-                    .or_insert_with(|| nid.clone());
+                remember(&mut by_rank_schema_name, rank, format!("{sch_low}.{name_low}"), &nid);
             }
-            by_rank_name
-                .entry((rank, name_low))
-                .or_insert_with(|| nid.clone());
+            remember(&mut by_rank_name, rank, name_low, &nid);
             let norm = normalize_ident(&sn.name);
             if !norm.is_empty() {
-                by_rank_norm
-                    .entry((rank, norm))
-                    .or_insert_with(|| nid.clone());
+                remember(&mut by_rank_norm, rank, norm, &nid);
             }
             let stem = medallion_core_stem(&sn.name);
             if stem.len() >= 4 {
-                by_rank_stem
-                    .entry((rank, stem))
-                    .or_insert_with(|| nid.clone());
+                remember(&mut by_rank_stem, rank, stem, &nid);
             }
         }
 
-        let mut inferred_medallion_edges = 0usize;
         for sn in sql_nodes {
             let dl = sn.database.trim().to_ascii_lowercase();
             let Some(&down_rank) = db_order_rank.get(&dl) else { continue };
@@ -3349,28 +3614,27 @@ pub fn build_e2e_lineage_v2(
             let stem = medallion_core_stem(&sn.name);
 
             for up_rank in (0..down_rank).rev() {
-                let matched = (!sch_low.is_empty())
-                    .then(|| by_rank_schema_name.get(&(up_rank, format!("{}.{}", sch_low, name_low))).cloned())
-                    .flatten()
-                    .or_else(|| by_rank_name.get(&(up_rank, name_low.clone())).cloned())
-                    .or_else(|| (!norm.is_empty()).then(|| by_rank_norm.get(&(up_rank, norm.clone())).cloned()).flatten())
-                    .or_else(|| (stem.len() >= 4).then(|| by_rank_stem.get(&(up_rank, stem.clone())).cloned()).flatten());
+                let matched = by_rank_schema_name.get(&(up_rank, format!("{sch_low}.{name_low}")))
+                    .or_else(|| by_rank_name.get(&(up_rank, name_low.clone())))
+                    .or_else(|| by_rank_norm.get(&(up_rank, norm.clone())))
+                    .or_else(|| by_rank_stem.get(&(up_rank, stem.clone())));
 
-                if let Some(up_nid) = matched {
-                    if up_nid != down_nid {
-                        // Mark heuristic name/stem cross-DB stitching distinctly from confirmed DDL/runtime lineage (H05)
-                        add_edge(up_nid, down_nid.clone(), "sql_inferred", "inferred flow (name match)".to_string());
-                        inferred_medallion_edges += 1;
-                        break;
+                // Never fall through to a weaker key or more distant source once
+                // we have seen a matching but ambiguous name.
+                if let Some(candidate) = matched {
+                    if let Some(up_nid) = candidate {
+                        // A shared table name across AWS and another engine is
+                        // not evidence of a copy. Explicit job links still apply.
+                        if nodes_by_id.get(up_nid).is_some_and(|up| {
+                            up.engine.eq_ignore_ascii_case("athena") != sn.engine.eq_ignore_ascii_case("athena")
+                        }) {
+                            continue;
+                        }
+                        add_edge(up_nid.clone(), down_nid.clone(), "sql_inferred", "inferred flow (name match)".to_string());
                     }
+                    break;
                 }
             }
-        }
-        if inferred_medallion_edges > 0 {
-            warnings.push(format!(
-                "Added {} inferred cross-database lakehouse flow edge(s) matched by table name/stem (labeled 'inferred flow'). Enable Runtime Catalogs or Upstream Notebooks for confirmed ETL edges.",
-                inferred_medallion_edges
-            ));
         }
     }
 
@@ -3467,7 +3731,6 @@ pub fn build_e2e_lineage_v2(
                 let srcs = extract_partition_sources(&p.query_definition, &p.mode, shared_expressions);
                 for src in srcs {
                     let db_low = src.database.to_ascii_lowercase();
-                    let sch_low = src.schema.to_ascii_lowercase();
                     let tbl_low = src.table.to_ascii_lowercase();
 
                     if src.engine == "power_bi_model" || src.engine == "dataflow" {
@@ -3680,36 +3943,14 @@ pub fn build_e2e_lineage_v2(
                         continue;
                     }
 
-                    let src_norm = normalize_ident(&src.table);
-                    let is_explicit_non_default_sch = !sch_low.is_empty() && !matches!(sch_low.as_str(), "dbo" | "public");
-                    let existing_sql_id = (!db_low.is_empty() && !sch_low.is_empty())
-                        .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
-                        .flatten()
-                        .or_else(|| {
-                            (!db_low.is_empty() && !is_explicit_non_default_sch)
-                                .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            (!sch_low.is_empty())
-                                .then(|| sql_lookup_full.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            if is_explicit_non_default_sch {
-                                None
-                            } else {
-                                sql_lookup_name.get(&tbl_low).cloned()
-                            }
-                        })
-                        .or_else(|| {
-                            if is_explicit_non_default_sch || src_norm.is_empty() {
-                                None
-                            } else {
-                                sql_lookup_norm.get(&src_norm).cloned()
-                            }
-                        });
-
+                    let (norm_db, norm_sch, norm_tbl) =
+                        split_qualified_sql_ref(&src.database, &src.schema, &src.table);
+                    let db_low = norm_db.to_ascii_lowercase();
+                    let sch_low = norm_sch.to_ascii_lowercase();
+                    let tbl_low = norm_tbl.to_ascii_lowercase();
+                    let existing_sql_id = partition_table_id(
+                        &partition_tables, &sql_node_coords, &src.engine, &db_low, &sch_low, &tbl_low,
+                    );
                     let sql_node_id = if let Some(eid) = existing_sql_id {
                         attached_sql_matches += 1;
                         eid
@@ -3721,9 +3962,14 @@ pub fn build_e2e_lineage_v2(
                             (true, false) => format!("{}.{}", sch_low, tbl_low),
                             (true, true) => tbl_low.clone(),
                         };
-                        let sid = format!("sql:{}", synth_key);
-                        let looks_like_view = src.table.to_ascii_lowercase().starts_with("vw_")
-                            || src.table.to_ascii_lowercase().starts_with("v_");
+                        let mut sid = format!("sql:{}", synth_key);
+                        // Do not turn a missing source into a real table from
+                        // another connection just because it has the same path.
+                        if nodes_by_id.get(&sid).is_some_and(|n| !n.sql_reference_only || n.engine != src.engine) {
+                            sid = format!("sql:ref:{}:{synth_key}", src.engine);
+                        }
+                        let synth_label = if norm_tbl.is_empty() { src.table.clone() } else { norm_tbl.clone() };
+                        let looks_like_view = tbl_low.starts_with("vw_") || tbl_low.starts_with("v_");
                         nodes_by_id.entry(sid.clone()).or_insert_with(|| E2eLineageNode {
                             id: sid.clone(),
                             stage: if looks_like_view {
@@ -3731,14 +3977,16 @@ pub fn build_e2e_lineage_v2(
                             } else {
                                 "sql_table".to_string()
                             },
-                            label: src.table.clone(),
+                            label: synth_label,
+                            sql_database: norm_db.clone(),
+                            sql_reference_only: true,
                             subtitle: format!(
                                 "{}{}",
                                 src.engine.to_uppercase(),
-                                if !src.database.is_empty() {
-                                    format!(" · {}", src.database)
-                                } else if !src.schema.is_empty() {
-                                    format!(" · {}", src.schema)
+                                if !norm_db.is_empty() {
+                                    format!(" · {}", norm_db)
+                                } else if !norm_sch.is_empty() {
+                                    format!(" · {}", norm_sch)
                                 } else {
                                     String::new()
                                 }
@@ -3749,7 +3997,7 @@ pub fn build_e2e_lineage_v2(
                             upstream_count: 0,
                             downstream_count: 0,
                             detail_code: if !src.host.is_empty() {
-                                format!("-- Source Host: {}\n-- Database: {}\n-- Object: {}", src.host, src.database, synth_key)
+                                format!("-- Source Host: {}\n-- Database: {}\n-- Object: {}", src.host, norm_db, synth_key)
                             } else {
                                 String::new()
                             },
@@ -3757,6 +4005,9 @@ pub fn build_e2e_lineage_v2(
                             metadata: vec![format!("Mode: {}", src.mode)],
                             ..Default::default()
                         });
+                        sql_node_coords
+                            .entry(sid.clone())
+                            .or_insert_with(|| (db_low.clone(), sch_low.clone()));
                         sid
                     };
                     add_edge(sql_node_id, tid.clone(), "partition_source", src.mode.clone());
@@ -3767,12 +4018,8 @@ pub fn build_e2e_lineage_v2(
             // Fallback name-stitching when a live SQL Warehouse/Lakehouse connection is attached
             // and the Power BI workspace is Pro/REST-only (where TMSCHEMA_PARTITIONS isn't exposed).
             if !matched_any_sql && !sql_nodes.is_empty() {
-                let tnorm = normalize_ident(&t.name);
-                if let Some(eid) = sql_lookup_name
-                    .get(&tlow)
-                    .or_else(|| (!tnorm.is_empty()).then(|| sql_lookup_norm.get(&tnorm)).flatten())
-                {
-                    add_edge(eid.clone(), tid.clone(), "partition_source", "matched by name".to_string());
+                if let Some(eid) = partition_table_id(&partition_tables, &sql_node_coords, "sql", "", "", &tlow) {
+                    add_edge(eid, tid.clone(), "partition_source", "matched by name".to_string());
                     attached_sql_matches += 1;
                 }
             }
@@ -3968,82 +4215,108 @@ pub fn build_e2e_lineage_v2(
         }
     }
 
+    let mut unresolved_calls = 0usize;
     for ue in ordered_upstream_edges {
-        if ue.edge_type == "code_writes_table" || ue.edge_type == "code_reads_table" {
-            let db_low = ue.target_db.trim().to_ascii_lowercase();
-            let sch_low = ue.target_schema.trim().to_ascii_lowercase();
-            let tbl_low = ue.target_table.trim().to_ascii_lowercase();
-            let norm = normalize_ident(&ue.target_table);
+        if matches!(ue.edge_type.as_str(), "code_writes_table" | "code_reads_table" | "code_maintains_table") {
+            let (norm_db, norm_sch, norm_tbl) =
+                split_qualified_sql_ref(&ue.target_db, &ue.target_schema, &ue.target_table);
+            let db_low = norm_db.to_ascii_lowercase();
+            let sch_low = norm_sch.to_ascii_lowercase();
+            let tbl_low = norm_tbl.to_ascii_lowercase();
+            let norm = normalize_ident(&norm_tbl);
 
             // When multiple Lakehouses are attached (e.g. Bronze -> Silver), notebook writes (`code_writes_table`)
             // without an explicit DB match prefer the downstream Lakehouse (Silver/Gold), while reads (`code_reads_table`)
             // prefer the upstream Lakehouse (Bronze) so `Bronze -> Notebook -> Silver` chains stay intact!
             let is_write = ue.edge_type == "code_writes_table";
+            let db_schema_map = if is_write {
+                &sql_lookup_db_schema_name_last
+            } else {
+                &sql_lookup_db_schema_name
+            };
+            let db_name_map = if is_write { &sql_lookup_db_name_last } else { &sql_lookup_db_name };
+            let db_norm_map = if is_write { &sql_lookup_db_norm_last } else { &sql_lookup_db_norm };
             let full_map = if is_write { &sql_lookup_full_last } else { &sql_lookup_full };
             let name_map = if is_write { &sql_lookup_name_last } else { &sql_lookup_name };
             let norm_map = if is_write { &sql_lookup_norm_last } else { &sql_lookup_norm };
 
             let db_and_schema_compatible = |nid: &str| -> bool {
-                let Some(rest) = nid.strip_prefix("sql:") else {
-                    return true;
-                };
-                let (node_db, obj_part) = match rest.split_once(':') {
-                    Some((d, o)) => (d.to_ascii_lowercase(), o),
-                    None => (String::new(), rest),
-                };
-                let node_sch = obj_part
-                    .rsplit_once('.')
-                    .map(|(s, _)| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if !db_low.is_empty() && !node_db.is_empty() && db_low != node_db {
-                    return false;
-                }
-                let is_default_sch = |s: &str| s.is_empty() || s == "dbo" || s == "public";
-                if !is_default_sch(&sch_low) && !is_default_sch(&node_sch) && sch_low != node_sch {
-                    return false;
-                }
-                true
+                sql_db_and_schema_compatible(nid, &db_low, &sch_low, &sql_node_coords)
             };
+            // H06: Every explicitly supplied schema (including `dbo` and `public`) requires an exact schema match.
+            let has_explicit_schema = !sch_low.is_empty();
 
-            let matched_sql = if !tbl_low.is_empty() {
-                (!db_low.is_empty() && !sch_low.is_empty())
-                    .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
-                    .flatten()
-                    .or_else(|| {
-                        (!db_low.is_empty())
-                            .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
-                            .flatten()
-                            .filter(|nid| db_and_schema_compatible(nid))
-                    })
-                    .or_else(|| {
-                        (!sch_low.is_empty())
-                            .then(|| full_map.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
-                            .flatten()
-                            .filter(|nid| db_and_schema_compatible(nid))
-                    })
-                    .or_else(|| name_map.get(&tbl_low).cloned().filter(|nid| db_and_schema_compatible(nid)))
-                    .or_else(|| {
-                        (!norm.is_empty())
-                            .then(|| norm_map.get(&norm).cloned())
-                            .flatten()
-                            .filter(|nid| db_and_schema_compatible(nid))
-                    })
-                    .or_else(|| {
-                        // Also match synthetic sql:* nodes created from Semantic Model partitions or Bronze notebooks,
-                        // while strictly respecting explicit database & schema boundaries (deterministic tie-break by ID)!
-                        let mut cands: Vec<&String> = nodes_by_id
-                            .values()
-                            .filter(|n| {
-                                (n.stage == "sql_table" || n.stage == "sql_view")
-                                    && db_and_schema_compatible(&n.id)
-                                    && (n.label.eq_ignore_ascii_case(&ue.target_table)
-                                        || (!norm.is_empty() && normalize_ident(&n.label) == norm))
-                            })
-                            .map(|n| &n.id)
-                            .collect();
-                        cands.sort();
-                        cands.into_iter().next().cloned()
-                    })
+            // Glue storage descriptors point at Athena tables, regardless of
+            // where Athena appears in the list of attached SQL sources.
+            let code_ref_id = if is_write { &ue.from_id } else { &ue.to_id };
+            let glue_target = code_ref_id.starts_with("src:s3:glue:")
+                || (code_ref_id.starts_with("code:aws_glue:") && (sch_low == db_low || sch_low.is_empty()));
+            let matched_sql = if glue_target {
+                partition_table_id(&partition_tables, &sql_node_coords, "athena", &db_low, &sch_low, &tbl_low)
+            } else if !tbl_low.is_empty() {
+                if has_explicit_schema {
+                    (!db_low.is_empty())
+                        .then(|| db_schema_map.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
+                        .flatten()
+                        .or_else(|| {
+                            full_map
+                                .get(&format!("{}.{}", sch_low, tbl_low))
+                                .cloned()
+                                .filter(|nid| db_and_schema_compatible(nid))
+                        })
+                        .or_else(|| {
+                            // Also match synthetic sql:* nodes created from Semantic Model partitions,
+                            // strictly enforcing explicit database and exact schema boundaries (deterministic tie-break by ID).
+                            let mut cands: Vec<&String> = nodes_by_id
+                                .values()
+                                .filter(|n| {
+                                    (n.stage == "sql_table" || n.stage == "sql_view")
+                                        && db_and_schema_compatible(&n.id)
+                                        && n.label
+                                            .rsplit('.')
+                                            .next()
+                                            .unwrap_or(&n.label)
+                                            .eq_ignore_ascii_case(&norm_tbl)
+                                })
+                                .map(|n| &n.id)
+                                .collect();
+                            cands.sort();
+                            cands.into_iter().next().cloned()
+                        })
+                } else {
+                    (!db_low.is_empty())
+                        .then(|| db_name_map.get(&format!("{}.{}", db_low, tbl_low)).cloned())
+                        .flatten()
+                        .or_else(|| {
+                            (!db_low.is_empty() && !norm.is_empty())
+                                .then(|| db_norm_map.get(&format!("{}.{}", db_low, norm)).cloned())
+                                .flatten()
+                        })
+                        .or_else(|| name_map.get(&tbl_low).cloned().filter(|nid| db_and_schema_compatible(nid)))
+                        .or_else(|| {
+                            (!norm.is_empty())
+                                .then(|| norm_map.get(&norm).cloned())
+                                .flatten()
+                                .filter(|nid| db_and_schema_compatible(nid))
+                        })
+                        .or_else(|| {
+                            // Also match synthetic sql:* nodes created from Semantic Model partitions or Bronze notebooks,
+                            // while strictly respecting explicit database boundaries (deterministic tie-break by ID)!
+                            let mut cands: Vec<&String> = nodes_by_id
+                                .values()
+                                .filter(|n| {
+                                    let bare = n.label.rsplit('.').next().unwrap_or(&n.label);
+                                    (n.stage == "sql_table" || n.stage == "sql_view")
+                                        && db_and_schema_compatible(&n.id)
+                                        && (bare.eq_ignore_ascii_case(&norm_tbl)
+                                            || (!norm.is_empty() && normalize_ident(bare) == norm))
+                                })
+                                .map(|n| &n.id)
+                                .collect();
+                            cands.sort();
+                            cands.into_iter().next().cloned()
+                        })
+                }
             } else {
                 None
             };
@@ -4056,7 +4329,7 @@ pub fn build_e2e_lineage_v2(
                     }
                 } else if nodes_by_id.contains_key(&ue.to_id) {
                     let lbl = if ue.label.is_empty() { "reads".to_string() } else { ue.label.clone() };
-                    add_edge(sql_nid, ue.to_id.clone(), "code_reads_table", lbl);
+                    add_edge(sql_nid, ue.to_id.clone(), &ue.edge_type, lbl);
                 }
             } else if !tbl_low.is_empty()
                 && ((is_write && nodes_by_id.contains_key(&ue.from_id))
@@ -4070,26 +4343,35 @@ pub fn build_e2e_lineage_v2(
                     (true, false) => format!("{}.{}", sch_low, tbl_low),
                     (true, true) => tbl_low.clone(),
                 };
-                let sid = format!("sql:{}", synth_key);
-                let code_ref_id = if is_write { &ue.from_id } else { &ue.to_id };
-                let eng = nodes_by_id
-                    .get(code_ref_id)
-                    .map(|n| n.engine.clone())
-                    .unwrap_or_else(|| "sql".to_string());
+                let mut sid = format!("sql:{}", synth_key);
+                let eng = if glue_target {
+                    if nodes_by_id.get(&sid).is_some_and(|n| !n.sql_reference_only || n.engine != "athena") {
+                        sid = format!("sql:ref:athena:{synth_key}");
+                    }
+                    "athena".to_string()
+                } else {
+                    nodes_by_id.get(code_ref_id).map(|n| n.engine.clone()).unwrap_or_else(|| "sql".to_string())
+                };
                 nodes_by_id.entry(sid.clone()).or_insert_with(|| E2eLineageNode {
                     id: sid.clone(),
                     stage: "sql_table".to_string(),
-                    label: ue.target_table.clone(),
+                    label: norm_tbl.clone(),
+                    sql_database: norm_db.clone(),
+                    sql_reference_only: true,
                     subtitle: format!(
                         "{}{}{}",
                         eng.to_uppercase(),
-                        if !ue.target_db.is_empty() {
-                            format!(" · {}", ue.target_db)
+                        if !norm_db.is_empty() {
+                            format!(" · {}", norm_db)
                         } else {
                             String::new()
                         },
-                        if !ue.target_schema.is_empty() {
-                            format!(".{}", ue.target_schema)
+                        if !norm_sch.is_empty() {
+                            if !norm_db.is_empty() {
+                                format!(".{}", norm_sch)
+                            } else {
+                                format!(" · {}", norm_sch)
+                            }
                         } else {
                             String::new()
                         }
@@ -4103,25 +4385,51 @@ pub fn build_e2e_lineage_v2(
                     }],
                     ..Default::default()
                 });
-                // Index the synthesized table so subsequent `code_reads_table` edges link to it!
+                sql_node_coords
+                    .entry(sid.clone())
+                    .or_insert_with(|| (db_low.clone(), sch_low.clone()));
+                // Index the synthesized table so subsequent read/write & column edges link to it!
                 if !db_low.is_empty() && !sch_low.is_empty() {
+                    let key = format!("{}.{}.{}", db_low, sch_low, tbl_low);
                     sql_lookup_db_schema_name
-                        .entry(format!("{}.{}.{}", db_low, sch_low, tbl_low))
+                        .entry(key.clone())
+                        .or_insert_with(|| sid.clone());
+                    sql_lookup_db_schema_name_last
+                        .entry(key)
                         .or_insert_with(|| sid.clone());
                 }
                 if !db_low.is_empty() {
+                    let key = format!("{}.{}", db_low, tbl_low);
                     sql_lookup_db_name
-                        .entry(format!("{}.{}", db_low, tbl_low))
+                        .entry(key.clone())
                         .or_insert_with(|| sid.clone());
+                    sql_lookup_db_name_last
+                        .entry(key)
+                        .or_insert_with(|| sid.clone());
+                    if !norm.is_empty() {
+                        let nkey = format!("{}.{}", db_low, norm);
+                        sql_lookup_db_norm
+                            .entry(nkey.clone())
+                            .or_insert_with(|| sid.clone());
+                        sql_lookup_db_norm_last
+                            .entry(nkey)
+                            .or_insert_with(|| sid.clone());
+                    }
                 }
                 if !sch_low.is_empty() {
+                    let key = format!("{}.{}", sch_low, tbl_low);
                     sql_lookup_full
-                        .entry(format!("{}.{}", sch_low, tbl_low))
+                        .entry(key.clone())
+                        .or_insert_with(|| sid.clone());
+                    sql_lookup_full_last
+                        .entry(key)
                         .or_insert_with(|| sid.clone());
                 }
                 sql_lookup_name.entry(tbl_low.clone()).or_insert_with(|| sid.clone());
+                sql_lookup_name_last.entry(tbl_low.clone()).or_insert_with(|| sid.clone());
                 if !norm.is_empty() {
                     sql_lookup_norm.entry(norm.clone()).or_insert_with(|| sid.clone());
+                    sql_lookup_norm_last.entry(norm.clone()).or_insert_with(|| sid.clone());
                 }
 
                 if is_write {
@@ -4129,7 +4437,7 @@ pub fn build_e2e_lineage_v2(
                     add_edge(ue.from_id.clone(), sid, "code_writes_table", lbl);
                 } else {
                     let lbl = if ue.label.is_empty() { "reads".to_string() } else { ue.label.clone() };
-                    add_edge(sid, ue.to_id.clone(), "code_reads_table", lbl);
+                    add_edge(sid, ue.to_id.clone(), &ue.edge_type, lbl);
                 }
             }
         } else if nodes_by_id.contains_key(&ue.from_id) && nodes_by_id.contains_key(&ue.to_id) {
@@ -4139,14 +4447,19 @@ pub fn build_e2e_lineage_v2(
                 ue.label.clone()
             };
             add_edge(ue.from_id.clone(), ue.to_id.clone(), &ue.edge_type, lbl);
+        } else if ue.edge_type == "code_calls_code" && ue.from_id.starts_with("code:fabric_") {
+            unresolved_calls += 1;
         }
+    }
+    if unresolved_calls > 0 {
+        let calls = if unresolved_calls == 1 { "call" } else { "calls" };
+        warnings.push(format!("{unresolved_calls} Fabric {calls} could not be linked. Check the referenced workspaces, item names and permissions."));
     }
 
     // -------------------------------------------------------------------------
     // Stage 7 & 8 (v0.9.0 Flipped Order):
     //   DAX MEASURES → REPORT PAGES (Visible / Hidden / Tooltip / Drillthrough) → REPORT VISUALS (Exact Chart + Binding Role)
     // -------------------------------------------------------------------------
-    let multi_report = reports.len() > 1;
     let report_name = if reports.is_empty() {
         None
     } else if reports.len() == 1 {
@@ -4167,11 +4480,7 @@ pub fn build_e2e_lineage_v2(
     let mut visual_parent_page: HashMap<String, String> = HashMap::new();
 
     for (r_idx, rep) in reports.iter().enumerate() {
-        let rep_prefix = if multi_report {
-            format!("r{}:", r_idx)
-        } else {
-            String::new()
-        };
+        let rep_prefix = report_prefix(r_idx, reports.len());
 
         // Strictly scope this report's measure & table lookups to its OWN Semantic Model so two models
         // that share a common measure name (like `[Revenue]` in both `Finance` and `Sales Analytics`)
@@ -4304,6 +4613,9 @@ pub fn build_e2e_lineage_v2(
                 page_nid.clone(),
                 E2eLineageNode {
                     id: page_nid,
+                    sql_origin: None,
+                    sql_database: String::new(),
+                    sql_reference_only: false,
                     stage: "report_page".to_string(),
                     label: page.display_name.clone(),
                     subtitle: format!("{} · {}", page.visibility, rep.report_name),
@@ -4336,15 +4648,7 @@ pub fn build_e2e_lineage_v2(
                 .cloned()
                 .unwrap_or((1280.0, 720.0, "Visible".to_string()));
 
-            let display_title = if !vis.visual_title.is_empty() {
-                vis.visual_title.clone()
-            } else if let Some(first_m) = vis.measures.first() {
-                format!("{} · {}", pretty_visual_type(&vis.visual_type), first_m.property)
-            } else if let Some(first_c) = vis.columns.first() {
-                format!("{} · {}[{}]", pretty_visual_type(&vis.visual_type), first_c.entity, first_c.property)
-            } else {
-                pretty_visual_type(&vis.visual_type)
-            };
+            let display_title = vis.display_title();
 
             let mut binding_lines = Vec::new();
             let mut binding_roles: Vec<String> = Vec::new();
@@ -4386,6 +4690,9 @@ pub fn build_e2e_lineage_v2(
                 vis_nid.clone(),
                 E2eLineageNode {
                     id: vis_nid.clone(),
+                    sql_origin: None,
+                    sql_database: String::new(),
+                    sql_reference_only: false,
                     stage: "report_visual".to_string(),
                     label: display_title.clone(),
                     subtitle: format!(
@@ -4524,25 +4831,62 @@ pub fn build_e2e_lineage_v2(
     // -------------------------------------------------------------------------
     {
         // Augment SQL lookups with inferred SQL nodes created from M partitions, dbt manifests, or OpenLineage
+        let mut all_sql_db_schema_name: HashMap<String, String> = sql_lookup_db_schema_name.clone();
+        let mut all_sql_db_schema_name_last: HashMap<String, String> = sql_lookup_db_schema_name_last.clone();
+        let mut all_sql_db_name: HashMap<String, String> = sql_lookup_db_name.clone();
+        let mut all_sql_db_name_last: HashMap<String, String> = sql_lookup_db_name_last.clone();
+        let mut all_sql_db_norm: HashMap<String, String> = sql_lookup_db_norm.clone();
+        let mut all_sql_db_norm_last: HashMap<String, String> = sql_lookup_db_norm_last.clone();
         let mut all_sql_full: HashMap<String, String> = sql_lookup_full.clone();
         let mut all_sql_name: HashMap<String, String> = sql_lookup_name.clone();
         let mut all_sql_norm: HashMap<String, String> = sql_lookup_norm.clone();
         let mut all_sql_full_last: HashMap<String, String> = sql_lookup_full_last.clone();
         let mut all_sql_name_last: HashMap<String, String> = sql_lookup_name_last.clone();
         let mut all_sql_norm_last: HashMap<String, String> = sql_lookup_norm_last.clone();
-        for (nid, node) in &nodes_by_id {
-            if !matches!(node.stage.as_str(), "sql_table" | "sql_view") {
-                continue;
-            }
+
+        let mut extra_sql_nids: Vec<&String> = nodes_by_id
+            .iter()
+            .filter(|(nid, node)| {
+                nid.starts_with("sql:") && matches!(node.stage.as_str(), "sql_table" | "sql_view")
+            })
+            .map(|(nid, _)| nid)
+            .collect();
+        extra_sql_nids.sort();
+        for nid in extra_sql_nids {
+            let Some(node) = nodes_by_id.get(nid) else { continue };
             let lbl_low = node.label.trim().to_ascii_lowercase();
             if lbl_low.is_empty() {
                 continue;
             }
-            let bare = lbl_low.rsplit('.').next().unwrap_or(&lbl_low).to_string();
+            let (node_db, node_sch) = sql_node_coords
+                .get(nid)
+                .cloned()
+                .unwrap_or_else(|| parse_sql_node_id_coords(nid));
+            let (lbl_sch, bare) = match lbl_low.rsplit_once('.') {
+                Some((s, t)) => (s.trim().to_string(), t.trim().to_string()),
+                None => (String::new(), lbl_low.clone()),
+            };
+            let eff_sch = if !node_sch.is_empty() { node_sch } else { lbl_sch };
             let norm = normalize_ident(&bare);
-            if lbl_low.contains('.') {
-                all_sql_full.entry(lbl_low.clone()).or_insert_with(|| nid.clone());
-                all_sql_full_last.entry(lbl_low.clone()).or_insert_with(|| nid.clone());
+            if !node_db.is_empty() && !eff_sch.is_empty() {
+                let k = format!("{}.{}.{}", node_db, eff_sch, bare);
+                all_sql_db_schema_name.entry(k.clone()).or_insert_with(|| nid.clone());
+                all_sql_db_schema_name_last.entry(k).or_insert_with(|| nid.clone());
+            }
+            if !node_db.is_empty() {
+                let k = format!("{}.{}", node_db, bare);
+                all_sql_db_name.entry(k.clone()).or_insert_with(|| nid.clone());
+                all_sql_db_name_last.entry(k).or_insert_with(|| nid.clone());
+                if !norm.is_empty() {
+                    let nk = format!("{}.{}", node_db, norm);
+                    all_sql_db_norm.entry(nk.clone()).or_insert_with(|| nid.clone());
+                    all_sql_db_norm_last.entry(nk).or_insert_with(|| nid.clone());
+                }
+            }
+            if !eff_sch.is_empty() {
+                let fq = format!("{}.{}", eff_sch, bare);
+                all_sql_full.entry(fq.clone()).or_insert_with(|| nid.clone());
+                all_sql_full_last.entry(fq).or_insert_with(|| nid.clone());
             }
             all_sql_name.entry(bare.clone()).or_insert_with(|| nid.clone());
             all_sql_name_last.entry(bare).or_insert_with(|| nid.clone());
@@ -4553,75 +4897,66 @@ pub fn build_e2e_lineage_v2(
         }
 
         let resolve_sql_node_for_col = |db: &str, sch: &str, tbl: &str, is_target: bool| -> Option<String> {
-            let db_low = db.trim().to_ascii_lowercase();
-            let sch_low = sch.trim().to_ascii_lowercase();
-            let tbl_low = tbl.trim().to_ascii_lowercase();
+            let (norm_db, norm_sch, norm_tbl) = split_qualified_sql_ref(db, sch, tbl);
+            let db_low = norm_db.to_ascii_lowercase();
+            let sch_low = norm_sch.to_ascii_lowercase();
+            let tbl_low = norm_tbl.to_ascii_lowercase();
             if tbl_low.is_empty() {
                 return None;
             }
-            let norm = normalize_ident(tbl);
+            let norm = normalize_ident(&norm_tbl);
+            let db_schema_map = if is_target {
+                &all_sql_db_schema_name_last
+            } else {
+                &all_sql_db_schema_name
+            };
+            let db_name_map = if is_target { &all_sql_db_name_last } else { &all_sql_db_name };
+            let db_norm_map = if is_target { &all_sql_db_norm_last } else { &all_sql_db_norm };
             let full_map = if is_target { &all_sql_full_last } else { &all_sql_full };
             let name_map = if is_target { &all_sql_name_last } else { &all_sql_name };
             let norm_map = if is_target { &all_sql_norm_last } else { &all_sql_norm };
 
-            let compat = |nid: &str| -> bool {
-                let Some(rest) = nid.strip_prefix("sql:") else {
-                    return true;
-                };
-                let (node_db, obj_part) = match rest.split_once(':') {
-                    Some((d, o)) => (d.to_ascii_lowercase(), o),
-                    None => (String::new(), rest),
-                };
-                let node_sch = obj_part
-                    .rsplit_once('.')
-                    .map(|(s, _)| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if !db_low.is_empty() && !node_db.is_empty() && node_db != "inferred" && db_low != node_db {
-                    return false;
-                }
-                let is_default_sch = |s: &str| s.is_empty() || s == "dbo" || s == "public";
-                if !is_default_sch(&sch_low) && !is_default_sch(&node_sch) && sch_low != node_sch {
-                    return false;
-                }
-                true
-            };
+            let compat = |nid: &str| sql_db_and_schema_compatible(nid, &db_low, &sch_low, &sql_node_coords);
 
-            let is_explicit_non_default_sch =
-                !sch_low.is_empty() && !matches!(sch_low.as_str(), "dbo" | "public");
-            (!db_low.is_empty() && !sch_low.is_empty())
-                .then(|| sql_lookup_db_schema_name.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
-                .flatten()
-                .or_else(|| {
-                    (!db_low.is_empty() && !is_explicit_non_default_sch)
-                        .then(|| sql_lookup_db_name.get(&format!("{}.{}", db_low, tbl_low)).cloned())
-                        .flatten()
-                })
-                .or_else(|| {
-                    (!sch_low.is_empty())
-                        .then(|| full_map.get(&format!("{}.{}", sch_low, tbl_low)).cloned())
-                        .flatten()
-                        .filter(|nid| compat(nid))
-                })
-                .or_else(|| {
-                    if is_explicit_non_default_sch {
-                        None
-                    } else {
-                        name_map.get(&tbl_low).cloned().filter(|nid| compat(nid))
-                    }
-                })
-                .or_else(|| {
-                    if is_explicit_non_default_sch || norm.is_empty() {
-                        None
-                    } else {
-                        norm_map.get(&norm).cloned().filter(|nid| compat(nid))
-                    }
-                })
+            let has_explicit_schema = !sch_low.is_empty();
+            if has_explicit_schema {
+                (!db_low.is_empty())
+                    .then(|| db_schema_map.get(&format!("{}.{}.{}", db_low, sch_low, tbl_low)).cloned())
+                    .flatten()
+                    .or_else(|| {
+                        full_map
+                            .get(&format!("{}.{}", sch_low, tbl_low))
+                            .cloned()
+                            .filter(|nid| compat(nid))
+                    })
+            } else {
+                (!db_low.is_empty())
+                    .then(|| db_name_map.get(&format!("{}.{}", db_low, tbl_low)).cloned())
+                    .flatten()
+                    .or_else(|| {
+                        (!db_low.is_empty() && !norm.is_empty())
+                            .then(|| db_norm_map.get(&format!("{}.{}", db_low, norm)).cloned())
+                            .flatten()
+                    })
+                    .or_else(|| name_map.get(&tbl_low).cloned().filter(|nid| compat(nid)))
+                    .or_else(|| {
+                        (!norm.is_empty())
+                            .then(|| norm_map.get(&norm).cloned().filter(|nid| compat(nid)))
+                            .flatten()
+                    })
+            }
         };
 
         // 1) External Runtime Catalog column lineage edges
         for ec in external_column_edges {
+            // External Copy Job sources are explicit graph nodes, not SQL aliases.
+            let source = if ec.source_table.starts_with("src:fabric_copy:") {
+                nodes_by_id.get(&ec.source_table).map(|n| n.id.clone())
+            } else {
+                resolve_sql_node_for_col(&ec.source_db, &ec.source_schema, &ec.source_table, false)
+            };
             if let (Some(fnid), Some(tnid)) = (
-                resolve_sql_node_for_col(&ec.source_db, &ec.source_schema, &ec.source_table, false),
+                source,
                 resolve_sql_node_for_col(&ec.target_db, &ec.target_schema, &ec.target_table, true),
             ) {
                 let tf = if ec.transform.trim().is_empty() { "runtime" } else { ec.transform.trim() };
@@ -4760,11 +5095,18 @@ pub fn build_e2e_lineage_v2(
         &report_used_columns,
     );
 
+    let inferred = edges.iter().filter(|e| e.edge_type == "sql_inferred").count();
+    if inferred > 0 {
+        warnings.push(format!(
+            "{inferred} inferred cross-database links use table names and source order. Impact counts exclude them. Check the SQL or runtime metadata to confirm."
+        ));
+    }
+
     // Compute upstream/downstream adjacency for counts and exact-chart focus blast-radius
     let mut adj_out: HashMap<String, Vec<String>> = HashMap::new();
     let mut adj_in: HashMap<String, Vec<String>> = HashMap::new();
     for e in &edges {
-        if e.edge_type == "sql_fk" || e.edge_type == "sql_inferred" {
+        if matches!(e.edge_type.as_str(), "sql_fk" | "sql_inferred" | "code_maintains_table") {
             continue;
         }
         adj_out.entry(e.from_id.clone()).or_default().push(e.to_id.clone());
@@ -4773,6 +5115,11 @@ pub fn build_e2e_lineage_v2(
     for (nid, node) in nodes_by_id.iter_mut() {
         node.upstream_count = adj_in.get(nid).map_or(0, |v| v.len());
         node.downstream_count = adj_out.get(nid).map_or(0, |v| v.len());
+        if nid.starts_with("code:fabric_") && node.upstream_count == 0 && node.downstream_count == 0
+            && node.description != crate::upstream_parser::fabric::UNAVAILABLE_DESCRIPTION
+        {
+            node.metadata.push("No static data-flow links detected. Runtime parameters may determine the inputs or outputs.".into());
+        }
     }
 
     let total_nodes = nodes_by_id.len();
@@ -4780,15 +5127,23 @@ pub fn build_e2e_lineage_v2(
     let mut downstream_count = 0usize;
 
     // Resolve optional focus node deterministically by exact id, then sorted label/bare name (H12)
+    let mut fabric_coverage = crate::upstream_parser::fabric::coverage(&nodes_by_id, &edges, unresolved_calls);
     let requested_focus = focus_node.map(|s| s.trim()).filter(|s| !s.is_empty());
     let resolved_focus = requested_focus.and_then(|needle| {
         let nl = needle.to_ascii_lowercase();
         let nb = nl.trim_start_matches('[').trim_end_matches(']');
+        if let Some(exact) = nodes_by_id.get(needle) {
+            return Some(exact.id.clone());
+        }
         if let Some(exact) = nodes_by_id
             .values()
-            .find(|n| n.id.to_ascii_lowercase() == nl)
+            .find(|n| n.id.eq_ignore_ascii_case(needle))
         {
             return Some(exact.id.clone());
+        }
+        // A stale visual ID must never fall back to a different chart by name.
+        if nl.starts_with("visual:") {
+            return None;
         }
         let mut matches: Vec<&E2eLineageNode> = nodes_by_id
             .values()
@@ -4799,7 +5154,17 @@ pub fn build_e2e_lineage_v2(
             })
             .collect();
         matches.sort_by(|a, b| a.id.cmp(&b.id));
-        if matches.len() > 1 {
+        if matches.len() > 1 && matches.iter().all(|n| n.stage == "report_visual") {
+            let page = report_page_layouts.iter().find(|p| {
+                p.visuals.iter().any(|v| v.node_id == matches[0].id)
+            });
+            let location = page.map(|p| format!(" on “{}” in “{}”", p.page_name, p.report_name))
+                .unwrap_or_default();
+            warnings.push(format!(
+                "{} visuals match “{}”. Showing the first match{}.",
+                matches.len(), matches[0].label, location
+            ));
+        } else if matches.len() > 1 {
             let preview_ids: Vec<String> = matches.iter().take(4).map(|n| n.id.clone()).collect();
             warnings.push(format!(
                 "Focus target '{}' matched {} nodes ({}{}) — deterministically focused '{}'. Pass an exact node ID to disambiguate.",
@@ -4813,7 +5178,9 @@ pub fn build_e2e_lineage_v2(
         matches.first().map(|n| n.id.clone())
     });
     if let Some(req) = requested_focus {
-        if resolved_focus.is_none() {
+        if resolved_focus.is_none() && req.to_ascii_lowercase().starts_with("visual:") {
+            warnings.push("The selected visual is no longer in the loaded reports. Showing the full diagram. Choose another visual to focus the trace.".into());
+        } else if resolved_focus.is_none() {
             warnings.push(format!(
                 "Focus target '{}' was not found in the attached workspaces — showing full overview instead.",
                 req
@@ -4830,10 +5197,38 @@ pub fn build_e2e_lineage_v2(
             let mut up_depth: HashMap<String, i32> = HashMap::new();
             let mut down_depth: HashMap<String, i32> = HashMap::new();
 
+            // When a job is focused, include the inputs to its called activities.
+            // Starting at the caller alone would reach outputs but miss sources
+            // entering the activities (and drop their column mappings). Traverse
+            // calls only here so a shared notebook never pulls in other callers.
+            let mut invoked = HashSet::new();
+            if focus_stage == "upstream_code" {
+                let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();
+                for edge in edges.iter().filter(|e| e.edge_type == "code_calls_code") {
+                    calls.entry(&edge.from_id).or_default().push(&edge.to_id);
+                }
+                let mut pending = vec![fid.as_str()];
+                while let Some(id) = pending.pop() {
+                    if invoked.insert(id) {
+                        pending.extend(calls.get(id).into_iter().flatten().copied());
+                    }
+                }
+            }
+
             // Upstream BFS: from a `report_visual`, follow ONLY its exact `visual_binding` sources
             // (and include its parent `report_page` without fanning out to unrelated measures on that page!)
             let mut q: VecDeque<(String, i32)> = VecDeque::new();
             q.push_back((fid.clone(), 0));
+            if !invoked.is_empty() {
+                for e in &edges {
+                    if matches!(e.edge_type.as_str(), "code_reads_table" | "source_to_code")
+                        && invoked.contains(e.to_id.as_str()) && e.from_id != *fid
+                        && up_depth.insert(e.from_id.clone(), 1).is_none()
+                    {
+                        q.push_back((e.from_id.clone(), 1));
+                    }
+                }
+            }
             while let Some((cur, d)) = q.pop_front() {
                 let cur_stage = nodes_by_id.get(&cur).map(|n| n.stage.as_str()).unwrap_or("");
                 if cur_stage == "report_visual" {
@@ -4907,6 +5302,11 @@ pub fn build_e2e_lineage_v2(
             keep.insert(fid.clone());
             keep.extend(up_depth.keys().cloned());
             keep.extend(down_depth.keys().cloned());
+            // Display direct maintenance context without counting it as data flow.
+            for e in edges.iter().filter(|e| e.edge_type == "code_maintains_table") {
+                if e.from_id == *fid { keep.insert(e.to_id.clone()); }
+                if e.to_id == *fid { keep.insert(e.from_id.clone()); }
+            }
 
             let mut out_nodes = Vec::new();
             for id in &keep {
@@ -4937,30 +5337,16 @@ pub fn build_e2e_lineage_v2(
                 .collect();
             (out_nodes, out_edges)
         } else {
-            // Unfocused full cross-stack overview: allow up to 600 nodes (supported at 60fps by viewport culling & stage collapsing!)
-            let mut all: Vec<E2eLineageNode> = nodes_by_id.into_values().collect();
-            all.sort_by(|a, b| {
-                let da = a.upstream_count + a.downstream_count;
-                let db = b.upstream_count + b.downstream_count;
-                db.cmp(&da)
-                    .then_with(|| stage_order(&a.stage).cmp(&stage_order(&b.stage)))
-                    .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
-            });
-            if all.len() > 600 {
-                let omitted = all.len() - 600;
-                warnings.push(format!(
-                    "Unfocused overview capped at 600 of {} nodes ({} omitted). Focus on a specific table, view, or measure for a complete untruncated impact graph.",
-                    all.len(),
-                    omitted
-                ));
-                all.truncate(600);
-            }
-            let keep: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
-            let out_edges: Vec<E2eLineageEdge> = edges
-                .into_iter()
-                .filter(|e| keep.contains(&e.from_id) && keep.contains(&e.to_id))
-                .collect();
-            (all, out_edges)
+            // The viewport controls rendering. Dropping low-degree nodes here would
+            // also delete their table mappings, search results and exported lineage.
+            let mut all: Vec<_> = nodes_by_id.into_values().collect();
+            all.sort_by_cached_key(|n| (
+                std::cmp::Reverse(n.upstream_count + n.downstream_count),
+                stage_order(&n.stage),
+                n.label.to_ascii_lowercase(),
+                n.id.clone(),
+            ));
+            (all, edges)
         };
 
     let mut stage_counts: HashMap<String, usize> = HashMap::new();
@@ -5017,7 +5403,7 @@ pub fn build_e2e_lineage_v2(
                     > 1
             {
                 if let Some(rest) = n.id.strip_prefix("sql:") {
-                    let obj_part = rest.split_once(':').map(|(_, o)| o).unwrap_or(rest);
+                    let obj_part = rest.split_once("::").or_else(|| rest.split_once(':')).map(|(_, o)| o).unwrap_or(rest);
                     if let Some((sch, _)) = obj_part.rsplit_once('.') {
                         if !sch.is_empty() {
                             n.label = format!("{}.{}", sch, n.label);
@@ -5039,19 +5425,15 @@ pub fn build_e2e_lineage_v2(
         _ => primary_model_name.clone(),
     };
 
-    if col_edges_dropped > 0 {
-        warnings.push(format!(
-            "Column lineage capped at 5,000 edges ({} additional column link(s) omitted). Focus on a specific table or measure for full column-level tracing.",
-            col_edges_dropped
-        ));
+    // Keep every mapping in scope. Filtering in place avoids a second full
+    // column graph allocation for large workspaces.
+    if resolved_focus.is_some() {
+        let ids: HashSet<_> = final_nodes.iter().map(|n| n.id.as_str()).collect();
+        col_edges.retain(|e| ids.contains(e.from_node_id.as_str()) && ids.contains(e.to_node_id.as_str()));
+        if let Some(summary) = &mut fabric_coverage {
+            summary.gaps.retain(|id, _| ids.contains(id.as_str()));
+        }
     }
-
-    let final_node_ids: HashSet<String> = final_nodes.iter().map(|n| n.id.clone()).collect();
-    let final_col_edges: Vec<ColumnLineageEdge> = col_edges
-        .into_iter()
-        .filter(|ce| final_node_ids.contains(&ce.from_node_id) && final_node_ids.contains(&ce.to_node_id))
-        .collect();
-
     E2eLineageGraph {
         title,
         focus_node: resolved_focus,
@@ -5065,19 +5447,109 @@ pub fn build_e2e_lineage_v2(
         nodes: final_nodes,
         edges: final_edges,
         stage_counts,
+        fabric_coverage,
         warnings,
         mermaid,
         report_pages: report_page_layouts,
         unused_audit,
-        column_lineage: final_col_edges,
+        column_lineage: col_edges,
         auto_attached_sql_sources: Vec::new(),
         runtime_lineage_sources: Vec::new(),
         auth_expired_connections: Vec::new(),
     }
 }
 
+/// Returns true if `token` looks like a SQL / DAX / Fabric data type suffix (e.g. `int`, `decimal`,
+/// `varchar(50)`, `datetime2`, `whole number`, `boolean`), rather than a business label like `AUD` or `USD` (H09).
+fn looks_like_column_data_type(token: &str) -> bool {
+    let t = token.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let base = t.split('(').next().unwrap_or(&t).trim();
+    matches!(
+        base,
+        "int"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "integer"
+            | "bigint"
+            | "smallint"
+            | "tinyint"
+            | "decimal"
+            | "numeric"
+            | "number"
+            | "double"
+            | "float"
+            | "float4"
+            | "float8"
+            | "real"
+            | "money"
+            | "smallmoney"
+            | "currency"
+            | "string"
+            | "varchar"
+            | "nvarchar"
+            | "char"
+            | "nchar"
+            | "bpchar"
+            | "text"
+            | "ntext"
+            | "clob"
+            | "date"
+            | "datetime"
+            | "datetime2"
+            | "smalldatetime"
+            | "datetimeoffset"
+            | "timestamp"
+            | "timestamptz"
+            | "timestamp_ntz"
+            | "timestamp_ltz"
+            | "timestamp_tz"
+            | "time"
+            | "bool"
+            | "boolean"
+            | "bit"
+            | "uuid"
+            | "uniqueidentifier"
+            | "binary"
+            | "varbinary"
+            | "bytea"
+            | "blob"
+            | "json"
+            | "jsonb"
+            | "variant"
+            | "object"
+            | "array"
+            | "struct"
+            | "map"
+            | "xml"
+            | "whole number"
+            | "decimal number"
+            | "fixed decimal number"
+            | "true/false"
+            | "date/time"
+            | "date/time/timezone"
+            | "duration"
+            | "measure"
+            | "calculated"
+            | "unknown"
+            | "any"
+    ) || base.starts_with("array<")
+        || base.starts_with("struct<")
+        || base.starts_with("map<")
+        || base.starts_with("timestamp ")
+        || base.starts_with("character ")
+        || base.starts_with("double ")
+}
+
 /// Extract bare column names from node metadata strings such as:
-/// `"PK OrderId (int)"`, `"NetAmount (decimal) — Total net order revenue"`.
+/// `"PK OrderId (int)"`, `"NetAmount (decimal) — Total net order revenue"`,
+/// `"Revenue (AUD)"` (untyped — keeps `(AUD)`!), or `"Net — Gross (decimal) — Desc"` (keeps `Net — Gross`!) (H09).
 fn extract_column_names_from_metadata(meta: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -5098,17 +5570,39 @@ fn extract_column_names_from_metadata(meta: &[String]) -> Vec<String> {
             .strip_prefix("PK ")
             .or_else(|| trimmed.strip_prefix("FK "))
             .unwrap_or(trimmed);
-        // Strip trailing ` — Description` first, then strip ONLY the trailing ` (DataType)`
-        // from the right so column names containing parentheses like `Revenue (AUD)` stay intact (H09)!
-        let before_desc = body.split(" — ").next().unwrap_or(body).trim();
-        let col = if before_desc.ends_with(')') {
-            if let Some((head, _type_part)) = before_desc.rsplit_once(" (") {
-                head.trim()
+
+        // H09: Only strip ` — <description>` when a recognized ` (DataType)` precedes it so a column
+        // name containing an em dash (e.g. `Revenue — AUD`) is NEVER truncated!
+        let mut candidate = body;
+        let mut found_typed_desc = false;
+        for (dash_idx, _) in body.match_indices(" — ") {
+            let prefix = body[..dash_idx].trim();
+            if prefix.ends_with(')') {
+                if let Some((head, type_with_close)) = prefix.rsplit_once(" (") {
+                    let type_tok = type_with_close.strip_suffix(')').unwrap_or("");
+                    if looks_like_column_data_type(type_tok) {
+                        candidate = head.trim();
+                        found_typed_desc = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let col = if found_typed_desc {
+            candidate
+        } else if candidate.ends_with(')') {
+            if let Some((head, type_with_close)) = candidate.rsplit_once(" (") {
+                let type_tok = type_with_close.strip_suffix(')').unwrap_or("");
+                if looks_like_column_data_type(type_tok) {
+                    head.trim()
+                } else {
+                    candidate
+                }
             } else {
-                before_desc
+                candidate
             }
         } else {
-            before_desc
+            candidate
         };
         if !col.is_empty() && !col.contains(':') && seen.insert(col.to_ascii_lowercase()) {
             out.push(col.to_string());
@@ -5117,13 +5611,268 @@ fn extract_column_names_from_metadata(meta: &[String]) -> Vec<String> {
     out
 }
 
-/// Parse sequential Power Query M `Table.RenameColumns(..., {{"old_col", "New Col"}, ...})` steps
-/// transitively in order (`raw -> mid -> final` resolves `final -> raw`) so renamed columns trace
-/// cleanly back to physical SQL columns (H10).
+/// Extract `{ "old", "new" }` rename pairs from the arguments inside a single `Table.RenameColumns(...)` call.
+fn extract_rename_pairs_from_call(inner: &str) -> Vec<(String, String)> {
+    let mut step_pairs: Vec<(String, String)> = Vec::new();
+    let ib = inner.as_bytes();
+    let mut k = 0usize;
+    while k < ib.len() {
+        if ib[k] == b'{' {
+            let mut m = k + 1;
+            let mut m_in_str = false;
+            let mut has_nested_brace = false;
+            let mut close_pos: Option<usize> = None;
+            while m < ib.len() {
+                if ib[m] == b'"' {
+                    if m_in_str && m + 1 < ib.len() && ib[m + 1] == b'"' {
+                        m += 2;
+                        continue;
+                    }
+                    m_in_str = !m_in_str;
+                } else if !m_in_str {
+                    if ib[m] == b'{' {
+                        has_nested_brace = true;
+                        break;
+                    } else if ib[m] == b'}' {
+                        close_pos = Some(m);
+                        break;
+                    }
+                }
+                m += 1;
+            }
+            if !has_nested_brace {
+                if let Some(cp) = close_pos {
+                    let pair_str = &inner[k + 1..cp];
+                    let lits = extract_m_string_literals_before_close_paren(pair_str, 2);
+                    if lits.len() == 2 {
+                        let old_c = lits[0].trim();
+                        let new_c = lits[1].trim();
+                        if !old_c.is_empty() && !new_c.is_empty() {
+                            step_pairs.push((old_c.to_string(), new_c.to_string()));
+                        }
+                    }
+                    k = cp + 1;
+                    continue;
+                }
+            }
+        }
+        k += 1;
+    }
+    step_pairs
+}
+
+/// Parse an M identifier at the start of `s` (either `#"Quoted Step"` or bare `Step_Name`).
+fn parse_m_step_ident(s: &str) -> Option<(String, usize)> {
+    let trimmed_start = s.len() - s.trim_start().len();
+    let rest = &s[trimmed_start..];
+    if let Some(after_hash) = rest.strip_prefix("#\"") {
+        let mut name = String::new();
+        let bytes = after_hash.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    name.push('"');
+                    i += 2;
+                    continue;
+                }
+                return Some((name, trimmed_start + 2 + i + 1));
+            }
+            let ch = after_hash[i..].chars().next()?;
+            name.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        if idx == 0 {
+            if ch.is_alphabetic() || ch == '_' {
+                end = ch.len_utf8();
+            } else {
+                return None;
+            }
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        None
+    } else {
+        Some((rest[..end].to_string(), trimmed_start + end))
+    }
+}
+
+/// Parse Power Query M `let ... in <returned_step>` expressions into a step dependency graph and
+/// compose `Table.RenameColumns(...)` ONLY along the returned branch (H10).
+/// Independent sibling branches reading from `Source` never contaminate each other!
 fn extract_m_column_renames(m_code: &str) -> HashMap<String, String> {
-    // Maps current_col_lowercase -> original_source_col_name
-    let mut map: HashMap<String, String> = HashMap::new();
+    let apply_step_pairs = |map: &mut HashMap<String, String>, step_pairs: &[(String, String)]| {
+        if step_pairs.is_empty() {
+            return;
+        }
+        let prev = map.clone();
+        for (old_c, new_c) in step_pairs {
+            let old_low = old_c.to_ascii_lowercase();
+            let new_low = new_c.to_ascii_lowercase();
+            let orig = prev.get(&old_low).cloned().unwrap_or_else(|| old_c.clone());
+            if old_low != new_low && !step_pairs.iter().any(|(_, n)| n.eq_ignore_ascii_case(old_c)) {
+                map.remove(&old_low);
+            }
+            map.insert(new_low, orig);
+        }
+    };
+
+    // Locate top-level `let ... in <ret>` block
+    let bytes = m_code.as_bytes();
     let low = m_code.to_ascii_lowercase();
+    let lb = low.as_bytes();
+    let is_word_at = |pos: usize, word: &[u8]| -> bool {
+        if lb.get(pos..pos + word.len()) != Some(word) {
+            return false;
+        }
+        let prev_ok = pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+        let next_ok = pos + word.len() == bytes.len()
+            || (!bytes[pos + word.len()].is_ascii_alphanumeric() && bytes[pos + word.len()] != b'_');
+        prev_ok && next_ok
+    };
+
+    let mut let_pos: Option<usize> = None;
+    let mut in_pos: Option<usize> = None;
+    {
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_str = !in_str;
+            } else if !in_str {
+                if b == b'(' || b == b'{' || b == b'[' {
+                    depth += 1;
+                } else if b == b')' || b == b'}' || b == b']' {
+                    depth = (depth - 1).max(0);
+                } else if depth == 0 {
+                    if let_pos.is_none() && is_word_at(i, b"let") {
+                        let_pos = Some(i + 3);
+                    } else if let_pos.is_some() && is_word_at(i, b"in") {
+                        in_pos = Some(i);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if let (Some(lp), Some(ip)) = (let_pos, in_pos) {
+        if ip > lp {
+            let body = &m_code[lp..ip];
+            let ret_expr = m_code[ip + 2..].trim();
+            // Split top-level step assignments by commas at depth 0
+            let mut steps: HashMap<String, String> = HashMap::new();
+            let mut step_start = 0usize;
+            let bb = body.as_bytes();
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut j = 0usize;
+            while j <= bb.len() {
+                let at_end = j == bb.len();
+                let is_comma = !at_end && !in_str && depth == 0 && bb[j] == b',';
+                if !at_end && !is_comma {
+                    let b = bb[j];
+                    if b == b'"' {
+                        if in_str && j + 1 < bb.len() && bb[j + 1] == b'"' {
+                            j += 2;
+                            continue;
+                        }
+                        in_str = !in_str;
+                    } else if !in_str {
+                        if b == b'(' || b == b'{' || b == b'[' {
+                            depth += 1;
+                        } else if b == b')' || b == b'}' || b == b']' {
+                            depth = (depth - 1).max(0);
+                        }
+                    }
+                }
+                if at_end || is_comma {
+                    let chunk = body[step_start..j].trim();
+                    if let Some((sname, consumed)) = parse_m_step_ident(chunk) {
+                        let rest = chunk[consumed..].trim_start();
+                        if let Some(expr) = rest.strip_prefix('=') {
+                            steps.insert(sname.to_ascii_lowercase(), expr.trim().to_string());
+                        }
+                    }
+                    step_start = j + 1;
+                }
+                j += 1;
+            }
+
+            // Walk backward from the returned step ONLY along its actual input dependency chain (H10)
+            if let Some((ret_step, _)) = parse_m_step_ident(ret_expr) {
+                let mut chain_exprs: Vec<String> = Vec::new();
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut cur_key = ret_step.to_ascii_lowercase();
+                while visited.insert(cur_key.clone()) {
+                    let Some(expr) = steps.get(&cur_key) else {
+                        break;
+                    };
+                    chain_exprs.push(expr.clone());
+                    // Find which previous step this expression references as its first/primary table argument
+                    let mut next_step: Option<String> = None;
+                    if let Some(open_p) = expr.find('(') {
+                        let args_part = expr[open_p + 1..].trim_start();
+                        if let Some((arg_ident, _)) = parse_m_step_ident(args_part) {
+                            let arg_low = arg_ident.to_ascii_lowercase();
+                            if steps.contains_key(&arg_low) {
+                                next_step = Some(arg_low);
+                            }
+                        }
+                    }
+                    if next_step.is_none() {
+                        // Also check bare step reference (`Alias = PrevStep`)
+                        if let Some((bare_ident, consumed)) = parse_m_step_ident(expr) {
+                            if expr[consumed..].trim().is_empty() {
+                                let bare_low = bare_ident.to_ascii_lowercase();
+                                if steps.contains_key(&bare_low) {
+                                    next_step = Some(bare_low);
+                                }
+                            }
+                        }
+                    }
+                    match next_step {
+                        Some(nk) => cur_key = nk,
+                        None => break,
+                    }
+                }
+                if !chain_exprs.is_empty() {
+                    chain_exprs.reverse();
+                    let mut map: HashMap<String, String> = HashMap::new();
+                    for expr in &chain_exprs {
+                        let elow = expr.to_ascii_lowercase();
+                        if let Some(rel) = elow.find("table.renamecolumns") {
+                            let start = rel + "table.renamecolumns".len();
+                            let slice = &expr[start..];
+                            if let Some(open_p) = slice.find('(') {
+                                let inner = &slice[open_p + 1..];
+                                let pairs = extract_rename_pairs_from_call(inner);
+                                apply_step_pairs(&mut map, &pairs);
+                            }
+                        }
+                    }
+                    return map;
+                }
+            }
+        }
+    }
+
+    // Fallback for standalone `Table.RenameColumns(...)` expression without a `let ... in` wrapper
+    let mut map: HashMap<String, String> = HashMap::new();
     let mut search_from = 0usize;
     while let Some(rel) = low[search_from..].find("table.renamecolumns") {
         let start = search_from + rel + "table.renamecolumns".len();
@@ -5131,16 +5880,15 @@ fn extract_m_column_renames(m_code: &str) -> HashMap<String, String> {
         let Some(open_p) = slice.find('(') else {
             break;
         };
-        // Find matching closing paren (respecting quoted strings)
-        let bytes = slice.as_bytes();
+        let sb = slice.as_bytes();
         let mut depth = 0i32;
         let mut in_str = false;
-        let mut end_p = bytes.len();
+        let mut end_p = sb.len();
         let mut i = open_p;
-        while i < bytes.len() {
-            let b = bytes[i];
+        while i < sb.len() {
+            let b = sb[i];
             if b == b'"' {
-                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                if in_str && i + 1 < sb.len() && sb[i + 1] == b'"' {
                     i += 2;
                     continue;
                 }
@@ -5159,78 +5907,15 @@ fn extract_m_column_renames(m_code: &str) -> HashMap<String, String> {
             i += 1;
         }
         let inner = &slice[open_p + 1..end_p];
-        // Collect all `{ "old", "new" }` pairs for this step, then compose onto `map` atomically
-        let mut step_pairs: Vec<(String, String)> = Vec::new();
-        let ib = inner.as_bytes();
-        let mut k = 0usize;
-        while k < ib.len() {
-            if ib[k] == b'{' {
-                // Quote-aware scan for matching '}' (handles '}' inside quoted column names & "" escapes)
-                let mut m = k + 1;
-                let mut m_in_str = false;
-                let mut has_nested_brace = false;
-                let mut close_pos: Option<usize> = None;
-                while m < ib.len() {
-                    if ib[m] == b'"' {
-                        if m_in_str && m + 1 < ib.len() && ib[m + 1] == b'"' {
-                            m += 2;
-                            continue;
-                        }
-                        m_in_str = !m_in_str;
-                    } else if !m_in_str {
-                        if ib[m] == b'{' {
-                            has_nested_brace = true;
-                            break;
-                        } else if ib[m] == b'}' {
-                            close_pos = Some(m);
-                            break;
-                        }
-                    }
-                    m += 1;
-                }
-                if !has_nested_brace {
-                    if let Some(cp) = close_pos {
-                        let pair_str = &inner[k + 1..cp];
-                        let lits = extract_m_string_literals_before_close_paren(pair_str, 2);
-                        if lits.len() == 2 {
-                            let old_c = lits[0].trim();
-                            let new_c = lits[1].trim();
-                            if !old_c.is_empty() && !new_c.is_empty() {
-                                step_pairs.push((old_c.to_string(), new_c.to_string()));
-                            }
-                        }
-                        k = cp + 1;
-                        continue;
-                    }
-                }
-            }
-            k += 1;
-        }
-        if !step_pairs.is_empty() {
-            let prev = map.clone();
-            let mut next = map;
-            for (old_c, new_c) in &step_pairs {
-                let old_low = old_c.to_ascii_lowercase();
-                let new_low = new_c.to_ascii_lowercase();
-                let orig = prev
-                    .get(&old_low)
-                    .cloned()
-                    .unwrap_or_else(|| old_c.clone());
-                if old_low != new_low && !step_pairs.iter().any(|(_, n)| n.eq_ignore_ascii_case(old_c)) {
-                    next.remove(&old_low);
-                }
-                next.insert(new_low, orig);
-            }
-            map = next;
-        }
+        let pairs = extract_rename_pairs_from_call(inner);
+        apply_step_pairs(&mut map, &pairs);
         search_from = start + end_p.min(slice.len());
     }
     map
 }
 
-/// Extract column-level projections from a SQL View DDL (`CREATE VIEW ... AS [WITH cte AS (...)] SELECT ... FROM ...`)
-/// resolving CTE chains recursively so `WITH base AS (SELECT s.amount AS net FROM dbo.sales s) SELECT b.net AS revenue FROM base b`
-/// traces `dbo.sales.amount -> revenue` accurately (H08).
+/// Extract column-level projections from a SQL View DDL (`CREATE VIEW ... AS [WITH cte(cols) AS (...)] SELECT ... FROM ...`)
+/// resolving CTE chains AND optional CTE output column lists (`WITH base(net) AS (SELECT amount FROM dbo.sales)`) (H08).
 fn extract_sql_view_column_lineage(
     ddl: &str,
     upstream_tables: &[(&str, &str, Vec<String>)], // (node_id, table_label, columns)
@@ -5240,32 +5925,49 @@ fn extract_sql_view_column_lineage(
         return Vec::new();
     }
     let clean = strip_sql_comments_for_cols(ddl);
-    // 1. Parse any leading `WITH [RECURSIVE] cte1 AS (...), cte2 AS (...)` definitions
-    // Map cte_low -> Vec<(out_col_name, Vec<(src_node_id, src_col_name, transform)>)>
+    // 1. Parse any leading `WITH [RECURSIVE] cte1[(col1, col2)] AS (...), cte2 AS (...)` definitions
     let mut cte_projections: HashMap<String, Vec<(String, Vec<(String, String, String)>)>> = HashMap::new();
     let cte_defs = extract_cte_definitions_for_cols(&clean);
-    for (cte_name, cte_body) in cte_defs {
+    for (cte_name, cte_output_cols, cte_body) in cte_defs {
         let resolved = extract_select_projections_with_ctes(
             &cte_body,
             upstream_tables,
             &cte_projections,
-            &[],
+            &cte_output_cols,
         );
+        // Preserve insertion order while grouping multiple upstream columns contributing to one CTE output column
+        let mut ordered_keys: Vec<String> = Vec::new();
         let mut by_col: HashMap<String, (String, Vec<(String, String, String)>)> = HashMap::new();
         for (src_nid, src_col, dst_col, tf) in resolved {
+            let key = dst_col.to_ascii_lowercase();
+            if !by_col.contains_key(&key) {
+                ordered_keys.push(key.clone());
+            }
             let entry = by_col
-                .entry(dst_col.to_ascii_lowercase())
+                .entry(key)
                 .or_insert_with(|| (dst_col.clone(), Vec::new()));
             entry.1.push((src_nid, src_col, tf));
         }
-        cte_projections.insert(cte_name.to_ascii_lowercase(), by_col.into_values().collect());
+        // H08: Apply positional CTE output column list `(net, ...)` if supplied and not already mapped by alias
+        let mut cols_vec: Vec<(String, Vec<(String, String, String)>)> = Vec::new();
+        for (idx, key) in ordered_keys.into_iter().enumerate() {
+            if let Some((orig_name, srcs)) = by_col.remove(&key) {
+                let effective_name = cte_output_cols
+                    .get(idx)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or(orig_name);
+                cols_vec.push((effective_name, srcs));
+            }
+        }
+        cte_projections.insert(cte_name.to_ascii_lowercase(), cols_vec);
     }
     // 2. Evaluate the outermost SELECT against both physical upstream tables and resolved CTEs
     extract_select_projections_with_ctes(&clean, upstream_tables, &cte_projections, view_cols)
 }
 
-/// Extract `(cte_name, cte_inner_sql)` pairs from a leading `WITH [RECURSIVE] ...` block at paren depth 0.
-fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, String)> {
+/// Extract `(cte_name, optional_output_col_list, cte_inner_sql)` triples from a leading `WITH [RECURSIVE] ...` block.
+fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, Vec<String>, String)> {
     let mut out = Vec::new();
     let upper = clean_sql.to_ascii_uppercase();
     let up_b = upper.as_bytes();
@@ -5349,8 +6051,11 @@ fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, String)> {
             break;
         }
         pos = skip_ws(b, pos);
-        // Optional CTE column list `(col1, col2)`
+        // Optional CTE column output list `(col1, col2)` (H08)
+        let mut cte_output_cols: Vec<String> = Vec::new();
         if pos < b.len() && b[pos] == b'(' {
+            let list_start = pos + 1;
+            let mut list_end = list_start;
             let mut d = 0i32;
             while pos < b.len() {
                 if b[pos] == b'(' {
@@ -5358,11 +6063,18 @@ fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, String)> {
                 } else if b[pos] == b')' {
                     d -= 1;
                     if d == 0 {
+                        list_end = pos;
                         pos += 1;
                         break;
                     }
                 }
                 pos += 1;
+            }
+            for col_tok in split_top_level_commas(&clean_sql[list_start..list_end]) {
+                let c = strip_sql_ident_quotes(col_tok.trim());
+                if !c.is_empty() {
+                    cte_output_cols.push(c);
+                }
             }
             pos = skip_ws(b, pos);
         }
@@ -5404,7 +6116,7 @@ fn extract_cte_definitions_for_cols(clean_sql: &str) -> Vec<(String, String)> {
             pos += 1;
         }
         let Some(be) = body_end else { break };
-        out.push((cte_name, clean_sql[body_start..be].trim().to_string()));
+        out.push((cte_name, cte_output_cols, clean_sql[body_start..be].trim().to_string()));
         pos = skip_ws(b, pos);
         if pos < b.len() && b[pos] == b',' {
             pos += 1;
@@ -6050,22 +6762,42 @@ fn compute_unused_model_audit(
     let mut used_columns_count = 0usize;
     let mut unused_columns: Vec<UnusedObjectItem> = Vec::new();
 
+    // H07: Count bare model names across all traced workspaces so duplicate names (e.g. `WS1 / Revenue`
+    // and `WS2 / Revenue`) NEVER cross-contaminate via a bare `Revenue` key, and unscoped reports are
+    // NEVER applied blindly to every model when multiple models are traced!
+    let mut bare_key_counts: HashMap<String, usize> = HashMap::new();
+    for s in schemas {
+        let mk = s.database_name.trim().to_ascii_lowercase();
+        if let Some((_, b)) = mk.rsplit_once(" / ") {
+            let bclean = b.trim().to_string();
+            if !bclean.is_empty() && bclean != mk {
+                *bare_key_counts.entry(bclean).or_insert(0) += 1;
+            }
+        }
+    }
+    let multi_model = schemas.len() > 1;
+
     for schema in schemas {
         let model_name = schema.database_name.clone();
         let model_key = model_name.trim().to_ascii_lowercase();
         let bare_model_key: Option<String> = model_key
             .rsplit_once(" / ")
             .map(|(_, b)| b.trim().to_string())
-            .filter(|b| !b.is_empty() && b != &model_key);
+            .filter(|b| {
+                !b.is_empty()
+                    && b != &model_key
+                    && bare_key_counts.get(b).copied().unwrap_or(0) == 1
+            });
+        let allow_unscoped = !multi_model;
         let model_reports_scanned = reports_per_model.get(&model_key).copied().unwrap_or(0)
             + bare_model_key
                 .as_ref()
                 .and_then(|bk| reports_per_model.get(bk).copied())
                 .unwrap_or(0)
-            + unscoped_reports_count;
+            + if allow_unscoped { unscoped_reports_count } else { 0 };
         let matches_this_model = |mk_opt: &Option<String>| -> bool {
             match mk_opt.as_deref() {
-                None => true,
+                None => allow_unscoped,
                 Some(k) => k == model_key.as_str() || bare_model_key.as_deref() == Some(k),
             }
         };
@@ -6074,7 +6806,7 @@ fn compute_unused_model_audit(
                 || bare_model_key
                     .as_ref()
                     .is_some_and(|bk| report_used_measures.contains(&(Some(bk.clone()), mlow.to_string())))
-                || report_used_measures.contains(&(None, mlow.to_string()))
+                || (allow_unscoped && report_used_measures.contains(&(None, mlow.to_string())))
         };
         // Build reverse measure dependency graph: measure_low -> referenced measure_lows & (table_low, col_low)
         let mut measure_deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -6293,7 +7025,7 @@ fn build_e2e_mermaid(nodes: &[E2eLineageNode], edges: &[E2eLineageEdge]) -> Stri
 
     let stages = [
         ("source_system", "Source_Systems", "Source Systems"),
-        ("upstream_code", "Notebooks_Pipelines", "Notebooks, Pipelines & Procs"),
+        ("upstream_code", "Notebooks_Pipelines", "Copy Jobs, Notebooks, Pipelines & Procs"),
         ("sql_table", "SQL_Sources", "Tables & Lakehouses"),
         ("sql_view", "SQL_Views", "SQL Views"),
         ("upstream_model", "Upstream_Models", "Upstream Models, Dataflows & Sheets"),
@@ -6323,11 +7055,13 @@ fn build_e2e_mermaid(nodes: &[E2eLineageNode], edges: &[E2eLineageEdge]) -> Stri
             continue;
         }
         if let (Some(a), Some(b)) = (id_map.get(&e.from_id), id_map.get(&e.to_id)) {
-            if e.edge_type == "sql_fk" {
-                out.push_str(&format!("  {} -.-> {}\n", a, b));
-            } else {
-                out.push_str(&format!("  {} --> {}\n", a, b));
-            }
+            let link = match e.edge_type.as_str() {
+                "sql_fk" => "-. FK .->",
+                "sql_inferred" => "-. inferred .->",
+                "code_maintains_table" => "-. maintenance .->",
+                _ => "-->",
+            };
+            out.push_str(&format!("  {a} {link} {b}\n"));
         }
     }
     out
@@ -6554,6 +7288,151 @@ mod tests {
     }
 
     #[test]
+    fn athena_and_fabric_partitions_use_their_own_catalog_in_either_order() {
+        let mut model = ModelSchema {
+            database_name: "Sales".into(),
+            ..Default::default()
+        };
+        for (name, query) in [
+            (
+                "CloudOrders",
+                r#"let
+                Source = AmazonAthena.Databases("SalesDSN", null, []),
+                Catalog = Source{[Name="AwsDataCatalog", Kind="Database"]}[Data],
+                Db = Catalog{[Name="sales", Kind="Schema"]}[Data],
+                Orders = Db{[Name="orders", Kind="Table"]}[Data]
+            in Orders"#,
+            ),
+            (
+                "LakeOrders",
+                r#"let
+                Source = Sql.Database("test.fabric.microsoft.com", "sales"),
+                Orders = Source{[Schema="sales", Item="orders"]}[Data]
+            in Orders"#,
+            ),
+        ] {
+            model.tables.push(crate::models::ModelTable {
+                id: name.into(),
+                name: name.into(),
+                description: String::new(),
+                is_hidden: false,
+                data_category: String::new(),
+                is_private: false,
+            });
+            model.partitions.push(crate::models::ModelPartition {
+                id: name.into(),
+                name: name.into(),
+                table_name: name.into(),
+                mode: "Import".into(),
+                state: "Ready".into(),
+                query_definition: query.into(),
+            });
+        }
+        let source = |engine: &str, index: usize| ExternalSqlNode {
+            id: format!("sales#{index}::sales.orders"),
+            engine: engine.into(),
+            database: "sales".into(),
+            schema: "sales".into(),
+            name: "orders".into(),
+            kind: "TABLE".into(),
+            ddl: String::new(),
+            columns: vec![],
+        };
+        let mut sources = [source("fabric", 1), source("athena", 2)];
+        let storage = ExternalUpstreamNode {
+            id: "src:s3:glue:fixture".into(),
+            stage: "source_system".into(),
+            engine: "s3".into(),
+            label: "Landing".into(),
+            subtitle: String::new(),
+            detail_code: String::new(),
+            description: String::new(),
+            metadata: vec![],
+        };
+        let edge = ExternalUpstreamEdge {
+            from_id: storage.id.clone(),
+            to_id: String::new(),
+            target_db: "sales".into(),
+            target_schema: "sales".into(),
+            target_table: "orders".into(),
+            edge_type: "code_writes_table".into(),
+            label: "S3 location".into(),
+        };
+        for _ in 0..2 {
+            let g = build_e2e_lineage_v2(
+                std::slice::from_ref(&model),
+                None,
+                &HashMap::new(),
+                &[],
+                &sources,
+                &[],
+                std::slice::from_ref(&storage),
+                std::slice::from_ref(&edge),
+                &[],
+                None,
+                None,
+                None,
+            );
+            let targets: Vec<_> = g
+                .edges
+                .iter()
+                .filter(|e| e.from_id == storage.id)
+                .map(|e| e.to_id.as_str())
+                .collect();
+            assert_eq!(targets, ["sql:sales#2::sales.orders"]);
+            for (table, index) in [("CloudOrders", 2), ("LakeOrders", 1)] {
+                let actual: Vec<_> = g
+                    .edges
+                    .iter()
+                    .filter(|e| e.edge_type == "partition_source" && e.to_id == format!("pbi_table:{table}"))
+                    .map(|e| e.from_id.as_str())
+                    .collect();
+                assert_eq!(actual, [format!("sql:sales#{index}::sales.orders")], "{table}");
+            }
+            sources.reverse();
+        }
+
+        // A missing AWS source must not adopt a live table or preview from Fabric.
+        let mut lake = source("fabric", 1);
+        lake.id = "sales:sales.orders".into();
+        let only_lake = build_e2e_lineage(&model, &HashMap::new(), None, &[lake], &[], None, None, None);
+        let missing = only_lake
+            .edges
+            .iter()
+            .find(|e| e.to_id == "pbi_table:CloudOrders")
+            .unwrap();
+        assert!(only_lake
+            .nodes
+            .iter()
+            .any(|n| { n.id == missing.from_id && n.engine == "athena" && n.sql_reference_only }));
+
+        // The same Glue database may exist in two accounts. Don't guess.
+        let mut other = source("fabric", 3);
+        other.database = "other".into();
+        other.id = "other:sales.orders".into();
+        let both = build_e2e_lineage(
+            &model,
+            &HashMap::new(),
+            None,
+            &[source("athena", 1), source("athena", 2), other],
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert!(!both.edges.iter().any(|e| e.edge_type == "sql_inferred"));
+        let ambiguous = both
+            .edges
+            .iter()
+            .find(|e| e.to_id == "pbi_table:CloudOrders")
+            .unwrap();
+        assert!(both
+            .nodes
+            .iter()
+            .any(|n| { n.id == ambiguous.from_id && n.engine == "athena" && n.sql_reference_only }));
+    }
+
+    #[test]
     fn traces_end_to_end_sql_to_tmdl_to_dax_to_pbip_report() {
         let dir = std::env::temp_dir().join(format!("streamline_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6680,6 +7559,42 @@ mod tests {
         assert!(graph.mermaid.contains("flowchart LR"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_database_name_hints_require_unique_candidates_and_never_duplicate_ddl() {
+        let table = |db: &str, schema: &str| ExternalSqlNode {
+            id: format!("{db}:{schema}.orders"),
+            schema: schema.into(),
+            name: "orders".into(),
+            kind: "TABLE".into(),
+            engine: "fabric".into(),
+            database: db.into(),
+            columns: vec![],
+            ddl: String::new(),
+        };
+        let build = |nodes: &[ExternalSqlNode]| {
+            build_e2e_lineage_v2(&[], None, &HashMap::new(), &[], nodes, &[], &[], &[], &[], None, None, None)
+        };
+        let mut nodes = vec![table("bronze", "live"), table("bronze", "archive"), table("silver", "curated")];
+        assert!(!build(&nodes).edges.iter().any(|e| e.edge_type == "sql_inferred"));
+        nodes.swap(0, 1);
+        assert!(!build(&nodes).edges.iter().any(|e| e.edge_type == "sql_inferred"));
+
+        nodes[2] = table("silver", "live");
+        let graph = build(&nodes);
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].from_id, "sql:bronze:live.orders");
+        assert_eq!(graph.edges[0].edge_type, "sql_inferred");
+        assert!(graph.mermaid.contains("-. inferred .->"));
+        assert!(graph.nodes.iter().all(|n| n.downstream_count == 0 && n.upstream_count == 0));
+
+        nodes[2].kind = "VIEW".into();
+        nodes[2].ddl = "CREATE VIEW live.orders AS SELECT * FROM [bronze].[live].[orders]".into();
+        let graph = build(&nodes);
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].edge_type, "sql_lineage");
+        assert!(!graph.warnings.iter().any(|w| w.contains("inferred cross-database")));
     }
 
     #[test]
@@ -7862,6 +8777,584 @@ mod tests {
             deep.nodes.iter().any(|n| n.id == "sql:dw:dbo.t_0"),
             "H11: 18-hop deep chain must reach hop 0 without 14-hop cutoff (got {} nodes)",
             deep.nodes.len()
+        );
+    }
+
+    #[test]
+    fn codex_round2_regressions_h06_h07_h08_h09_h10_m03() {
+        use crate::models::{ModelMeasure, ModelPartition, ModelTable};
+        // H08: CTE column output list `WITH base(net) AS (SELECT amount FROM dbo.sales) SELECT b.net AS revenue FROM base b`
+        let upstream = vec![("sql:dw:dbo.sales", "dbo.sales", vec!["amount".to_string()])];
+        let ddl = "CREATE VIEW dbo.vw_rev AS WITH base(net) AS (SELECT amount FROM dbo.sales) SELECT b.net AS revenue FROM base b";
+        let edges = extract_sql_view_column_lineage(ddl, &upstream, &["revenue".to_string()]);
+        assert!(
+            edges.iter().any(|(src, sc, dc, _)| src == "sql:dw:dbo.sales" && sc == "amount" && dc == "revenue"),
+            "H08: CTE output column list must resolve amount -> revenue, got: {:?}",
+            edges
+        );
+
+        // H09: Untyped `Revenue (AUD)` / `Revenue (USD)` and em-dash names must stay distinct
+        let untyped = vec![
+            "Revenue (AUD)".to_string(),
+            "Revenue (USD)".to_string(),
+            "Net — Gross".to_string(),
+            "Net — Gross (decimal) — Total spread".to_string(),
+        ];
+        let cols = extract_column_names_from_metadata(&untyped);
+        assert!(cols.contains(&"Revenue (AUD)".to_string()), "Lost (AUD): {:?}", cols);
+        assert!(cols.contains(&"Revenue (USD)".to_string()), "Lost (USD): {:?}", cols);
+        assert!(cols.contains(&"Net — Gross".to_string()), "Lost em-dash name: {:?}", cols);
+
+        // H10: Independent M branches reading from Source must NOT merge into a fake chain!
+        let branched_m = r#"
+let
+    Source = Sql.Database("srv", "dw"),
+    A = Table.RenameColumns(Source, {{"raw", "mid"}}),
+    B = Table.RenameColumns(Source, {{"mid", "final"}})
+in
+    B
+"#;
+        let renames = extract_m_column_renames(branched_m);
+        assert_eq!(
+            renames.get("final").map(String::as_str),
+            Some("mid"),
+            "H10: Independent branch B reads from Source so final must map to mid, NOT raw! Got: {:?}",
+            renames
+        );
+
+        // Sequential branch MUST still resolve transitively
+        let seq_m = r#"
+let
+    Source = Sql.Database("srv", "dw"),
+    A = Table.RenameColumns(Source, {{"raw", "mid"}}),
+    B = Table.RenameColumns(A, {{"mid", "final"}})
+in
+    B
+"#;
+        let seq_renames = extract_m_column_renames(seq_m);
+        assert_eq!(seq_renames.get("final").map(String::as_str), Some("raw"));
+
+        // H06: Explicit `dbo.Orders` must NOT match `archive.Orders` when `dbo.Orders` is absent
+        let archive_only = ExternalSqlNode {
+            id: "dw:archive.orders".into(),
+            engine: "sql_server".into(),
+            database: "dw".into(),
+            schema: "archive".into(),
+            name: "Orders".into(),
+            kind: "TABLE".into(),
+            ddl: String::new(),
+            columns: vec!["Amount (decimal)".into()],
+        };
+        let mut model_dbo = ModelSchema::default();
+        model_dbo.database_name = "Sales".into();
+        model_dbo.tables.push(ModelTable {
+            id: "t1".into(),
+            name: "Orders".into(),
+            is_hidden: false,
+            description: String::new(),
+            data_category: String::new(),
+            is_private: false,
+        });
+        model_dbo.partitions.push(ModelPartition {
+            id: "p1".into(),
+            table_name: "Orders".into(),
+            name: "Orders".into(),
+            mode: "import".into(),
+            query_definition: r#"let Source = Sql.Database("srv", "dw"), T = Source{[Schema="dbo",Item="Orders"]}[Data] in T"#.into(),
+            state: "Ready".into(),
+        });
+        let g_dbo = build_e2e_lineage_v2(
+            &[model_dbo],
+            None,
+            &HashMap::new(),
+            &[],
+            &[archive_only],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !g_dbo.edges.iter().any(|e| e.from_id == "sql:dw:archive.orders" && e.to_id == "pbi_table:Sales:Orders"),
+            "H06: Explicit dbo.Orders must NOT bind to archive.Orders"
+        );
+
+        // H07: Duplicate model names across workspaces (`WS1 / Revenue` vs `WS2 / Revenue`) must not collide via bare `Revenue`
+        let mk_ws_model = |full_name: &str| ModelSchema {
+            database_name: full_name.into(),
+            tables: vec![ModelTable {
+                id: "t1".into(),
+                name: "Fact".into(),
+                is_hidden: false,
+                description: String::new(),
+                data_category: String::new(),
+                is_private: false,
+            }],
+            measures: vec![ModelMeasure {
+                id: "m1".into(),
+                table_id: "t1".into(),
+                table_name: "Fact".into(),
+                name: "Sales".into(),
+                expression: "SUM(Fact[A])".into(),
+                format_string: String::new(),
+                display_folder: String::new(),
+                is_hidden: false,
+                description: String::new(),
+            }],
+            ..Default::default()
+        };
+        let ws1 = mk_ws_model("WS1 / Revenue");
+        let ws2 = mk_ws_model("WS2 / Revenue");
+        let bare_rep = ParsedPbipReport {
+            report_name: "Bare Report".into(),
+            model_name: Some("Revenue".into()),
+            pages: vec![],
+            visuals: vec![],
+            report_filter_measures: vec![ReportFieldBinding {
+                entity: "Fact".into(),
+                property: "Sales".into(),
+                role: "Report Filter".into(),
+            }],
+            report_filter_columns: vec![],
+        };
+        let g_dup = build_e2e_lineage_v2(
+            &[ws1, ws2],
+            None,
+            &HashMap::new(),
+            &[bare_rep],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        );
+        let audit_dup = g_dup.unused_audit.expect("audit present");
+        // Neither WS1 nor WS2 should have Sales falsely marked unused/used from an ambiguous bare key
+        assert_eq!(audit_dup.used_measures, 0, "Ambiguous bare model name must not mark either workspace used");
+    }
+
+    #[test]
+    fn h06_explicit_default_schemas_and_db_qualified_table_and_column_paths() {
+        use crate::models::{ModelPartition, ModelTable};
+
+        // Catalog has archive.Orders in `dw`, archive.Orders in `pg`, and dbo.Orders in `dw_a` (with an ID omitting `dw_a:`).
+        let sql_nodes = vec![
+            ExternalSqlNode {
+                id: "dw:archive.orders".into(),
+                engine: "fabric".into(),
+                database: "dw".into(),
+                schema: "archive".into(),
+                name: "Orders".into(),
+                kind: "TABLE".into(),
+                ddl: String::new(),
+                columns: vec!["amount (decimal)".into()],
+            },
+            ExternalSqlNode {
+                id: "pg:archive.orders".into(),
+                engine: "postgres".into(),
+                database: "pg".into(),
+                schema: "archive".into(),
+                name: "Orders".into(),
+                kind: "TABLE".into(),
+                ddl: String::new(),
+                columns: vec!["amount (decimal)".into()],
+            },
+            ExternalSqlNode {
+                id: "dbo.orders".into(),
+                engine: "fabric".into(),
+                database: "dw_a".into(),
+                schema: "dbo".into(),
+                name: "Orders".into(),
+                kind: "TABLE".into(),
+                ddl: String::new(),
+                columns: vec!["amount (decimal)".into()],
+            },
+        ];
+
+        let upstream_nodes = vec![
+            ExternalUpstreamNode {
+                id: "src:fabric_copy:ext_orders".into(),
+                stage: "source_system".into(),
+                label: "ERP Orders".into(),
+                subtitle: "External".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_copy:copy_dbo".into(),
+                stage: "upstream_code".into(),
+                label: "Copy dbo Orders".into(),
+                subtitle: "Copy Job".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_nb:read_dbo".into(),
+                stage: "upstream_code".into(),
+                label: "Read dbo Orders".into(),
+                subtitle: "Notebook".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_copy:copy_public".into(),
+                stage: "upstream_code".into(),
+                label: "Copy public Orders".into(),
+                subtitle: "Copy Job".into(),
+                engine: "postgres".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_nb:read_public".into(),
+                stage: "upstream_code".into(),
+                label: "Read public Orders".into(),
+                subtitle: "Notebook".into(),
+                engine: "postgres".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_nb:read_pg_dbo_only".into(),
+                stage: "upstream_code".into(),
+                label: "Read pg dbo Orders".into(),
+                subtitle: "Notebook".into(),
+                engine: "postgres".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_nb:read_archive_vs_dbo".into(),
+                stage: "upstream_code".into(),
+                label: "Read staging Orders".into(),
+                subtitle: "Notebook".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_copy:copy_other_db".into(),
+                stage: "upstream_code".into(),
+                label: "Copy dw_b dbo Orders".into(),
+                subtitle: "Copy Job".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+            ExternalUpstreamNode {
+                id: "code:fabric_nb:read_other_db_bare".into(),
+                stage: "upstream_code".into(),
+                label: "Read dw_c Orders".into(),
+                subtitle: "Notebook".into(),
+                engine: "fabric".into(),
+                detail_code: String::new(),
+                description: String::new(),
+                metadata: vec![],
+            },
+        ];
+
+        let upstream_edges = vec![
+            // Explicit `dbo` write + read in `dw` (where only `dw:archive.orders` exists)
+            ExternalUpstreamEdge {
+                from_id: "code:fabric_copy:copy_dbo".into(),
+                to_id: String::new(),
+                edge_type: "code_writes_table".into(),
+                label: "writes".into(),
+                target_db: "dw".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+            },
+            ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: "code:fabric_nb:read_dbo".into(),
+                edge_type: "code_reads_table".into(),
+                label: "reads".into(),
+                target_db: "dw".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+            },
+            // Explicit `public` write + read in `pg` (where only `pg:archive.orders` exists)
+            ExternalUpstreamEdge {
+                from_id: "code:fabric_copy:copy_public".into(),
+                to_id: String::new(),
+                edge_type: "code_writes_table".into(),
+                label: "writes".into(),
+                target_db: "pg".into(),
+                target_schema: "public".into(),
+                target_table: "Orders".into(),
+            },
+            ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: "code:fabric_nb:read_public".into(),
+                edge_type: "code_reads_table".into(),
+                label: "reads".into(),
+                target_db: "".into(),
+                target_schema: "".into(),
+                target_table: "pg.public.Orders".into(),
+            },
+            // Standalone READ with explicit `dbo` in `pg` (no write synthesized it; only `pg:archive.orders` & `pg:public.orders` exist)
+            ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: "code:fabric_nb:read_pg_dbo_only".into(),
+                edge_type: "code_reads_table".into(),
+                label: "reads".into(),
+                target_db: "pg".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+            },
+            // Explicit non-default `staging` in `dw_a` must NOT bind to `dw_a`'s `dbo.Orders`
+            ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: "code:fabric_nb:read_archive_vs_dbo".into(),
+                edge_type: "code_reads_table".into(),
+                label: "reads".into(),
+                target_db: "dw_a".into(),
+                target_schema: "staging".into(),
+                target_table: "Orders".into(),
+            },
+            // Explicit database `dw_b` must NOT bind to `dw_a`'s `dbo.Orders` (even though `dw_a`'s ID omits `dw_a:`)
+            ExternalUpstreamEdge {
+                from_id: "code:fabric_copy:copy_other_db".into(),
+                to_id: String::new(),
+                edge_type: "code_writes_table".into(),
+                label: "writes".into(),
+                target_db: "dw_b".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+            },
+            // Explicit database `dw_c` without schema must NOT fall back to `dw_a` / `dw` / `pg`
+            ExternalUpstreamEdge {
+                from_id: String::new(),
+                to_id: "code:fabric_nb:read_other_db_bare".into(),
+                edge_type: "code_reads_table".into(),
+                label: "reads".into(),
+                target_db: "dw_c".into(),
+                target_schema: String::new(),
+                target_table: "Orders".into(),
+            },
+        ];
+
+        // Column-level paths:
+        // 1) Copy job external source -> synthesized `dw.dbo.Orders` (must NOT attach to `dw:archive.orders`)
+        // 2) Dotted qualified `pg.public.Orders` -> `dw_b.dbo.Orders` (must attach to exact DB+schema nodes)
+        // 3) Missing `dw_missing.dbo.Orders` -> `dw_a.dbo.Orders` (must NOT resolve `dw_missing` to `dw_a` or `dw`)
+        // 4) Missing `dw.public.Orders` -> `dw.dbo.Orders` (must NOT resolve `dw.public.Orders` to `dw:archive.orders`)
+        let external_col_edges = vec![
+            ExternalColumnLineageEdge {
+                source_db: String::new(),
+                source_schema: String::new(),
+                source_table: "src:fabric_copy:ext_orders".into(),
+                source_column: "src_amt".into(),
+                target_db: "dw".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+                target_column: "amount".into(),
+                transform: "Fabric Copy".into(),
+            },
+            ExternalColumnLineageEdge {
+                source_db: String::new(),
+                source_schema: String::new(),
+                source_table: "pg.public.Orders".into(),
+                source_column: "pg_amt".into(),
+                target_db: String::new(),
+                target_schema: String::new(),
+                target_table: "dw_b.dbo.Orders".into(),
+                target_column: "dw_b_amt".into(),
+                transform: "runtime".into(),
+            },
+            ExternalColumnLineageEdge {
+                source_db: "dw_missing".into(),
+                source_schema: "dbo".into(),
+                source_table: "Orders".into(),
+                source_column: "ghost_col".into(),
+                target_db: "dw_a".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+                target_column: "amount".into(),
+                transform: "runtime".into(),
+            },
+            ExternalColumnLineageEdge {
+                source_db: "dw".into(),
+                source_schema: "public".into(),
+                source_table: "Orders".into(),
+                source_column: "pub_ghost".into(),
+                target_db: "dw".into(),
+                target_schema: "dbo".into(),
+                target_table: "Orders".into(),
+                target_column: "amount".into(),
+                transform: "runtime".into(),
+            },
+        ];
+
+        // Partition targeting `dw_x.dbo.Orders` must NOT cross-bind to `dw_a`'s `dbo.Orders`
+        let mut model = ModelSchema::default();
+        model.database_name = "Sales".into();
+        model.tables.push(ModelTable {
+            id: "t1".into(),
+            name: "OrdersOtherDb".into(),
+            is_hidden: false,
+            description: String::new(),
+            data_category: String::new(),
+            is_private: false,
+        });
+        model.partitions.push(ModelPartition {
+            id: "p1".into(),
+            table_name: "OrdersOtherDb".into(),
+            name: "OrdersOtherDb".into(),
+            mode: "import".into(),
+            query_definition: r#"let Source = Sql.Database("srv", "dw_x"), T = Source{[Schema="dbo",Item="Orders"]}[Data] in T"#.into(),
+            state: "Ready".into(),
+        });
+
+        let g = build_e2e_lineage_v2(
+            &[model],
+            None,
+            &HashMap::new(),
+            &[],
+            &sql_nodes,
+            &[],
+            &upstream_nodes,
+            &upstream_edges,
+            &external_col_edges,
+            None,
+            None,
+            None,
+        );
+
+        // 1) Explicit `dbo.Orders` write/read in `dw` must target `sql:dw:dbo.orders` and NEVER `sql:dw:archive.orders`
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "code:fabric_copy:copy_dbo" && e.to_id == "sql:dw:dbo.orders"),
+            "Expected explicit dbo.Orders write -> sql:dw:dbo.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "code:fabric_copy:copy_dbo" && e.to_id == "sql:dw:archive.orders"),
+            "Explicit dbo.Orders write must NOT bind to sql:dw:archive.orders"
+        );
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:dw:dbo.orders" && e.to_id == "code:fabric_nb:read_dbo"),
+            "Expected explicit dbo.Orders read from sql:dw:dbo.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "sql:dw:archive.orders" && e.to_id == "code:fabric_nb:read_dbo"),
+            "Explicit dbo.Orders read must NOT bind to sql:dw:archive.orders"
+        );
+
+        // 2) Explicit `public.Orders` write/read in `pg` must target `sql:pg:public.orders` and NEVER `sql:pg:archive.orders`
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "code:fabric_copy:copy_public" && e.to_id == "sql:pg:public.orders"),
+            "Expected explicit public.Orders write -> sql:pg:public.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:pg:public.orders" && e.to_id == "code:fabric_nb:read_public"),
+            "Expected dotted pg.public.Orders read from sql:pg:public.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| {
+                e.edge_type != "sql_inferred"
+                    && (e.to_id == "sql:pg:archive.orders" || e.from_id == "sql:pg:archive.orders")
+            }),
+            "Explicit public.Orders / dbo.Orders edges must NOT touch sql:pg:archive.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:pg:dbo.orders" && e.to_id == "code:fabric_nb:read_pg_dbo_only"),
+            "Expected standalone explicit dbo.Orders read in pg -> sql:pg:dbo.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "sql:pg:public.orders" && e.to_id == "code:fabric_nb:read_pg_dbo_only"),
+            "Explicit pg.dbo.Orders read must NOT bind to sql:pg:public.orders"
+        );
+
+        // 3) Explicit `staging` in `dw_a` must NOT bind to `dw_a`'s `dbo.Orders`
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:dw_a:staging.orders" && e.to_id == "code:fabric_nb:read_archive_vs_dbo"),
+            "Expected explicit staging.Orders read from sql:dw_a:staging.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "sql:dbo.orders" && e.to_id == "code:fabric_nb:read_archive_vs_dbo"),
+            "Explicit staging.Orders must NOT bind to dw_a's dbo.Orders"
+        );
+
+        // 4) Explicit database boundaries (`dw_b`, `dw_c`, `dw_x`) must NOT cross-bind to `dw_a`
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "code:fabric_copy:copy_other_db" && e.to_id == "sql:dw_b:dbo.orders"),
+            "Expected dw_b.dbo.Orders write -> sql:dw_b:dbo.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "code:fabric_copy:copy_other_db" && e.to_id == "sql:dbo.orders"),
+            "Explicit dw_b.dbo.Orders must NOT cross-bind to dw_a's sql:dbo.orders"
+        );
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:dw_c:orders" && e.to_id == "code:fabric_nb:read_other_db_bare"),
+            "Expected dw_c.Orders read from sql:dw_c:orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            g.edges.iter().any(|e| e.from_id == "sql:dw_x:dbo.orders" && e.to_id == "pbi_table:OrdersOtherDb"),
+            "Expected partition dw_x.dbo.Orders -> sql:dw_x:dbo.orders, got: {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.from_id == "sql:dbo.orders" && e.to_id == "pbi_table:OrdersOtherDb"),
+            "Partition dw_x.dbo.Orders must NOT cross-bind to dw_a's sql:dbo.orders"
+        );
+
+        // 5) Column-level paths respect explicit default schemas (`dbo`, `public`) and database boundaries
+        assert!(
+            g.column_lineage.iter().any(|c| {
+                c.from_node_id == "src:fabric_copy:ext_orders"
+                    && c.from_column == "src_amt"
+                    && c.to_node_id == "sql:dw:dbo.orders"
+                    && c.to_column == "amount"
+            }),
+            "Expected Copy Job column edge -> sql:dw:dbo.orders, got: {:?}",
+            g.column_lineage
+        );
+        assert!(
+            g.column_lineage.iter().any(|c| {
+                c.from_node_id == "sql:pg:public.orders"
+                    && c.from_column == "pg_amt"
+                    && c.to_node_id == "sql:dw_b:dbo.orders"
+                    && c.to_column == "dw_b_amt"
+            }),
+            "Expected dotted pg.public.Orders -> dw_b.dbo.Orders column edge, got: {:?}",
+            g.column_lineage
+        );
+        assert!(
+            !g.column_lineage.iter().any(|c| {
+                c.from_node_id == "sql:dw:archive.orders"
+                    || c.to_node_id == "sql:dw:archive.orders"
+                    || c.from_node_id == "sql:pg:archive.orders"
+                    || c.to_node_id == "sql:pg:archive.orders"
+                    || c.from_column == "ghost_col"
+                    || c.from_column == "pub_ghost"
+            }),
+            "Column lineage must NOT cross-bind to archive.orders or wrong database, got: {:?}",
+            g.column_lineage
         );
     }
 }

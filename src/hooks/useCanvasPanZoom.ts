@@ -205,3 +205,40 @@ export function useCanvasPanZoom({
     consumeDidDrag,
   };
 }
+
+/** Measure the scroll container in diagram coordinates, including modal and splitter resizes. */
+export function useCanvasViewport(
+  canvasRef: React.RefObject<HTMLDivElement | null>,
+  zoom: number,
+  enabled: boolean
+) {
+  const [viewport, setViewport] = useState({ left: 0, top: 0, width: 1400, height: 800 });
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!enabled || !el) return;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const scale = Math.max(0.01, zoom);
+      setViewport({
+        left: el.scrollLeft / scale,
+        top: el.scrollTop / scale,
+        width: el.clientWidth / scale,
+        height: el.clientHeight / scale,
+      });
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(el);
+    el.addEventListener("scroll", schedule, { passive: true });
+    measure();
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+      el.removeEventListener("scroll", schedule);
+    };
+  }, [canvasRef, zoom, enabled]);
+  return viewport;
+}

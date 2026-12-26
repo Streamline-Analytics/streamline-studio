@@ -727,40 +727,22 @@ impl DaxEngine {
         let schema = Self::load_schema_with_ids(endpoint, workspace_id, catalog, dataset_id, token)
             .await?;
         let preview = authoring::preview_xmla_measure_edit(&schema, spec)?;
-        if let Some(exp) = spec.expected_revision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if exp != preview.base_revision {
-                return Err(
-                    "Revision conflict: the live semantic model measure changed after your preview. Click Preview again to review the latest diff before deploying."
-                        .to_string(),
-                );
-            }
-        }
+        authoring::verify_expected_revision_required(
+            spec.expected_revision.as_deref(),
+            &preview.base_revision,
+            &preview.target_location,
+        )?;
+        let expected_measure = authoring::compute_expected_measure(&schema, spec);
         let mut client = xmla_http::XmlaHttpClient::connect(endpoint, catalog, token).await?;
         let res = client.execute_tmsl_json(&preview.tmsl_payload).await;
         client.end_session().await;
         res?;
-        let target_name = spec
-            .new_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(spec.measure_name.trim())
-            .to_string();
-        // H03: Post-deploy verification confirming the deployed measure is present on the live XMLA model
+        let target_name = expected_measure.name.clone();
+        // H03: Post-deploy verification confirming full deployed measure expression, description,
+        // display folder, format string, and visibility match on the live XMLA model.
         let post_schema =
             Self::load_schema_with_ids(endpoint, workspace_id, catalog, dataset_id, token).await?;
-        let verified = post_schema.measures.iter().any(|m| {
-            m.table_name.eq_ignore_ascii_case(spec.table_name.trim())
-                && m.name.eq_ignore_ascii_case(&target_name)
-        });
-        if !verified {
-            return Err(format!(
-                "TMSL createOrReplace succeeded without error, but post-deploy verification could not find '{}'[{}] on '{}'.",
-                spec.table_name.trim(),
-                target_name,
-                catalog
-            ));
-        }
+        authoring::verify_xmla_post_deploy(&post_schema, &expected_measure, catalog)?;
         let new_errors = preview
             .bpa_new_findings
             .iter()

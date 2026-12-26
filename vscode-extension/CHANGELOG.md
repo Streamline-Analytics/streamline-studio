@@ -2,6 +2,31 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 1.2.0
+
+### Fabric and Power BI
+
+- Expand Fabric semantic models to browse their tables and measures. Right-click for the same model commands available through a Power BI connection. The extension binds each model to the workspace and item IDs returned by Fabric.
+- Browse Copy Jobs, data pipelines, notebooks, reports, ML items and other workspace objects in typed folders. Matching storage items and SQL endpoints share one database row. Ambiguous matches stay separate.
+- Keep Power BI models visible when Fabric discovery fails. Reconnect explicitly or choose a workspace when several have the same database names.
+- See when an explorer filter hides every object and clear it from the empty result.
+
+### Lineage and editing
+
+- Combine Microsoft Fabric with Amazon Athena and select Glue databases in the editor picker. Retry failed discovery or choose the saved database explicitly.
+- Trace Copy Jobs by item ID. Review coverage, distinguish unresolved references from catalog objects and follow dependencies across database-specific swimlanes.
+- Keep large diagrams and long inspectors scrollable. Preview SQL against its original catalog. Cancel one trace without affecting another.
+- Use the bundled CLI and MCP server with shared discovery, read-only checks, scoped credentials and clearer errors.
+
+## 1.1.0
+
+- Added runtime lineage, automatic SQL source matching for model traces and column-level highlighting.
+- Added connection ordering, local timestamps and sign-in retry for expired sessions.
+
+## 1.0.1
+
+- Fixed read-only SQL classification for scalar `REPLACE()` expressions.
+
 ## 1.0.0
 
 > **Note (Active WIP):** Full **Upstream Notebooks / Pipelines / Procs → Source Systems** static parsing and **Live Service Report** lineage in `v1.0.0` are an active **Work in Progress (WIP)**. Static code parsing covers common real-world Fabric, Databricks, Snowflake, dbt, Glue, and Tier 2 patterns today; runtime catalog lineage (Databricks Unity Catalog `system.access.table_lineage`, Snowflake `ACCESS_HISTORY`, dbt `manifest.json`, BigQuery Dataplex, and Fabric OpenLineage / Delta logs) is planned for `v1.1.0` to close dynamic-code edge cases. Feedback and issue reports are very welcome!

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -17,41 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify release tag & manifest version parity
-        env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_REF: ${{ github.ref }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, sys
-
-          def read_cargo_ver(path):
-              txt = open(path, encoding="utf-8").read()
-              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.M)
-              assert m, f"Missing version in {path}"
-              return m.group(1)
-
-          versions = {
-              "package.json": json.load(open("package.json", encoding="utf-8"))["version"],
-              "vscode-extension/package.json": json.load(open("vscode-extension/package.json", encoding="utf-8"))["version"],
-              "src-tauri/tauri.conf.json": json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"],
-              "src-tauri/Cargo.toml": read_cargo_ver("src-tauri/Cargo.toml"),
-              "crates/streamline-core/Cargo.toml": read_cargo_ver("crates/streamline-core/Cargo.toml"),
-              "crates/streamline-dax/Cargo.toml": read_cargo_ver("crates/streamline-dax/Cargo.toml"),
-              "crates/streamline-cli/Cargo.toml": read_cargo_ver("crates/streamline-cli/Cargo.toml"),
-          }
-          unique = set(versions.values())
-          if len(unique) != 1:
-              print("Version parity mismatch across manifests:", versions, file=sys.stderr)
-              sys.exit(1)
-          ver = next(iter(unique))
-          ref = os.environ.get("GITHUB_REF", "")
-          tag = os.environ.get("GITHUB_REF_NAME", "")
-          if ref.startswith("refs/tags/v") and tag != f"v{ver}":
-              print(f"Release tag '{tag}' does not match manifest version 'v{ver}'", file=sys.stderr)
-              sys.exit(1)
-          print(f"Verified version parity across all 7 manifests: v{ver}")
-          PY
+      - name: Verify release tag, manifests, lockfiles and changelogs
+        run: python3 scripts/verify_release.py
 
   build-macos:
     needs: [verify-version-parity]
@@ -70,19 +37,19 @@ jobs:
           workspaces: . -> target
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci && npm test
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Universal macOS .app & .dmg (Apple Silicon + Intel)
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
         run: |
           if [ -z "$APPLE_CERTIFICATE" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
@@ -91,51 +58,33 @@ jobs:
 
       - name: Build macOS CLI/MCP binaries & VS Code Extensions (arm64 + x64)
         run: |
-          cargo build --release -p streamline-cli --target aarch64-apple-darwin
-          cargo build --release -p streamline-cli --target x86_64-apple-darwin
+          cargo build --release --locked -p streamline-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p streamline-cli --target x86_64-apple-darwin
           tar -czf streamline-cli-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release streamline
           tar -czf streamline-cli-macos-x64.tar.gz -C target/x86_64-apple-darwin/release streamline
           cd vscode-extension
-          npm install && npm run build
+          npm ci && npm test
           mkdir -p bin
           cp ../target/aarch64-apple-darwin/release/streamline bin/streamline
           chmod +x bin/streamline
-          npx -y @vscode/vsce package --no-dependencies --target darwin-arm64 -o ../streamline-studio-darwin-arm64.vsix
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target darwin-arm64 -o ../streamline-studio-darwin-arm64.vsix
           cp ../target/x86_64-apple-darwin/release/streamline bin/streamline
           chmod +x bin/streamline
-          npx -y @vscode/vsce package --no-dependencies --target darwin-x64 -o ../streamline-studio-darwin-x64.vsix
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target darwin-x64 -o ../streamline-studio-darwin-x64.vsix
 
-      - name: Upload macOS DMG, CLI & VSIX to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Stage macos packages for verification
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          files: |
+          name: release-macos
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+          path: |
             target/universal-apple-darwin/release/bundle/dmg/*.dmg
             streamline-cli-macos-arm64.tar.gz
             streamline-cli-macos-x64.tar.gz
             streamline-studio-darwin-arm64.vsix
             streamline-studio-darwin-x64.vsix
-
-      - name: Publish macOS VSIX to VS Code Marketplace & Open VSX
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
-        run: |
-          if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-arm64.vsix -p "$VSCE_PAT"
-            npx -y @vscode/vsce publish --packagePath streamline-studio-darwin-x64.vsix -p "$VSCE_PAT"
-          else
-            echo "::notice::VSCE_PAT not configured; skipped VS Code Marketplace publish for macOS."
-          fi
-          if [ -n "$OVSX_PAT" ]; then
-            npx -y ovsx create-namespace streamline-analytics -p "$OVSX_PAT" || true
-            npx -y ovsx publish streamline-studio-darwin-arm64.vsix -p "$OVSX_PAT"
-            npx -y ovsx publish streamline-studio-darwin-x64.vsix -p "$OVSX_PAT"
-          else
-            echo "::notice::OVSX_PAT not configured; skipped Open VSX publish for macOS."
-          fi
 
   build-windows:
     needs: [verify-version-parity]
@@ -152,18 +101,18 @@ jobs:
           workspaces: . -> target
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci && npm test
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Windows x64 MSI, NSIS Installer & CLI/MCP
         run: |
           npx tauri build --bundles msi,nsis
-          cargo build --release -p streamline-cli
+          cargo build --release --locked -p streamline-cli
 
       - name: Sign Windows x64 Binaries (Azure Artifact Signing)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -180,7 +129,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: Sign Windows x64 Installers (Azure Artifact Signing)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -211,38 +160,23 @@ jobs:
         shell: pwsh
         run: |
           cd vscode-extension
-          npm install
-          npm run build
+          npm ci && npm test
           New-Item -ItemType Directory -Force -Path bin | Out-Null
           Copy-Item "../target/release/streamline.exe" "bin/streamline.exe"
-          npx -y @vscode/vsce package --no-dependencies --target win32-x64 -o "../streamline-studio-win32-x64.vsix"
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target win32-x64 -o "../streamline-studio-win32-x64.vsix"
 
-      - name: Upload Windows x64 Installers, Portable ZIP & VSIX to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Stage windows packages for verification
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          files: |
+          name: release-windows
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+          path: |
             target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
             Streamline-Studio-windows-x64-portable.zip
             streamline-studio-win32-x64.vsix
-
-      - name: Publish Windows x64 VSIX to VS Code Marketplace & Open VSX
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
-        run: |
-          if ($env:VSCE_PAT) {
-            npx -y @vscode/vsce publish --packagePath streamline-studio-win32-x64.vsix -p $env:VSCE_PAT
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if ($env:OVSX_PAT) {
-            npx -y ovsx publish streamline-studio-win32-x64.vsix -p $env:OVSX_PAT
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
 
   build-windows-arm64:
     needs: [verify-version-parity]
@@ -261,18 +195,18 @@ jobs:
           workspaces: . -> target
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci && npm test
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Windows ARM64 NSIS Installer & CLI/MCP
         run: |
           npx tauri build --target aarch64-pc-windows-msvc --bundles nsis
-          cargo build --release -p streamline-cli --target aarch64-pc-windows-msvc
+          cargo build --release --locked -p streamline-cli --target aarch64-pc-windows-msvc
 
       - name: Sign Windows ARM64 Binaries (Azure Artifact Signing)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -289,7 +223,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: Sign Windows ARM64 Installer (Azure Artifact Signing)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -320,37 +254,22 @@ jobs:
         shell: pwsh
         run: |
           cd vscode-extension
-          npm install
-          npm run build
+          npm ci && npm test
           New-Item -ItemType Directory -Force -Path bin | Out-Null
           Copy-Item "../target/aarch64-pc-windows-msvc/release/streamline.exe" "bin/streamline.exe"
-          npx -y @vscode/vsce package --no-dependencies --target win32-arm64 -o "../streamline-studio-win32-arm64.vsix"
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target win32-arm64 -o "../streamline-studio-win32-arm64.vsix"
 
-      - name: Upload Windows ARM64 Installer, Portable ZIP & VSIX to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Stage windows-arm64 packages for verification
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          files: |
+          name: release-windows-arm64
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+          path: |
             target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe
             Streamline-Studio-windows-arm64-portable.zip
             streamline-studio-win32-arm64.vsix
-
-      - name: Publish Windows ARM64 VSIX to VS Code Marketplace & Open VSX
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
-        run: |
-          if ($env:VSCE_PAT) {
-            npx -y @vscode/vsce publish --packagePath streamline-studio-win32-arm64.vsix -p $env:VSCE_PAT
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if ($env:OVSX_PAT) {
-            npx -y ovsx publish streamline-studio-win32-arm64.vsix -p $env:OVSX_PAT
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
 
   build-linux:
     needs: [verify-version-parity]
@@ -376,27 +295,27 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci && npm test
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Linux x64 .deb, .AppImage, CLI/MCP & VSIX
         run: |
           npx tauri build --bundles deb,appimage
-          cargo build --release -p streamline-cli
+          cargo build --release --locked -p streamline-cli
           tar -czf streamline-cli-linux-x64.tar.gz -C target/release streamline
           cd vscode-extension
-          npm install && npm run build
+          npm ci && npm test
           mkdir -p bin
           cp ../target/release/streamline bin/streamline
           chmod +x bin/streamline
-          npx -y @vscode/vsce package --no-dependencies --target linux-x64 -o ../streamline-studio-linux-x64.vsix
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target linux-x64 -o ../streamline-studio-linux-x64.vsix
 
       - name: Generate SHA-256 Checksums & Optional GPG Signatures (Linux x64)
         env:
-          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
-          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+          LINUX_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.LINUX_GPG_PRIVATE_KEY || '' }}
+          LINUX_GPG_PASSPHRASE: ${{ github.event_name == 'push' && secrets.LINUX_GPG_PASSPHRASE || '' }}
         run: |
           rm -rf linux-x64-dist && mkdir -p linux-x64-dist
           for src in target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage streamline-cli-linux-x64.tar.gz streamline-studio-linux-x64.vsix; do
@@ -404,7 +323,7 @@ jobs:
             base=$(basename "$src" | tr ' ' '.')
             cp "$src" "linux-x64-dist/$base"
           done
-          (cd linux-x64-dist && sha256sum * > ../SHA256SUMS-linux-x64.txt)
+          (cd linux-x64-dist && sha256sum -- * > ../SHA256SUMS-linux-x64.txt)
           if [ -n "$LINUX_GPG_PRIVATE_KEY" ]; then
             echo "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$LINUX_GPG_PASSPHRASE" --import
             for f in linux-x64-dist/* SHA256SUMS-linux-x64.txt; do
@@ -413,7 +332,7 @@ jobs:
           fi
 
       - name: Sign & Attest Linux x64 Release Artifacts (Sigstore / SLSA Provenance)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -423,29 +342,17 @@ jobs:
             linux-x64-dist/*.vsix
             SHA256SUMS-linux-x64.txt
 
-      - name: Upload Linux x64 Packages, CLI, VSIX & Checksums to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Stage linux packages for verification
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          fail_on_unmatched_files: false
-          files: |
+          name: release-linux
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+          path: |
             linux-x64-dist/*
             SHA256SUMS-linux-x64.txt
             SHA256SUMS-linux-x64.txt.asc
-
-      - name: Publish Linux x64 VSIX to VS Code Marketplace & Open VSX
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
-        run: |
-          if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-x64.vsix -p "$VSCE_PAT"
-          fi
-          if [ -n "$OVSX_PAT" ]; then
-            npx -y ovsx publish streamline-studio-linux-x64.vsix -p "$OVSX_PAT"
-          fi
 
   build-linux-arm64:
     needs: [verify-version-parity]
@@ -471,27 +378,27 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci && npm test
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Linux ARM64 .deb, CLI/MCP & VSIX
         run: |
           npx tauri build --bundles deb
-          cargo build --release -p streamline-cli
+          cargo build --release --locked -p streamline-cli
           tar -czf streamline-cli-linux-arm64.tar.gz -C target/release streamline
           cd vscode-extension
-          npm install && npm run build
+          npm ci && npm test
           mkdir -p bin
           cp ../target/release/streamline bin/streamline
           chmod +x bin/streamline
-          npx -y @vscode/vsce package --no-dependencies --target linux-arm64 -o ../streamline-studio-linux-arm64.vsix
+          npx -y @vscode/vsce@4.1.1 package --no-dependencies --target linux-arm64 -o ../streamline-studio-linux-arm64.vsix
 
       - name: Generate SHA-256 Checksums & Optional GPG Signatures (Linux ARM64)
         env:
-          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
-          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+          LINUX_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.LINUX_GPG_PRIVATE_KEY || '' }}
+          LINUX_GPG_PASSPHRASE: ${{ github.event_name == 'push' && secrets.LINUX_GPG_PASSPHRASE || '' }}
         run: |
           rm -rf linux-arm64-dist && mkdir -p linux-arm64-dist
           for src in target/release/bundle/deb/*.deb streamline-cli-linux-arm64.tar.gz streamline-studio-linux-arm64.vsix; do
@@ -499,7 +406,7 @@ jobs:
             base=$(basename "$src" | tr ' ' '.')
             cp "$src" "linux-arm64-dist/$base"
           done
-          (cd linux-arm64-dist && sha256sum * > ../SHA256SUMS-linux-arm64.txt)
+          (cd linux-arm64-dist && sha256sum -- * > ../SHA256SUMS-linux-arm64.txt)
           if [ -n "$LINUX_GPG_PRIVATE_KEY" ]; then
             echo "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$LINUX_GPG_PASSPHRASE" --import
             for f in linux-arm64-dist/* SHA256SUMS-linux-arm64.txt; do
@@ -508,7 +415,7 @@ jobs:
           fi
 
       - name: Sign & Attest Linux ARM64 Release Artifacts (Sigstore / SLSA Provenance)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -517,41 +424,86 @@ jobs:
             linux-arm64-dist/*.vsix
             SHA256SUMS-linux-arm64.txt
 
-      - name: Upload Linux ARM64 Package, CLI, VSIX & Checksums to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Stage linux-arm64 packages for verification
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          fail_on_unmatched_files: false
-          files: |
+          name: release-linux-arm64
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+          path: |
             linux-arm64-dist/*
             SHA256SUMS-linux-arm64.txt
             SHA256SUMS-linux-arm64.txt.asc
 
-      - name: Publish Linux ARM64 VSIX to VS Code Marketplace & Open VSX
-        if: startsWith(github.ref, 'refs/tags/v')
+  # Manual runs build the complete release for testing without publishing.
+  verify-and-release:
+    needs: [build-macos, build-windows, build-windows-arm64, build-linux, build-linux-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: incoming
+      - name: Verify all packages, native targets, checksums and extension parity
+        run: python3 scripts/verify_release.py --packages incoming
+      - name: Publish the complete GitHub release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Streamline Studio ${{ github.ref_name }}
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: release-dist/*
+
+  publish-extensions:
+    needs: [verify-and-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [marketplace, open-vsx]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Retrieve the six verified VSIX packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.vsix'
+          test "$(find . -maxdepth 1 -name '*.vsix' | wc -l)" -eq 6
+      - name: Publish to Visual Studio Marketplace
+        if: matrix.registry == 'marketplace'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+        run: |
+          test -n "$VSCE_PAT" || { echo "::error::Missing VSCE_PAT"; exit 1; }
+          npx -y @vscode/vsce@4.1.1 publish --skip-duplicate --packagePath ./*.vsix -p "$VSCE_PAT"
+      - name: Publish to Open VSX
+        if: matrix.registry == 'open-vsx'
+        env:
           OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
-          if [ -n "$VSCE_PAT" ]; then
-            npx -y @vscode/vsce publish --packagePath streamline-studio-linux-arm64.vsix -p "$VSCE_PAT"
-          fi
-          if [ -n "$OVSX_PAT" ]; then
-            npx -y ovsx publish streamline-studio-linux-arm64.vsix -p "$OVSX_PAT"
-          fi
+          test -n "$OVSX_PAT" || { echo "::error::Missing OVSX_PAT"; exit 1; }
+          npx -y ovsx@1.5.0 publish --skip-duplicate --packagePath ./*.vsix -p "$OVSX_PAT"
 
   update-homebrew:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-linux, build-linux-arm64]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-and-release]
     runs-on: ubuntu-latest
     steps:
       - name: Update Streamline-Analytics/homebrew-tap Cask & Formula
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN_ORG }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN_ORG }}
           TAG: ${{ github.ref_name }}
         run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
             echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
             exit 0
           fi
@@ -559,7 +511,7 @@ jobs:
           BASE="https://github.com/Streamline-Analytics/streamline-studio/releases/download/${TAG}"
 
           get_sha() {
-            curl -fsSL "${BASE}/$1" | sha256sum | awk '{print $1}'
+            curl --retry 4 -fsSL "${BASE}/$1" | sha256sum | awk '{print $1}'
           }
 
           DMG_SHA=$(get_sha "Streamline.Studio_${VER}_universal.dmg")
@@ -568,7 +520,8 @@ jobs:
           LIN_ARM_SHA=$(get_sha "streamline-cli-linux-arm64.tar.gz")
           LIN_X64_SHA=$(get_sha "streamline-cli-linux-x64.tar.gz")
 
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Streamline-Analytics/homebrew-tap.git" tap
+          gh auth setup-git
+          git clone "https://github.com/Streamline-Analytics/homebrew-tap.git" tap
           cd tap
           mkdir -p Casks Formula
 

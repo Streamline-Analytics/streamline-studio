@@ -1,6 +1,6 @@
 pub use streamline_core::*;
 
-use std::collections::HashMap;
+use streamline_core::tab_jobs::TabJobs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use streamline_core::models::{
@@ -11,7 +11,6 @@ use streamline_core::models::{
 #[cfg(target_os = "macos")]
 use tauri::{Emitter, Manager};
 use tauri::State;
-use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct LaunchArgs {
@@ -21,11 +20,11 @@ struct LaunchArgs {
 }
 
 struct AppState {
-    active_queries: Mutex<HashMap<String, (u64, AbortHandle)>>,
+    active_queries: TabJobs,
     next_run_id: AtomicU64,
     all_queries_cancel: Mutex<Option<Arc<AtomicBool>>>,
     load_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    e2e_trace_cancel: Mutex<Option<(u64, AbortHandle)>>,
+    active_traces: TabJobs,
     launch_args: Mutex<LaunchArgs>,
 }
 
@@ -82,13 +81,13 @@ fn parse_launch_args() -> LaunchArgs {
 }
 
 #[tauri::command]
-fn get_connections() -> Vec<ConnectionProfile> {
-    store::load_connections()
+fn get_connections() -> Result<Vec<ConnectionProfile>, String> {
+    store::try_load_connection_metadata()
 }
 
 #[tauri::command]
-fn save_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, String> {
-    store::upsert_connection(profile)
+fn save_connection(profile: ConnectionProfile, clear_secrets: Option<bool>) -> Result<Vec<ConnectionProfile>, String> {
+    store::upsert_connection_with_options(profile, clear_secrets.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -98,11 +97,13 @@ fn delete_connection(id: String) -> Result<Vec<ConnectionProfile>, String> {
 
 #[tauri::command]
 async fn test_connection(profile: ConnectionProfile) -> Result<String, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::test_connection(&profile).await
 }
 
 #[tauri::command]
 async fn list_databases(profile: ConnectionProfile) -> Result<Vec<String>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::list_databases(&profile).await
 }
 
@@ -111,6 +112,7 @@ async fn list_objects(
     profile: ConnectionProfile,
     database: String,
 ) -> Result<Vec<ObjectItem>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::list_objects(&profile, &database).await
 }
 
@@ -118,8 +120,29 @@ async fn list_objects(
 async fn list_fabric_workspace_items(
     profile: ConnectionProfile,
     databases: Vec<String>,
-) -> Result<Vec<ObjectItem>, String> {
-    Ok(dispatcher::list_fabric_workspace_items(&profile, &databases).await)
+) -> Result<Vec<streamline_core::fabric::WorkspaceObject>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
+    dispatcher::list_fabric_workspace_items(&profile, &databases).await
+}
+
+#[tauri::command]
+async fn list_explorer_workspace_items(
+    profile: ConnectionProfile,
+    databases: Vec<String>,
+    connect_fabric: Option<bool>,
+) -> Result<streamline_core::fabric::ExplorerInventory, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
+    streamline_core::fabric::explorer_workspace_items(
+        &profile, &databases, connect_fabric.unwrap_or(false),
+    ).await
+}
+
+#[tauri::command]
+async fn list_fabric_workspace_choices(
+    profile: ConnectionProfile,
+) -> Result<Vec<streamline_dax::rest_fallback::FabricWorkspaceInfo>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
+    streamline_core::fabric::workspace_choices(&profile).await
 }
 
 #[tauri::command]
@@ -129,6 +152,7 @@ async fn list_columns(
     schema: String,
     table: String,
 ) -> Result<Vec<ColumnItem>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::list_columns(&profile, &database, &schema, &table).await
 }
 
@@ -139,8 +163,10 @@ async fn script_object(
     schema: String,
     name: String,
     kind: String,
+    item_id: Option<String>,
 ) -> Result<String, String> {
-    dispatcher::script_object(&profile, &database, &schema, &name, &kind).await
+    let profile = store::resolve_profile_for_use(profile)?;
+    dispatcher::script_object_by_id(&profile, &database, &schema, &name, &kind, item_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -154,6 +180,7 @@ async fn execute_query(
     estimated_plan: Option<bool>,
     actual_plan: Option<bool>,
 ) -> Result<QueryResultPayload, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     let limit = max_rows.unwrap_or(50_000).clamp(1, 200_000);
     let est_plan = estimated_plan.unwrap_or(false);
     let act_plan = actual_plan.unwrap_or(false);
@@ -164,20 +191,9 @@ async fn execute_query(
             .await
     });
 
-    {
-        let mut map = state.active_queries.lock().map_err(|e| e.to_string())?;
-        if let Some((_, prev)) = map.insert(tab_id.clone(), (my_run_id, handle.abort_handle())) {
-            prev.abort();
-        }
-    }
-
+    state.active_queries.start(&tab_id, my_run_id, handle.abort_handle());
     let result = handle.await;
-
-    if let Ok(mut map) = state.active_queries.lock() {
-        if map.get(&tab_id).map(|(id, _)| *id) == Some(my_run_id) {
-            map.remove(&tab_id);
-        }
-    }
+    state.active_queries.finish(&tab_id, my_run_id);
 
     match result {
         Ok(res) => res,
@@ -188,13 +204,7 @@ async fn execute_query(
 
 #[tauri::command]
 fn cancel_query(state: State<'_, AppState>, tab_id: String) -> bool {
-    if let Ok(mut map) = state.active_queries.lock() {
-        if let Some((_, handle)) = map.remove(&tab_id) {
-            handle.abort();
-            return true;
-        }
-    }
-    false
+    state.active_queries.cancel(&tab_id)
 }
 
 #[tauri::command]
@@ -222,7 +232,7 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
         &profile.tenant_id,
         &profile.username,
         tag,
-    );
+    )?;
     if matches!(profile.engine, EngineKind::PowerBi | EngineKind::Fabric) {
         entra_sso::clear_tokens_and_keychain_for_group(
             &profile.id,
@@ -230,7 +240,7 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
             &profile.tenant_id,
             &profile.username,
             entra_sso::TAG_FABRIC,
-        );
+        )?;
         streamline_core::powerbi::clear_powerbi_az_token_cache();
         streamline_core::powerbi::clear_schema_cache();
         streamline_core::powerbi::clear_live_report_cache();
@@ -251,6 +261,7 @@ async fn entra_sso_login(profile: ConnectionProfile) -> Result<String, String> {
 
 #[tauri::command]
 async fn google_sso_login(profile: ConnectionProfile) -> Result<String, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     let conn_id = profile.id.clone();
     let cid = profile.google_client_id.clone();
     let csec = profile.google_client_secret.clone();
@@ -428,6 +439,7 @@ async fn list_activity(
     profile: ConnectionProfile,
     database: Option<String>,
 ) -> Result<Vec<ActiveSessionItem>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::list_activity(&profile, database.as_deref()).await
 }
 
@@ -437,6 +449,7 @@ async fn kill_session(
     database: Option<String>,
     session_id: String,
 ) -> Result<String, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::kill_session(&profile, database.as_deref(), &session_id).await
 }
 
@@ -504,14 +517,14 @@ fn write_sql_file(path: String, content: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_ai_config() -> ai::AiConfig {
+fn get_ai_config() -> Result<ai::AiConfig, String> {
     ai::load_config()
 }
 
 #[tauri::command]
 fn save_ai_config(config: ai::AiConfig) -> Result<ai::AiConfig, String> {
     ai::save_config(&config)?;
-    Ok(ai::load_config())
+    ai::load_config()
 }
 
 #[tauri::command]
@@ -521,7 +534,7 @@ async fn test_ai_connection(config: ai::AiConfig) -> Result<String, String> {
 
 #[tauri::command]
 async fn ai_generate_sql(req: ai::AiSqlRequest) -> Result<ai::AiSqlResponse, String> {
-    let cfg = ai::load_config();
+    let cfg = ai::load_config()?;
     ai::generate_sql(&cfg, &req).await
 }
 
@@ -538,12 +551,16 @@ async fn profile_table(
     table: String,
     sample_limit: Option<usize>,
 ) -> Result<TableProfileReport, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     power_tools::profile_table(&profile, &database, &schema, &table, sample_limit.unwrap_or(5000))
         .await
 }
 
 #[tauri::command]
 async fn compare_tables(req: DiffRequest) -> Result<DiffReport, String> {
+    let mut req = req;
+    req.source.profile = store::resolve_profile_for_use(req.source.profile)?;
+    req.target.profile = store::resolve_profile_for_use(req.target.profile)?;
     power_tools::compare_tables(&req).await
 }
 
@@ -555,6 +572,7 @@ async fn build_er_lineage(
     focus_object: Option<String>,
     schema_filter: Option<String>,
 ) -> Result<ErGraph, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     power_tools::build_er_lineage_scoped(
         &profile,
         &database,
@@ -567,6 +585,10 @@ async fn build_er_lineage(
 
 #[tauri::command]
 async fn run_federated_query(req: FederationRequest) -> Result<QueryResultPayload, String> {
+    let mut req = req;
+    for source in &mut req.sources {
+        source.profile = store::resolve_profile_for_use(std::mem::take(&mut source.profile))?;
+    }
     power_tools::run_federated_query(&req).await
 }
 
@@ -609,6 +631,7 @@ async fn run_import(
     columns: Vec<ImportColumnSpec>,
     create_table: bool,
 ) -> Result<usize, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if !matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
         return Err("Direct TDS bulk import is supported on SQL Server / Fabric.".to_string());
     }
@@ -635,6 +658,7 @@ async fn dax_vertipaq(
     with_data_stats: Option<bool>,
     export_vpax_path: Option<String>,
 ) -> Result<streamline_dax::models::VertiPaqReport, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("VertiPaq Analyzer is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -663,6 +687,7 @@ async fn dax_benchmark(
     warm_runs: Option<usize>,
     collect_server_timings: Option<bool>,
 ) -> Result<streamline_dax::models::BenchmarkReport, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("DAX Benchmarking is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -687,6 +712,7 @@ async fn dax_schema(
     profile: ConnectionProfile,
     database: String,
 ) -> Result<streamline_dax::models::ModelSchema, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("DAX Schema inspection is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -702,6 +728,7 @@ fn dax_format(query: String) -> String {
 async fn dax_list_workspaces(
     profile: ConnectionProfile,
 ) -> Result<Vec<streamline_dax::rest_fallback::WorkspaceInfo>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Workspace discovery is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -721,6 +748,7 @@ async fn dax_refresh(
     tables: Option<Vec<String>>,
     confirm_write: Option<bool>,
 ) -> Result<String, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Model refresh is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -766,6 +794,7 @@ async fn dax_all_queries_capture(
     filter_to_model: Option<bool>,
     clear_cache_on_start: Option<bool>,
 ) -> Result<Vec<streamline_dax::models::AllQueriesEvent>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("All Queries trace is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -826,6 +855,8 @@ async fn dax_export_data(
     max_rows_per_table: Option<usize>,
     confirm_write: Option<bool>,
 ) -> Result<Vec<powerbi::DaxExportTableOutcome>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
+    let target_sql_profile = target_sql_profile.map(store::resolve_profile_for_use).transpose()?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Export Data Wizard is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -892,6 +923,7 @@ async fn dax_bpa(
             .map_err(|e| format!("BPA VPAX task failed: {}", e))?;
     }
     let p = profile.ok_or("Provide a Power BI connection, .vpax file, or PBIP/TMDL folder.")?;
+    let p = store::resolve_profile_for_use(p)?;
     if p.engine != EngineKind::PowerBi {
         return Err("Best Practice Analyzer is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -906,6 +938,7 @@ async fn dax_load_test(
     config: streamline_dax::models::LoadTestConfig,
     confirm_write: Option<bool>,
 ) -> Result<streamline_dax::models::LoadTestReport, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Concurrent Load Tester is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -967,6 +1000,7 @@ async fn dax_measure_lineage(
         .map_err(|e| format!("TMDL lineage task failed: {}", e))?;
     }
     let p = profile.ok_or("Provide a Power BI connection or PBIP/TMDL folder.")?;
+    let p = store::resolve_profile_for_use(p)?;
     if p.engine != EngineKind::PowerBi {
         return Err("Measure Lineage is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -1004,6 +1038,7 @@ async fn dax_refresh_history(
     database: Option<String>,
     top: Option<usize>,
 ) -> Result<Vec<streamline_dax::models::RefreshHistoryEntry>, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Refresh History is only supported on Power BI / Semantic Model connections.".to_string());
     }
@@ -1024,6 +1059,7 @@ async fn dax_export_html_report(
 #[allow(clippy::too_many_arguments)]
 async fn dax_e2e_lineage(
     state: State<'_, AppState>,
+    tab_id: Option<String>,
     profile: Option<ConnectionProfile>,
     database: Option<String>,
     pbi_sources: Option<Vec<streamline_core::models::SqlLineageSource>>,
@@ -1077,6 +1113,7 @@ async fn dax_e2e_lineage(
             });
         }
     }
+    let tab_id = tab_id.unwrap_or_default();
     let opts = streamline_core::models::E2eTraceOptions {
         include_live_reports: include_live_reports.unwrap_or(false),
         include_upstream_code: include_upstream_code.unwrap_or(false),
@@ -1087,6 +1124,9 @@ async fn dax_e2e_lineage(
     let max_objs = sql_max_objects.unwrap_or(60);
     let run_id = state.next_run_id.fetch_add(1, Ordering::Relaxed);
     let handle = tokio::spawn(async move {
+        for source in resolved_pbi.iter_mut().chain(sources.iter_mut()) {
+            source.profile = store::resolve_profile_for_use(std::mem::take(&mut source.profile))?;
+        }
         powerbi::build_e2e_lineage_with_options(
             &resolved_pbi,
             tmdl_path.as_deref(),
@@ -1098,17 +1138,9 @@ async fn dax_e2e_lineage(
         )
         .await
     });
-    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
-        if let Some((_, prev)) = guard.replace((run_id, handle.abort_handle())) {
-            prev.abort();
-        }
-    }
+    state.active_traces.start(&tab_id, run_id, handle.abort_handle());
     let res = handle.await;
-    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
-        if guard.as_ref().map(|(id, _)| *id) == Some(run_id) {
-            *guard = None;
-        }
-    }
+    state.active_traces.finish(&tab_id, run_id);
     match res {
         Ok(inner) => inner,
         Err(je) if je.is_cancelled() => Err("Trace cancelled.".to_string()),
@@ -1117,14 +1149,8 @@ async fn dax_e2e_lineage(
 }
 
 #[tauri::command]
-fn cancel_e2e_trace(state: State<'_, AppState>) -> bool {
-    if let Ok(mut guard) = state.e2e_trace_cancel.lock() {
-        if let Some((_, abort_handle)) = guard.take() {
-            abort_handle.abort();
-            return true;
-        }
-    }
-    false
+fn cancel_e2e_trace(state: State<'_, AppState>, tab_id: Option<String>) -> bool {
+    state.active_traces.cancel(tab_id.as_deref().unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1144,6 +1170,7 @@ async fn dax_preview_measure_edit(
     tmdl_path: Option<String>,
     spec: streamline_dax::models::MeasureEditSpec,
 ) -> Result<streamline_dax::models::MeasureEditPreview, String> {
+    let profile = profile.map(store::resolve_profile_for_use).transpose()?;
     if let Some(ref p) = profile {
         if p.engine != EngineKind::PowerBi {
             return Err("Measure authoring requires a Power BI connection or local PBIP/TMDL folder.".to_string());
@@ -1159,6 +1186,7 @@ async fn dax_apply_measure_edit(
     tmdl_path: Option<String>,
     spec: streamline_dax::models::MeasureEditSpec,
 ) -> Result<streamline_dax::models::MeasureEditApplyResult, String> {
+    let profile = profile.map(store::resolve_profile_for_use).transpose()?;
     if let Some(ref p) = profile {
         if p.engine != EngineKind::PowerBi {
             return Err("Measure authoring requires a Power BI connection or local PBIP/TMDL folder.".to_string());
@@ -1173,6 +1201,7 @@ async fn dax_save_snapshot(
     database: Option<String>,
     tmdl_path: Option<String>,
 ) -> Result<streamline_core::snapshots::ModelDriftSnapshot, String> {
+    let profile = profile.map(store::resolve_profile_for_use).transpose()?;
     powerbi::capture_and_save_snapshot(profile.as_ref(), database.as_deref(), tmdl_path.as_deref()).await
 }
 
@@ -1235,12 +1264,14 @@ fn open_release_page(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_explorer_order() -> streamline_core::models::ExplorerOrder {
-    store::load_explorer_order()
+fn get_explorer_order() -> Result<streamline_core::models::ExplorerOrder, String> {
+    store::try_load_explorer_order()
 }
 
 #[tauri::command]
-fn save_explorer_order(order: streamline_core::models::ExplorerOrder) -> Result<(), String> {
+fn save_explorer_order(
+    order: streamline_core::models::ExplorerOrder,
+) -> Result<streamline_core::models::ExplorerOrder, String> {
     store::save_explorer_order(&order)
 }
 
@@ -1253,7 +1284,17 @@ fn rename_connection_group(
 }
 
 #[tauri::command]
+fn move_connection_with_order(
+    conn_id: String,
+    target_group: String,
+    before_conn_id: Option<String>,
+) -> Result<(Vec<ConnectionProfile>, streamline_core::models::ExplorerOrder), String> {
+    store::move_connection_with_order(&conn_id, &target_group, before_conn_id.as_deref())
+}
+
+#[tauri::command]
 async fn reauthenticate_connection(profile: ConnectionProfile) -> Result<String, String> {
+    let profile = store::resolve_profile_for_use(profile)?;
     dispatcher::reauthenticate_connection(&profile).await
 }
 
@@ -1270,11 +1311,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
-            active_queries: Mutex::new(HashMap::new()),
+            active_queries: TabJobs::default(),
             next_run_id: AtomicU64::new(1),
             all_queries_cancel: Mutex::new(None),
             load_test_cancel: Mutex::new(None),
-            e2e_trace_cancel: Mutex::new(None),
+            active_traces: TabJobs::default(),
             launch_args: Mutex::new(parse_launch_args()),
         })
         .invoke_handler(tauri::generate_handler![
@@ -1282,6 +1323,7 @@ pub fn run() {
             get_explorer_order,
             save_explorer_order,
             rename_connection_group,
+            move_connection_with_order,
             reauthenticate_connection,
             get_launch_args,
             save_connection,
@@ -1290,6 +1332,8 @@ pub fn run() {
             list_databases,
             list_objects,
             list_fabric_workspace_items,
+            list_explorer_workspace_items,
+            list_fabric_workspace_choices,
             list_columns,
             script_object,
             execute_query,

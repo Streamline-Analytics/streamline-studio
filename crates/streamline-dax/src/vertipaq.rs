@@ -72,49 +72,126 @@ pub async fn collect_vertipaq_report(
         started.elapsed().as_millis() as u64,
     );
 
-    // M12: Surface storage DMV failures explicitly so incomplete 0-byte memory stats are never mistaken for real savings
-    if !storage_dmv_errors.is_empty() {
+    // M12: Mark storage metrics incomplete if any storage DMV failed OR returned empty while model has tables
+    let storage_missing = !storage_dmv_errors.is_empty()
+        || (!report.tables.is_empty() && storage_tables.is_empty() && storage_segments.is_empty());
+    if storage_missing {
+        report.summary.storage_metrics_complete = false;
+        let detail = if !storage_dmv_errors.is_empty() {
+            format!(
+                "{} storage DMV query(ies) failed ({})",
+                storage_dmv_errors.len(),
+                storage_dmv_errors.join("; ")
+            )
+        } else {
+            "DISCOVER_STORAGE_* DMVs returned empty rowsets for a non-empty model".to_string()
+        };
         report.diagnostics.push(VertiPaqDiagnostic {
             severity: "warning".to_string(),
             category: "Storage DMV".to_string(),
             object: schema.database_name.clone(),
             message: format!(
-                "Incomplete VertiPaq storage metrics: {} storage DMV query(ies) failed ({}). Reported memory sizes may be partial or 0 bytes.",
-                storage_dmv_errors.len(),
-                storage_dmv_errors.join("; ")
+                "Incomplete VertiPaq storage metrics: {}. Reported memory sizes may be partial or 0 bytes and should not be treated as memory reductions.",
+                detail
             ),
             recommendation: "Verify XMLA/Workspace Admin permissions for $SYSTEM.DISCOVER_STORAGE_* DMVs and re-run VertiPaq Analyzer.".to_string(),
         });
     }
 
-    // M11: Iterate through ALL relationships in batches of `stats_column_batch_size` (never stop after batch 1!)
+    // M11: Batch relationship RI checks (up to 10 per DAX ROW query with single-rel fallback) and
+    // track checked / skipped / failed separately so a failed check never looks like missing_keys == 0!
     if options.read_stats_from_data && !report.relationships.is_empty() {
-        let batch_cap = options.stats_column_batch_size.clamp(1, 50);
+        let batch_cap = options.stats_column_batch_size.clamp(1, 10);
+        let mut checked = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
         for batch in report.relationships.chunks_mut(batch_cap) {
-            for rel in batch.iter_mut() {
+            let mut valid_indices: Vec<usize> = Vec::new();
+            for (idx, rel) in batch.iter_mut().enumerate() {
                 if rel.from_table.is_empty()
                     || rel.from_column.is_empty()
                     || rel.to_table.is_empty()
                     || rel.to_column.is_empty()
                 {
-                    continue;
+                    rel.ri_check_status = "skipped".to_string();
+                    skipped += 1;
+                } else {
+                    valid_indices.push(idx);
                 }
-                let dax = format!(
-                    "EVALUATE ROW(\"Missing\", COUNTROWS(EXCEPT(VALUES('{}'[{}]), VALUES('{}'[{}]))))",
-                    rel.from_table.replace('\'', "''"),
-                    rel.from_column.replace(']', "]]"),
-                    rel.to_table.replace('\'', "''"),
-                    rel.to_column.replace(']', "]]")
-                );
-                if let Ok(sets) = client.execute_statement(&dax, 1).await {
-                    if let Some(val) = sets
-                        .first()
-                        .and_then(|rs| rs.rows.first())
-                        .and_then(|r| r.first())
-                        .and_then(|c| c.as_deref())
-                        .and_then(|s| s.parse::<u64>().ok())
-                    {
+            }
+            if valid_indices.is_empty() {
+                continue;
+            }
+            let row_pairs: Vec<String> = valid_indices
+                .iter()
+                .map(|&idx| {
+                    let rel = &batch[idx];
+                    format!(
+                        "\"r{}\", COUNTROWS(EXCEPT(VALUES('{}'[{}]), VALUES('{}'[{}])))",
+                        idx,
+                        rel.from_table.replace('\'', "''"),
+                        rel.from_column.replace(']', "]]"),
+                        rel.to_table.replace('\'', "''"),
+                        rel.to_column.replace(']', "]]")
+                    )
+                })
+                .collect();
+            let batch_dax = format!("EVALUATE ROW({})", row_pairs.join(", "));
+            let mut batch_ok = false;
+            if let Ok(sets) = client.execute_statement(&batch_dax, 1).await {
+                if let Some(row) = sets.first().and_then(|rs| rs.rows.first()) {
+                    if row.len() == valid_indices.len() {
+                        batch_ok = true;
+                        for (col_pos, &idx) in valid_indices.iter().enumerate() {
+                            let parsed = row
+                                .get(col_pos)
+                                .and_then(|c| c.as_deref())
+                                .and_then(|s| s.trim().parse::<u64>().ok());
+                            if let Some(val) = parsed {
+                                batch[idx].missing_keys = val;
+                                batch[idx].ri_check_status = "checked".to_string();
+                                checked += 1;
+                                if let Some(tbl) = report
+                                    .tables
+                                    .iter_mut()
+                                    .find(|t| t.table_name.eq_ignore_ascii_case(&batch[idx].from_table))
+                                {
+                                    tbl.ri_violations = tbl.ri_violations.saturating_add(val);
+                                }
+                            } else {
+                                batch[idx].ri_check_status = "failed".to_string();
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback per-relationship when a batched DAX query fails (isolates which relationship failed!)
+            if !batch_ok {
+                for &idx in &valid_indices {
+                    let rel = &mut batch[idx];
+                    let dax = format!(
+                        "EVALUATE ROW(\"Missing\", COUNTROWS(EXCEPT(VALUES('{}'[{}]), VALUES('{}'[{}]))))",
+                        rel.from_table.replace('\'', "''"),
+                        rel.from_column.replace(']', "]]"),
+                        rel.to_table.replace('\'', "''"),
+                        rel.to_column.replace(']', "]]")
+                    );
+                    let parsed = client
+                        .execute_statement(&dax, 1)
+                        .await
+                        .ok()
+                        .and_then(|sets| {
+                            sets.first()
+                                .and_then(|rs| rs.rows.first())
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                        });
+                    if let Some(val) = parsed {
                         rel.missing_keys = val;
+                        rel.ri_check_status = "checked".to_string();
+                        checked += 1;
                         if let Some(tbl) = report
                             .tables
                             .iter_mut()
@@ -122,9 +199,35 @@ pub async fn collect_vertipaq_report(
                         {
                             tbl.ri_violations = tbl.ri_violations.saturating_add(val);
                         }
+                    } else {
+                        rel.ri_check_status = "failed".to_string();
+                        failed += 1;
                     }
                 }
             }
+        }
+        report.summary.ri_checked_count = checked;
+        report.summary.ri_skipped_count = skipped;
+        report.summary.ri_failed_count = failed;
+        if failed > 0 || skipped > 0 {
+            report.diagnostics.push(VertiPaqDiagnostic {
+                severity: "medium".to_string(),
+                category: "RI Coverage".to_string(),
+                object: schema.database_name.clone(),
+                message: format!(
+                    "Incomplete referential integrity check coverage: {} checked, {} skipped, {} failed out of {} relationship(s).",
+                    checked,
+                    skipped,
+                    failed,
+                    report.relationships.len()
+                ),
+                recommendation: "Failed relationships have ri_check_status='failed' (do not treat missing_keys=0 as clean); verify column names and XMLA query permissions.".to_string(),
+            });
+        }
+    } else if !report.relationships.is_empty() {
+        report.summary.ri_skipped_count = report.relationships.len();
+        for rel in &mut report.relationships {
+            rel.ri_check_status = "skipped".to_string();
         }
     }
 
@@ -450,12 +553,14 @@ pub fn build_vertipaq_report(
                 used_size_bytes: 0,
                 missing_keys: 0,
                 invalid_rows: 0,
+                ri_check_status: "unchecked".to_string(),
             }
         })
         .collect();
 
     // 7. Automated Best-Practice Diagnostics
     let diagnostics = generate_diagnostics(&tables, &columns, &relationships);
+    let storage_complete = tables.is_empty() || !storage_tables.is_empty() || !storage_segments.is_empty();
 
     VertiPaqReport {
         summary: VertiPaqSummary {
@@ -469,6 +574,10 @@ pub fn build_vertipaq_report(
             max_table_rows,
             dmv_only,
             collection_ms,
+            storage_metrics_complete: storage_complete,
+            ri_checked_count: 0,
+            ri_skipped_count: 0,
+            ri_failed_count: 0,
         },
         tables,
         columns,
@@ -858,6 +967,7 @@ pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
                 used_size_bytes: json_u64(r, &["UsedSize", "UsedSizeBytes"]),
                 missing_keys: json_u64(r, &["MissingKeys"]),
                 invalid_rows: json_u64(r, &["InvalidRows"]),
+                ri_check_status: json_str(r, &["RiCheckStatus"]).unwrap_or_else(|| "unchecked".to_string()),
             });
         }
     }
@@ -929,6 +1039,10 @@ pub fn import_vpax(input_path: &Path) -> Result<VertiPaqReport, String> {
             max_table_rows,
             dmv_only: true,
             collection_ms: started.elapsed().as_millis() as u64,
+            storage_metrics_complete: tables.is_empty() || total_size_bytes > 0,
+            ri_checked_count: 0,
+            ri_skipped_count: 0,
+            ri_failed_count: 0,
         },
         tables,
         columns,

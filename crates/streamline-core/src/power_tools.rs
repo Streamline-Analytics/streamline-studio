@@ -715,12 +715,130 @@ fn fk_table_guesses(col_name: &str) -> Vec<String> {
     }
 }
 
+// Zero requests the complete catalog. Never preallocate from a user-supplied
+// budget. The object index and visited sets bound traversal, including cycles.
+fn object_budget(max_objects: usize) -> usize {
+    if max_objects == 0 { usize::MAX } else { max_objects }
+}
+
+const MAX_CONCURRENT_METADATA_FETCHES: usize = 8;
+
+fn er_coverage_warnings(
+    nodes: &[ErNode],
+    available: usize,
+    budget: usize,
+    missing_view_definitions: usize,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if budget > 0 && nodes.len() == budget && available > budget {
+        warnings.push(format!(
+            "Reached the selected limit of {budget} SQL objects. Choose All (0) to include any remaining dependencies."
+        ));
+    }
+    if missing_view_definitions > 0 {
+        warnings.push(format!(
+            "Could not read {missing_view_definitions} view definition(s). Some dependencies may be missing."
+        ));
+    }
+    let empty = nodes.iter().filter(|n| n.columns.is_empty()).count();
+    if empty > 0 {
+        warnings.push(format!("{empty} SQL object(s) returned no column metadata."));
+    }
+    warnings
+}
+
+/// Resolve a lowercased SQL table/view reference (`schema.table` or bare `table`) against the
+/// full catalog with strict schema semantics:
+/// - Explicit schema (`schema.table`) requires an exact match (never falls back to another schema).
+/// - Bare name prefers the referencing view's schema first, then a unique match across schemas;
+///   ambiguous multi-schema bare names return `None`.
+fn resolve_sql_ref_idx(
+    ref_name: &str,
+    referencing_schema: &str,
+    obj_by_id: &HashMap<String, usize>,
+    obj_by_name: &HashMap<String, Vec<usize>>,
+) -> Option<usize> {
+    if ref_name.contains('.') {
+        return obj_by_id.get(ref_name).copied();
+    }
+    if !referencing_schema.is_empty() {
+        let same_schema_id = format!("{}.{}", referencing_schema.to_ascii_lowercase(), ref_name);
+        if let Some(&idx) = obj_by_id.get(&same_schema_id) {
+            return Some(idx);
+        }
+    }
+    match obj_by_name.get(ref_name).map(Vec::as_slice) {
+        Some([only]) => Some(*only),
+        _ => None,
+    }
+}
+
+fn lookup_preloaded_view_ddl<'a>(
+    preloaded_view_ddls: &'a HashMap<String, String>,
+    schema: &str,
+    name: &str,
+    obj_by_name: &HashMap<String, Vec<usize>>,
+) -> Option<&'a String> {
+    let qid_low = format!("{}.{}", schema, name).to_ascii_lowercase();
+    if let Some(ddl) = preloaded_view_ddls.get(&qid_low) {
+        return Some(ddl);
+    }
+    let name_low = name.to_ascii_lowercase();
+    if obj_by_name.get(&name_low).is_some_and(|v| v.len() == 1) {
+        return preloaded_view_ddls.get(&name_low);
+    }
+    None
+}
+
 pub async fn build_er_lineage(
     profile: &ConnectionProfile,
     database: &str,
     max_objects: usize,
 ) -> Result<ErGraph, String> {
     build_er_lineage_scoped(profile, database, max_objects, None, None).await
+}
+
+struct ErCatalog {
+    objects: Vec<crate::models::ObjectItem>,
+    views: HashMap<String, String>,
+    columns: HashMap<String, Vec<ColumnItem>>,
+}
+
+async fn load_er_catalog(profile: &ConnectionProfile, database: &str) -> Result<ErCatalog, String> {
+    // Glue GetTables includes columns. Fetching each table separately would
+    // download the entire database catalog again for every table.
+    if profile.engine == EngineKind::Athena {
+        let profile = profile.clone();
+        let db = database.to_owned();
+        let (objects, columns) =
+            tokio::task::spawn_blocking(move || crate::athena::lineage_catalog(&profile, &db))
+                .await
+                .map_err(|e| format!("Athena catalog task failed: {e}"))??;
+        return Ok(ErCatalog {
+            objects,
+            columns,
+            views: HashMap::new(),
+        });
+    }
+    let objects = dispatcher::list_objects(profile, database)
+        .await?
+        .into_iter()
+        .filter(|o| o.kind == "TABLE" || o.kind == "VIEW")
+        .collect();
+    let (views, columns) = if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
+        let (ddls, cols) = tokio::join!(
+            crate::mssql::list_all_view_definitions(profile, database),
+            crate::mssql::list_all_columns(profile, database),
+        );
+        (ddls.unwrap_or_default(), cols.unwrap_or_default())
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+    Ok(ErCatalog {
+        objects,
+        views,
+        columns,
+    })
 }
 
 pub async fn build_er_lineage_scoped(
@@ -730,12 +848,9 @@ pub async fn build_er_lineage_scoped(
     focus_object: Option<&str>,
     schema_filter: Option<&str>,
 ) -> Result<ErGraph, String> {
-    let cap = max_objects.clamp(5, 250);
-    let all_objects: Vec<_> = dispatcher::list_objects(profile, database)
-        .await?
-        .into_iter()
-        .filter(|o| o.kind == "TABLE" || o.kind == "VIEW")
-        .collect();
+    let cap = object_budget(max_objects);
+    let ErCatalog { objects: all_objects, views: preloaded_view_ddls, columns: preloaded_cols } =
+        load_er_catalog(profile, database).await?;
 
     // Build lookup indexes across ALL tables & views in the database
     let mut obj_by_id: HashMap<String, usize> = HashMap::new();
@@ -750,7 +865,7 @@ pub async fn build_er_lineage_scoped(
     }
 
     let mut nodes: Vec<ErNode> = Vec::new();
-    let mut view_ddls: Vec<(String, String)> = Vec::new();
+    let mut view_ddls: Vec<(usize, String, String)> = Vec::new();
     let mut loaded_idx: HashSet<usize> = HashSet::new();
 
     let focus_clean = focus_object
@@ -765,30 +880,30 @@ pub async fn build_er_lineage_scoped(
         })
         .filter(|s| !s.is_empty());
 
-    // Fast one-shot view DDL + bulk columns pre-fetch for Fabric & SQL Server (turns 180 sequential
-    // TDS logins into 2 concurrent bulk queries — 100x speedup on ER Diagram & E2E Lineage!)
-    let (preloaded_view_ddls, preloaded_cols): (
-        HashMap<String, String>,
-        HashMap<String, Vec<ColumnItem>>,
-    ) = if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
-        let (ddls, cols) = tokio::join!(
-            crate::mssql::list_all_view_definitions(profile, database),
-            crate::mssql::list_all_columns(profile, database),
-        );
-        (ddls.unwrap_or_default(), cols.unwrap_or_default())
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+    let mut view_ddl_cache: HashMap<usize, String> = HashMap::new();
+    if !preloaded_view_ddls.is_empty() {
+        for (vidx, o) in all_objects.iter().enumerate() {
+            if o.kind == "VIEW" {
+                if let Some(ddl) =
+                    lookup_preloaded_view_ddl(&preloaded_view_ddls, &o.schema, &o.name, &obj_by_name)
+                {
+                    view_ddl_cache.insert(vidx, ddl.clone());
+                }
+            }
+        }
+    }
 
     if let Some(ref fkey) = focus_clean {
-        // Locate focused object by schema.name or bare name
-        let focus_idx = obj_by_id
-            .get(fkey)
-            .copied()
-            .or_else(|| obj_by_name.get(fkey).and_then(|v| v.first().copied()));
+        // Locate focused object by exact schema.name, or bare name (schema_filter first, then unique)
+        let focus_idx = resolve_sql_ref_idx(
+            fkey,
+            schema_filter.map(str::trim).unwrap_or(""),
+            &obj_by_id,
+            &obj_by_name,
+        );
 
         if let Some(root_idx) = focus_idx {
-            // 1) Upstream BFS up to 6 hops from view DDLs + FK name matches
+            // 1) Upstream BFS from view DDLs + FK name matches
             let mut queue: std::collections::VecDeque<(usize, usize)> =
                 std::collections::VecDeque::new();
             queue.push_back((root_idx, 0));
@@ -814,42 +929,35 @@ pub async fn build_er_lineage_scoped(
 
                 // If this object is a VIEW, parse upstream FROM/JOIN references recursively
                 let mut node_ddl = String::new();
-                if obj.kind == "VIEW" && depth < 6 {
-                    let ddl_opt = preloaded_view_ddls
-                        .get(&qid_low)
-                        .cloned()
-                        .or_else(|| preloaded_view_ddls.get(&obj.name.to_ascii_lowercase()).cloned());
-                    let ddl_res = match ddl_opt {
-                        Some(d) => Ok(d),
+                if obj.kind == "VIEW" {
+                    let ddl = match view_ddl_cache.get(&idx).cloned() {
+                        Some(d) => d,
                         None => {
-                            dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW")
-                                .await
+                            let fetched = dispatcher::script_object(
+                                profile,
+                                database,
+                                &obj.schema,
+                                &obj.name,
+                                "VIEW",
+                            )
+                            .await
+                            .unwrap_or_default();
+                            view_ddl_cache.insert(idx, fetched.clone());
+                            fetched
                         }
                     };
-                    if let Ok(ddl) = ddl_res {
+                    if !ddl.trim().is_empty() {
                         node_ddl = ddl.clone();
                         for r in extract_referenced_tables_from_sql(&ddl) {
-                            if let Some(&target_idx) = obj_by_id.get(&r) {
+                            if let Some(target_idx) =
+                                resolve_sql_ref_idx(&r, &obj.schema, &obj_by_id, &obj_by_name)
+                            {
                                 if enqueued.insert(target_idx) {
                                     queue.push_back((target_idx, depth + 1));
                                 }
-                            } else if let Some(matches) = obj_by_name.get(&r) {
-                                // Prefer same-schema match if multiple schemas share a table name
-                                let best = matches
-                                    .iter()
-                                    .copied()
-                                    .find(|&mi| {
-                                        all_objects[mi]
-                                            .schema
-                                            .eq_ignore_ascii_case(&obj.schema)
-                                    })
-                                    .unwrap_or(matches[0]);
-                                if enqueued.insert(best) {
-                                    queue.push_back((best, depth + 1));
-                                }
                             }
                         }
-                        view_ddls.push((node_id.clone(), ddl));
+                        view_ddls.push((idx, node_id.clone(), ddl));
                     }
                 }
 
@@ -857,16 +965,9 @@ pub async fn build_er_lineage_scoped(
                 if depth == 0 {
                     for col in &cols {
                         for g in fk_table_guesses(&col.name) {
-                            if let Some(matches) = obj_by_name.get(&g) {
-                                let best = matches
-                                    .iter()
-                                    .copied()
-                                    .find(|&mi| {
-                                        all_objects[mi]
-                                            .schema
-                                            .eq_ignore_ascii_case(&obj.schema)
-                                    })
-                                    .unwrap_or(matches[0]);
+                            if let Some(best) =
+                                resolve_sql_ref_idx(&g, &obj.schema, &obj_by_id, &obj_by_name)
+                            {
                                 if enqueued.insert(best) {
                                     queue.push_back((best, 1));
                                 }
@@ -885,163 +986,184 @@ pub async fn build_er_lineage_scoped(
                 });
             }
 
-            // 2) Multi-hop Downstream BFS across ALL SCHEMAS!
-            //    When `preloaded_view_ddls` is populated (Fabric / SQL Server), we build a complete
-            //    reverse-reference index over EVERY view in the database in memory (~1ms) so
-            //    cross-schema chains (e.g. `hr.vw_employee_summary` -> `dbo.vw_finance_rollup` -> Power BI)
-            //    light up 100% completely!
-            if !preloaded_view_ddls.is_empty() {
-                let mut ref_to_views: HashMap<String, Vec<usize>> = HashMap::new();
+            // 2) Unified Multi-Hop Downstream BFS across ALL SCHEMAS (bulk + fallback):
+            //    Load any missing view DDLs once with bounded concurrency, build a schema-accurate
+            //    reverse dependency index, and traverse downstream with visited BFS.
+            if loaded_idx.len() < cap {
+                let missing_view_indices: Vec<usize> = all_objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(vidx, o)| o.kind == "VIEW" && !view_ddl_cache.contains_key(vidx))
+                    .map(|(vidx, _)| vidx)
+                    .collect();
+
+                if !missing_view_indices.is_empty() {
+                    let mut join_set: tokio::task::JoinSet<(usize, String)> =
+                        tokio::task::JoinSet::new();
+                    for vidx in missing_view_indices {
+                        if join_set.len() >= MAX_CONCURRENT_METADATA_FETCHES {
+                            if let Some(Ok((done_idx, ddl))) = join_set.join_next().await {
+                                view_ddl_cache.insert(done_idx, ddl);
+                            }
+                        }
+                        let p = profile.clone();
+                        let db = database.to_string();
+                        let sch = all_objects[vidx].schema.clone();
+                        let nm = all_objects[vidx].name.clone();
+                        join_set.spawn(async move {
+                            let ddl = dispatcher::script_object(&p, &db, &sch, &nm, "VIEW")
+                                .await
+                                .unwrap_or_default();
+                            (vidx, ddl)
+                        });
+                    }
+                    while let Some(res) = join_set.join_next().await {
+                        if let Ok((done_idx, ddl)) = res {
+                            view_ddl_cache.insert(done_idx, ddl);
+                        }
+                    }
+                }
+
+                let mut dep_to_views: HashMap<usize, Vec<usize>> = HashMap::new();
                 for (vidx, o) in all_objects.iter().enumerate() {
                     if o.kind != "VIEW" {
                         continue;
                     }
-                    let vqid = format!("{}.{}", o.schema, o.name).to_ascii_lowercase();
-                    let Some(ddl) = preloaded_view_ddls
-                        .get(&vqid)
-                        .or_else(|| preloaded_view_ddls.get(&o.name.to_ascii_lowercase()))
+                    let Some(ddl) = view_ddl_cache.get(&vidx).filter(|d| !d.trim().is_empty())
                     else {
                         continue;
                     };
                     for r in extract_referenced_tables_from_sql(ddl) {
-                        ref_to_views.entry(r).or_default().push(vidx);
+                        if let Some(src_idx) =
+                            resolve_sql_ref_idx(&r, &o.schema, &obj_by_id, &obj_by_name)
+                        {
+                            if src_idx != vidx {
+                                dep_to_views.entry(src_idx).or_default().push(vidx);
+                            }
+                        }
                     }
                 }
+                for dependents in dep_to_views.values_mut() {
+                    dependents.sort_by(|&a, &b| {
+                        all_objects[a]
+                            .schema
+                            .to_ascii_lowercase()
+                            .cmp(&all_objects[b].schema.to_ascii_lowercase())
+                            .then_with(|| {
+                                all_objects[a]
+                                    .name
+                                    .to_ascii_lowercase()
+                                    .cmp(&all_objects[b].name.to_ascii_lowercase())
+                            })
+                    });
+                    dependents.dedup();
+                }
 
-                let mut down_q: std::collections::VecDeque<(usize, usize)> =
+                let mut down_q: std::collections::VecDeque<usize> =
                     std::collections::VecDeque::new();
                 let mut down_seen: HashSet<usize> = HashSet::new();
-                down_q.push_back((root_idx, 0));
+                let mut new_downstream_indices: Vec<usize> = Vec::new();
+                down_q.push_back(root_idx);
                 down_seen.insert(root_idx);
 
-                while let Some((cur_idx, depth)) = down_q.pop_front() {
-                    if depth >= 6 || loaded_idx.len() >= cap {
-                        continue;
-                    }
-                    let cur = &all_objects[cur_idx];
-                    let cur_qid = format!("{}.{}", cur.schema, cur.name).to_ascii_lowercase();
-                    let cur_name = cur.name.to_ascii_lowercase();
-                    let mut next_views: Vec<usize> = Vec::new();
-                    if let Some(vs) = ref_to_views.get(&cur_qid) {
-                        next_views.extend_from_slice(vs);
-                    }
-                    if let Some(vs) = ref_to_views.get(&cur_name) {
-                        next_views.extend_from_slice(vs);
-                    }
-
-                    for vidx in next_views {
-                        if loaded_idx.len() >= cap || !down_seen.insert(vidx) {
-                            continue;
-                        }
-                        if loaded_idx.insert(vidx) {
-                            let vobj = &all_objects[vidx];
-                            let vid = format!("{}.{}", vobj.schema, vobj.name);
-                            let vqid = vid.to_ascii_lowercase();
-                            let ddl = preloaded_view_ddls
-                                .get(&vqid)
-                                .or_else(|| preloaded_view_ddls.get(&vobj.name.to_ascii_lowercase()))
-                                .cloned()
-                                .unwrap_or_default();
-                            let cols = if let Some(c) = preloaded_cols.get(&vqid) {
-                                c.clone()
-                            } else if !preloaded_cols.is_empty() {
-                                Vec::new()
-                            } else {
-                                dispatcher::list_columns(profile, database, &vobj.schema, &vobj.name)
-                                    .await
-                                    .unwrap_or_default()
-                            };
-                            view_ddls.push((vid.clone(), ddl.clone()));
-                            nodes.push(ErNode {
-                                id: vid,
-                                schema: vobj.schema.clone(),
-                                name: vobj.name.clone(),
-                                kind: vobj.kind.clone(),
-                                columns: cols,
-                                ddl,
-                            });
-                        }
-                        down_q.push_back((vidx, depth + 1));
-                    }
-                }
-            } else {
-                // Non-MSSQL fallback: check views across ALL schemas (prioritizing same-schema & name-similar first)
-                let root_obj = &all_objects[root_idx];
-                let root_name_low = root_obj.name.to_ascii_lowercase();
-                let root_qid_low =
-                    format!("{}.{}", root_obj.schema, root_obj.name).to_ascii_lowercase();
-                let mut candidate_views: Vec<usize> = all_objects
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, o)| o.kind == "VIEW" && !loaded_idx.contains(i))
-                    .map(|(i, _)| i)
-                    .collect();
-                candidate_views.sort_by_key(|&i| {
-                    let o = &all_objects[i];
-                    if o.name.to_ascii_lowercase().contains(&root_name_low) {
-                        0u8
-                    } else if o.schema.eq_ignore_ascii_case(&root_obj.schema) {
-                        1u8
-                    } else {
-                        2u8
-                    }
-                });
-                candidate_views.truncate(60);
-
-                for vidx in candidate_views {
+                while let Some(cur_idx) = down_q.pop_front() {
                     if loaded_idx.len() >= cap {
                         break;
                     }
-                    let vobj = &all_objects[vidx];
-                    if let Ok(ddl) =
-                        dispatcher::script_object(profile, database, &vobj.schema, &vobj.name, "VIEW")
-                            .await
-                    {
-                        let refs = extract_referenced_tables_from_sql(&ddl);
-                        if refs.iter().any(|r| r == &root_qid_low || r == &root_name_low) {
+                    let Some(next_views) = dep_to_views.get(&cur_idx) else {
+                        continue;
+                    };
+                    for &vidx in next_views {
+                        if !down_seen.insert(vidx) {
+                            continue;
+                        }
+                        if !loaded_idx.contains(&vidx) {
+                            if loaded_idx.len() >= cap {
+                                break;
+                            }
                             loaded_idx.insert(vidx);
-                            let vid = format!("{}.{}", vobj.schema, vobj.name);
-                            let vid_low = vid.to_ascii_lowercase();
-                            let cols = if let Some(c) = preloaded_cols.get(&vid_low) {
-                                c.clone()
-                            } else if !preloaded_cols.is_empty() {
-                                Vec::new()
-                            } else {
-                                dispatcher::list_columns(profile, database, &vobj.schema, &vobj.name)
-                                    .await
-                                    .unwrap_or_default()
-                            };
-                            view_ddls.push((vid.clone(), ddl.clone()));
-                            nodes.push(ErNode {
-                                id: vid,
-                                schema: vobj.schema.clone(),
-                                name: vobj.name.clone(),
-                                kind: vobj.kind.clone(),
-                                columns: cols,
-                                ddl,
-                            });
+                            new_downstream_indices.push(vidx);
+                        }
+                        down_q.push_back(vidx);
+                    }
+                }
+
+                let mut fetched_down_cols: HashMap<usize, Vec<ColumnItem>> = HashMap::new();
+                if preloaded_cols.is_empty() && !new_downstream_indices.is_empty() {
+                    let mut join_set: tokio::task::JoinSet<(usize, Vec<ColumnItem>)> =
+                        tokio::task::JoinSet::new();
+                    for &vidx in &new_downstream_indices {
+                        if join_set.len() >= MAX_CONCURRENT_METADATA_FETCHES {
+                            if let Some(Ok((done_idx, cols))) = join_set.join_next().await {
+                                fetched_down_cols.insert(done_idx, cols);
+                            }
+                        }
+                        let p = profile.clone();
+                        let db = database.to_string();
+                        let sch = all_objects[vidx].schema.clone();
+                        let nm = all_objects[vidx].name.clone();
+                        join_set.spawn(async move {
+                            let cols = dispatcher::list_columns(&p, &db, &sch, &nm)
+                                .await
+                                .unwrap_or_default();
+                            (vidx, cols)
+                        });
+                    }
+                    while let Some(res) = join_set.join_next().await {
+                        if let Ok((done_idx, cols)) = res {
+                            fetched_down_cols.insert(done_idx, cols);
                         }
                     }
+                }
+
+                for vidx in new_downstream_indices {
+                    let vobj = &all_objects[vidx];
+                    let vid = format!("{}.{}", vobj.schema, vobj.name);
+                    let vqid = vid.to_ascii_lowercase();
+                    let ddl = view_ddl_cache.get(&vidx).cloned().unwrap_or_default();
+                    let cols = if let Some(c) = preloaded_cols.get(&vqid) {
+                        c.clone()
+                    } else if !preloaded_cols.is_empty() {
+                        Vec::new()
+                    } else {
+                        fetched_down_cols.remove(&vidx).unwrap_or_default()
+                    };
+                    if !ddl.trim().is_empty() {
+                        view_ddls.push((vidx, vid.clone(), ddl.clone()));
+                    }
+                    nodes.push(ErNode {
+                        id: vid,
+                        schema: vobj.schema.clone(),
+                        name: vobj.name.clone(),
+                        kind: vobj.kind.clone(),
+                        columns: cols,
+                        ddl,
+                    });
                 }
             }
         }
     }
 
     // Standard schema-filtered or whole-database mode (or fallback if focus_object wasn't found)
+    let missed_focus = nodes.is_empty() && focus_clean.is_some();
     if nodes.is_empty() {
         let sf = schema_filter
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
-        let selected: Vec<_> = all_objects
-            .into_iter()
-            .filter(|o| match sf {
+        let selected_indices: Vec<usize> = all_objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| match sf {
                 Some(s) => o.schema.eq_ignore_ascii_case(s),
                 None => true,
             })
             .take(cap)
+            .map(|(i, _)| i)
             .collect();
 
-        for obj in &selected {
+        for idx in selected_indices {
+            loaded_idx.insert(idx);
+            let obj = &all_objects[idx];
             let node_id = format!("{}.{}", obj.schema, obj.name);
             let qid_low = node_id.to_ascii_lowercase();
             let cols = if let Some(c) = preloaded_cols.get(&qid_low) {
@@ -1055,21 +1177,25 @@ pub async fn build_er_lineage_scoped(
             };
             let mut node_ddl = String::new();
             if obj.kind == "VIEW" {
-                let qid_low = node_id.to_ascii_lowercase();
-                let ddl_res = match preloaded_view_ddls
-                    .get(&qid_low)
-                    .or_else(|| preloaded_view_ddls.get(&obj.name.to_ascii_lowercase()))
-                    .cloned()
-                {
-                    Some(d) => Ok(d),
+                let ddl = match view_ddl_cache.get(&idx).cloned() {
+                    Some(d) => d,
                     None => {
-                        dispatcher::script_object(profile, database, &obj.schema, &obj.name, "VIEW")
-                            .await
+                        let fetched = dispatcher::script_object(
+                            profile,
+                            database,
+                            &obj.schema,
+                            &obj.name,
+                            "VIEW",
+                        )
+                        .await
+                        .unwrap_or_default();
+                        view_ddl_cache.insert(idx, fetched.clone());
+                        fetched
                     }
                 };
-                if let Ok(ddl) = ddl_res {
+                if !ddl.trim().is_empty() {
                     node_ddl = ddl.clone();
-                    view_ddls.push((node_id.clone(), ddl));
+                    view_ddls.push((idx, node_id.clone(), ddl));
                 }
             }
             nodes.push(ErNode {
@@ -1086,55 +1212,48 @@ pub async fn build_er_lineage_scoped(
     let mut edges: Vec<ErEdge> = Vec::new();
     let mut seen_edges: HashSet<String> = HashSet::new();
 
-    // Map lowercase table/view names (both bare & schema-qualified) to node IDs
-    let mut name_to_id: HashMap<String, String> = HashMap::new();
-    for n in &nodes {
-        name_to_id
-            .entry(n.name.to_ascii_lowercase())
-            .or_insert_with(|| n.id.clone());
-        name_to_id.insert(n.id.to_ascii_lowercase(), n.id.clone());
-    }
-
     // 1. Infer FK relationships: `<entity>_id`, `<entity>_key`, or `<entity>id` matching another table
     for n in &nodes {
         for col in &n.columns {
             for g in fk_table_guesses(&col.name) {
-                let target_id = name_to_id
-                    .get(&format!("{}.{}", n.schema.to_ascii_lowercase(), g))
-                    .or_else(|| name_to_id.get(&g));
-                if let Some(target_id) = target_id {
-                    if target_id != &n.id {
-                        let ek = format!("fk:{}->{}", n.id, target_id);
-                        if seen_edges.insert(ek) {
-                            edges.push(ErEdge {
-                                from_id: n.id.clone(),
-                                to_id: target_id.clone(),
-                                kind: "fk".to_string(),
-                                label: col.name.clone(),
-                            });
+                if let Some(target_idx) =
+                    resolve_sql_ref_idx(&g, &n.schema, &obj_by_id, &obj_by_name)
+                {
+                    if loaded_idx.contains(&target_idx) {
+                        let target_obj = &all_objects[target_idx];
+                        let target_id = format!("{}.{}", target_obj.schema, target_obj.name);
+                        if target_id != n.id {
+                            let ek = format!("fk:{}->{}", n.id, target_id);
+                            if seen_edges.insert(ek) {
+                                edges.push(ErEdge {
+                                    from_id: n.id.clone(),
+                                    to_id: target_id,
+                                    kind: "fk".to_string(),
+                                    label: col.name.clone(),
+                                });
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
         }
     }
 
-    // 2. View lineage edges from view DDL FROM/JOIN clauses (strict schema-qualified match first;
-    //    only fall back to bare table name if the schema-qualified name does not exist in `name_to_id`)
-    for (view_id, ddl) in &view_ddls {
+    // 2. View lineage edges using strict schema-aware SQL reference resolution.
+    for (view_idx, view_id, ddl) in &view_ddls {
+        let view_schema = &all_objects[*view_idx].schema;
         for ref_name in extract_referenced_tables_from_sql(ddl) {
-            let resolved = name_to_id.get(&ref_name).or_else(|| {
-                ref_name
-                    .rsplit_once('.')
-                    .and_then(|(_, leaf)| name_to_id.get(leaf))
-            });
-            if let Some(src_id) = resolved {
-                if src_id != view_id {
+            if let Some(src_idx) =
+                resolve_sql_ref_idx(&ref_name, view_schema, &obj_by_id, &obj_by_name)
+            {
+                if src_idx != *view_idx && loaded_idx.contains(&src_idx) {
+                    let src_obj = &all_objects[src_idx];
+                    let src_id = format!("{}.{}", src_obj.schema, src_obj.name);
                     let ek = format!("lin:{}->{}", src_id, view_id);
                     if seen_edges.insert(ek) {
                         edges.push(ErEdge {
-                            from_id: src_id.clone(),
+                            from_id: src_id,
                             to_id: view_id.clone(),
                             kind: "lineage".to_string(),
                             label: "reads".to_string(),
@@ -1150,7 +1269,7 @@ pub async fn build_er_lineage_scoped(
     for n in &nodes {
         let mid = sanitize_mermaid_id(&n.id);
         er.push_str(&format!("  {} {{\n", mid));
-        for c in n.columns.iter().take(12) {
+        for c in &n.columns {
             let clean_type = sanitize_mermaid_id(&c.data_type);
             let clean_col = sanitize_mermaid_id(&c.name);
             let pk = if c.is_primary_key { " PK" } else { "" };
@@ -1189,8 +1308,19 @@ pub async fn build_er_lineage_scoped(
         ));
     }
 
+    let available = all_objects.iter().filter(|o| {
+        (focus_clean.is_some() && !missed_focus)
+            || schema_filter.map(str::trim).filter(|s| !s.is_empty())
+                .is_none_or(|schema| o.schema.eq_ignore_ascii_case(schema))
+    }).count();
+    let missing_views = view_ddl_cache.values().filter(|ddl| ddl.trim().is_empty()).count();
+    let mut warnings = er_coverage_warnings(&nodes, available, max_objects, missing_views);
+    if missed_focus {
+        warnings.push("The focus was missing or ambiguous. Showing the catalog. Choose a schema-qualified name.".into());
+    }
     Ok(ErGraph {
         database: database.to_string(),
+        warnings,
         nodes,
         edges,
         mermaid_er: er,
@@ -1207,25 +1337,9 @@ pub async fn build_er_lineage_for_targets(
     target_stems: &HashSet<String>,
     max_objects: usize,
 ) -> Result<ErGraph, String> {
-    let cap = max_objects.clamp(10, 250);
-    let all_objects: Vec<_> = dispatcher::list_objects(profile, database)
-        .await?
-        .into_iter()
-        .filter(|o| o.kind == "TABLE" || o.kind == "VIEW")
-        .collect();
-
-    let (preloaded_view_ddls, preloaded_cols): (
-        HashMap<String, String>,
-        HashMap<String, Vec<ColumnItem>>,
-    ) = if matches!(profile.engine, EngineKind::Fabric | EngineKind::SqlServer) {
-        let (ddls, cols) = tokio::join!(
-            crate::mssql::list_all_view_definitions(profile, database),
-            crate::mssql::list_all_columns(profile, database),
-        );
-        (ddls.unwrap_or_default(), cols.unwrap_or_default())
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+    let cap = object_budget(max_objects);
+    let ErCatalog { objects: all_objects, views: preloaded_view_ddls, columns: preloaded_cols } =
+        load_er_catalog(profile, database).await?;
 
     let mut obj_by_id: HashMap<String, usize> = HashMap::new();
     let mut obj_by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1271,10 +1385,8 @@ pub async fn build_er_lineage_for_targets(
         if obj.kind != "VIEW" {
             continue;
         }
-        let qid_low = format!("{}.{}", obj.schema, obj.name).to_ascii_lowercase();
-        let ddl = if let Some(d) = preloaded_view_ddls
-            .get(&qid_low)
-            .or_else(|| preloaded_view_ddls.get(&obj.name.to_ascii_lowercase()))
+        let ddl = if let Some(d) =
+            lookup_preloaded_view_ddl(&preloaded_view_ddls, &obj.schema, &obj.name, &obj_by_name)
         {
             d.clone()
         } else {
@@ -1289,39 +1401,62 @@ pub async fn build_er_lineage_for_targets(
             if selected_set.len() >= cap {
                 break;
             }
-            if let Some(&ref_idx) = obj_by_id.get(&ref_name) {
+            if let Some(ref_idx) =
+                resolve_sql_ref_idx(&ref_name, &obj.schema, &obj_by_id, &obj_by_name)
+            {
                 if selected_set.insert(ref_idx) {
                     bfs_queue.push_back(ref_idx);
-                }
-            } else {
-                let bare = ref_name.rsplit('.').next().unwrap_or(&ref_name);
-                if let Some(indices) = obj_by_name.get(bare) {
-                    for &ref_idx in indices {
-                        if selected_set.len() >= cap {
-                            break;
-                        }
-                        if selected_set.insert(ref_idx) {
-                            bfs_queue.push_back(ref_idx);
-                        }
-                    }
                 }
             }
         }
         resolved_ddls.insert(cur_idx, ddl);
     }
 
-    let mut matched_indices: Vec<usize> = selected_set.into_iter().collect();
+    let mut matched_indices: Vec<usize> = selected_set.iter().copied().collect();
     matched_indices.sort_by(|&a, &b| {
         all_objects[a]
             .name
             .to_ascii_lowercase()
             .cmp(&all_objects[b].name.to_ascii_lowercase())
+            .then_with(|| {
+                all_objects[a]
+                    .schema
+                    .to_ascii_lowercase()
+                    .cmp(&all_objects[b].schema.to_ascii_lowercase())
+            })
     });
 
     let mut nodes: Vec<ErNode> = Vec::new();
     let mut edges: Vec<ErEdge> = Vec::new();
-    let mut name_to_id: HashMap<String, String> = HashMap::new();
-    let mut view_ddls: Vec<(String, String)> = Vec::new();
+    let mut view_ddls: Vec<(usize, String, String)> = Vec::new();
+
+    // M21: Fetch fallback per-object columns with bounded concurrency (up to 8 in-flight via JoinSet) while preserving deterministic order!
+    let mut fetched_cols_by_idx: HashMap<usize, Vec<ColumnItem>> = HashMap::new();
+    if preloaded_cols.is_empty() && !matched_indices.is_empty() {
+        let mut join_set: tokio::task::JoinSet<(usize, Vec<ColumnItem>)> = tokio::task::JoinSet::new();
+        for &idx in &matched_indices {
+            if join_set.len() >= MAX_CONCURRENT_METADATA_FETCHES {
+                if let Some(Ok((done_idx, cols))) = join_set.join_next().await {
+                    fetched_cols_by_idx.insert(done_idx, cols);
+                }
+            }
+            let p = profile.clone();
+            let db = database.to_string();
+            let sch = all_objects[idx].schema.clone();
+            let nm = all_objects[idx].name.clone();
+            join_set.spawn(async move {
+                let cols = dispatcher::list_columns(&p, &db, &sch, &nm)
+                    .await
+                    .unwrap_or_default();
+                (idx, cols)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((done_idx, cols)) = res {
+                fetched_cols_by_idx.insert(done_idx, cols);
+            }
+        }
+    }
 
     for idx in matched_indices {
         let obj = &all_objects[idx];
@@ -1329,28 +1464,25 @@ pub async fn build_er_lineage_for_targets(
         let qid_low = node_id.to_ascii_lowercase();
         let cols = if let Some(c) = preloaded_cols.get(&qid_low) {
             c.clone()
-        } else if !preloaded_cols.is_empty() {
-            Vec::new()
+        } else if let Some(c) = fetched_cols_by_idx.remove(&idx) {
+            c
         } else {
-            dispatcher::list_columns(profile, database, &obj.schema, &obj.name)
-                .await
-                .unwrap_or_default()
+            Vec::new()
         };
         let mut node_ddl = String::new();
         if obj.kind == "VIEW" {
             if let Some(d) = resolved_ddls.get(&idx).or_else(|| {
-                preloaded_view_ddls
-                    .get(&qid_low)
-                    .or_else(|| preloaded_view_ddls.get(&obj.name.to_ascii_lowercase()))
+                lookup_preloaded_view_ddl(
+                    &preloaded_view_ddls,
+                    &obj.schema,
+                    &obj.name,
+                    &obj_by_name,
+                )
             }) {
                 node_ddl = d.clone();
-                view_ddls.push((node_id.clone(), d.clone()));
+                view_ddls.push((idx, node_id.clone(), d.clone()));
             }
         }
-        name_to_id
-            .entry(obj.name.to_ascii_lowercase())
-            .or_insert_with(|| node_id.clone());
-        name_to_id.insert(qid_low, node_id.clone());
         nodes.push(ErNode {
             id: node_id,
             schema: obj.schema.clone(),
@@ -1362,19 +1494,19 @@ pub async fn build_er_lineage_for_targets(
     }
 
     let mut seen_edges: HashSet<String> = HashSet::new();
-    for (view_id, ddl) in &view_ddls {
+    for (view_idx, view_id, ddl) in &view_ddls {
+        let view_schema = &all_objects[*view_idx].schema;
         for ref_name in extract_referenced_tables_from_sql(ddl) {
-            let resolved = name_to_id.get(&ref_name).or_else(|| {
-                ref_name
-                    .rsplit_once('.')
-                    .and_then(|(_, leaf)| name_to_id.get(leaf))
-            });
-            if let Some(src_id) = resolved {
-                if src_id != view_id {
+            if let Some(src_idx) =
+                resolve_sql_ref_idx(&ref_name, view_schema, &obj_by_id, &obj_by_name)
+            {
+                if src_idx != *view_idx && selected_set.contains(&src_idx) {
+                    let src_obj = &all_objects[src_idx];
+                    let src_id = format!("{}.{}", src_obj.schema, src_obj.name);
                     let ek = format!("lin:{}->{}", src_id, view_id);
                     if seen_edges.insert(ek) {
                         edges.push(ErEdge {
-                            from_id: src_id.clone(),
+                            from_id: src_id,
                             to_id: view_id.clone(),
                             kind: "lineage".to_string(),
                             label: "reads".to_string(),
@@ -1385,8 +1517,10 @@ pub async fn build_er_lineage_for_targets(
         }
     }
 
+    let missing_views = nodes.iter().filter(|n| n.kind == "VIEW" && n.ddl.trim().is_empty()).count();
     Ok(ErGraph {
         database: database.to_string(),
+        warnings: er_coverage_warnings(&nodes, all_objects.len(), max_objects, missing_views),
         nodes,
         edges,
         mermaid_er: String::new(),
@@ -1840,5 +1974,203 @@ mod tests {
         );
         assert!(!refs.contains(&"first_cte".to_string()));
         assert!(!refs.contains(&"second_cte".to_string()));
+    }
+
+    #[tokio::test]
+    async fn er_lineage_traces_deep_downstream_capped_cycles_and_schema_accurate_refs() {
+        // 1. Direct schema-resolution unit checks (explicit, same-schema bare, unique bare, ambiguous bare)
+        let mut obj_by_id: HashMap<String, usize> = HashMap::new();
+        obj_by_id.insert("sales.orders".into(), 0);
+        obj_by_id.insert("archive.orders".into(), 1);
+        obj_by_id.insert("sales.customers".into(), 2);
+        let mut obj_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        obj_by_name.insert("orders".into(), vec![0, 1]);
+        obj_by_name.insert("customers".into(), vec![2]);
+
+        // Explicit schema requires exact match (never falls back to another schema)
+        assert_eq!(resolve_sql_ref_idx("sales.orders", "reporting", &obj_by_id, &obj_by_name), Some(0));
+        assert_eq!(resolve_sql_ref_idx("archive.orders", "sales", &obj_by_id, &obj_by_name), Some(1));
+        assert_eq!(resolve_sql_ref_idx("dbo.orders", "sales", &obj_by_id, &obj_by_name), None);
+        assert_eq!(resolve_sql_ref_idx("staging.customers", "sales", &obj_by_id, &obj_by_name), None);
+        // Bare name prefers referencing view's schema first
+        assert_eq!(resolve_sql_ref_idx("orders", "sales", &obj_by_id, &obj_by_name), Some(0));
+        assert_eq!(resolve_sql_ref_idx("orders", "archive", &obj_by_id, &obj_by_name), Some(1));
+        // Bare name in another schema resolves ONLY when unique, never arbitrarily when ambiguous
+        assert_eq!(resolve_sql_ref_idx("customers", "reporting", &obj_by_id, &obj_by_name), Some(2));
+        assert_eq!(resolve_sql_ref_idx("orders", "reporting", &obj_by_id, &obj_by_name), None);
+
+        // 2. Temp SQLite: T304 -> view0 -> view1 -> ... -> view11 (13 nodes, 12 edges), capped & cyclic
+        let sq_path = std::env::temp_dir().join(format!("p_er_deep_{}.sqlite", uuid::Uuid::new_v4()));
+        let sq = make_local_profile(EngineKind::Sqlite, &sq_path);
+
+        let mut ddl = String::from(
+            "CREATE TABLE T304 (id INTEGER PRIMARY KEY); \
+             CREATE VIEW view0 AS SELECT id FROM T304; ",
+        );
+        for i in 1..=11 {
+            ddl.push_str(&format!(
+                "CREATE VIEW view{} AS SELECT id FROM view{}; ",
+                i,
+                i - 1
+            ));
+        }
+        // Cyclic views (must not hang BFS)
+        ddl.push_str(
+            "CREATE VIEW cyc_a AS SELECT id FROM cyc_b; \
+             CREATE VIEW cyc_b AS SELECT id FROM cyc_a;",
+        );
+        dispatcher::execute_query(&sq, Some("main"), &ddl, 100, false, false)
+            .await
+            .unwrap();
+
+        // Full upstream from leaf view11 (max_objects = 0)
+        let up_full = build_er_lineage_scoped(&sq, "main", 0, Some("main.view11"), None)
+            .await
+            .unwrap();
+        assert_eq!(up_full.nodes.len(), 13, "Expected all 13 upstream nodes, got: {:?}", up_full.nodes.iter().map(|n| &n.id).collect::<Vec<_>>());
+        assert_eq!(up_full.edges.iter().filter(|e| e.kind == "lineage").count(), 12);
+
+        // Full transitive downstream from root table T304 (max_objects = 0)
+        let down_full = build_er_lineage_scoped(&sq, "main", 0, Some("main.T304"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            down_full.nodes.len(),
+            13,
+            "Expected all 13 transitive downstream nodes from main.T304, got: {:?}",
+            down_full.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            down_full.edges.iter().filter(|e| e.kind == "lineage").count(),
+            12
+        );
+        assert!(down_full.nodes.iter().any(|n| n.id == "main.view11"));
+
+        // Exact budget when capped (max_objects = 5 -> T304 + view0..=view3, 4 edges)
+        let down_capped = build_er_lineage_scoped(&sq, "main", 5, Some("main.T304"), None)
+            .await
+            .unwrap();
+        assert_eq!(down_capped.nodes.len(), 5);
+        assert_eq!(down_capped.edges.iter().filter(|e| e.kind == "lineage").count(), 4);
+        assert!(down_capped.nodes.iter().any(|n| n.id == "main.view3"));
+        assert!(!down_capped.nodes.iter().any(|n| n.id == "main.view4"));
+
+        // Exact budget = 1
+        let down_one = build_er_lineage_scoped(&sq, "main", 1, Some("main.T304"), None)
+            .await
+            .unwrap();
+        assert_eq!(down_one.nodes.len(), 1);
+        assert_eq!(down_one.edges.len(), 0);
+
+        // Cycle terminates cleanly with max_objects = 0 and keeps cycle edges
+        let cyc = build_er_lineage_scoped(&sq, "main", 0, Some("main.cyc_a"), None)
+            .await
+            .unwrap();
+        assert_eq!(cyc.nodes.len(), 2);
+        assert!(cyc.edges.iter().any(|e| e.from_id == "main.cyc_b" && e.to_id == "main.cyc_a"));
+        assert!(cyc.edges.iter().any(|e| e.from_id == "main.cyc_a" && e.to_id == "main.cyc_b"));
+
+        // 3. Multi-schema DuckDB: same-schema preference, explicit schema (incl. missing), unique bare, and ambiguous bare
+        let duck_path = std::env::temp_dir().join(format!("p_er_schemas_{}.duckdb", uuid::Uuid::new_v4()));
+        let duck = make_local_profile(EngineKind::Duckdb, &duck_path);
+        dispatcher::execute_query(
+            &duck,
+            None,
+            "CREATE SCHEMA sales; \
+             CREATE SCHEMA archive; \
+             CREATE SCHEMA reporting; \
+             CREATE SCHEMA ghost; \
+             CREATE TABLE main.orders (id INTEGER); \
+             CREATE TABLE sales.orders (id INTEGER); \
+             CREATE TABLE archive.orders (id INTEGER); \
+             CREATE TABLE ghost.orders (id INTEGER); \
+             CREATE TABLE main.unique_src (id INTEGER); \
+             CREATE VIEW reporting.vw_explicit_archive AS SELECT id FROM archive.orders; \
+             CREATE VIEW reporting.vw_ambig_bare AS SELECT id FROM orders; \
+             CREATE VIEW reporting.vw_unique_bare AS SELECT id FROM unique_src; \
+             CREATE VIEW reporting.vw_missing_schema AS SELECT id FROM ghost.orders; \
+             DROP TABLE ghost.orders; \
+             DROP SCHEMA ghost; \
+             SET schema = 'sales'; \
+             CREATE VIEW vw_sales_bare AS SELECT id FROM orders;",
+            100,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Focusing archive.orders must link ONLY reporting.vw_explicit_archive (NEVER sales.vw_sales_bare, reporting.vw_ambig_bare, or vw_missing_schema!)
+        let arch_graph = build_er_lineage_scoped(&duck, "", 0, Some("archive.orders"), None)
+            .await
+            .unwrap();
+        assert!(arch_graph.nodes.iter().any(|n| n.id == "reporting.vw_explicit_archive"));
+        assert!(
+            !arch_graph.nodes.iter().any(|n| n.id == "sales.vw_sales_bare"),
+            "archive.orders must NOT pull in sales.vw_sales_bare: {:?}",
+            arch_graph.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+        );
+        assert!(
+            !arch_graph.nodes.iter().any(|n| n.id == "reporting.vw_ambig_bare"),
+            "Ambiguous bare `orders` in reporting.vw_ambig_bare must NOT bind to archive.orders"
+        );
+        assert!(
+            !arch_graph.nodes.iter().any(|n| n.id == "reporting.vw_missing_schema"),
+            "Explicit missing ghost.orders must NOT bind to archive.orders"
+        );
+
+        // Focusing reporting.vw_ambig_bare must NOT arbitrarily pull in main.orders, sales.orders, or archive.orders
+        let ambig_graph = build_er_lineage_scoped(&duck, "", 0, Some("reporting.vw_ambig_bare"), None)
+            .await
+            .unwrap();
+        assert_eq!(ambig_graph.nodes.len(), 1);
+        assert!(ambig_graph.edges.is_empty());
+
+        // Unique bare ref in another schema resolves to main.unique_src
+        let uniq_graph = build_er_lineage_scoped(&duck, "", 0, Some("reporting.vw_unique_bare"), None)
+            .await
+            .unwrap();
+        assert!(uniq_graph.edges.iter().any(|e| e.from_id == "main.unique_src" && e.to_id == "reporting.vw_unique_bare"));
+
+        // Explicit missing schema in reporting.vw_missing_schema must NOT fall back to any other schema's orders
+        let miss_graph = build_er_lineage_scoped(&duck, "", 0, Some("reporting.vw_missing_schema"), None)
+            .await
+            .unwrap();
+        assert_eq!(miss_graph.nodes.len(), 1);
+        assert!(miss_graph.edges.is_empty());
+
+        // Same-schema bare reference in sales.vw_sales_bare prefers sales.orders (in both builders!)
+        let sales_graph = build_er_lineage_scoped(&duck, "", 0, Some("sales.vw_sales_bare"), None)
+            .await
+            .unwrap();
+        assert!(sales_graph.edges.iter().any(|e| e.from_id == "sales.orders" && e.to_id == "sales.vw_sales_bare"));
+        assert!(!sales_graph.edges.iter().any(|e| e.from_id == "archive.orders"));
+        assert!(!sales_graph.edges.iter().any(|e| e.from_id == "main.orders"));
+
+        let mut stems = HashSet::new();
+        stems.insert("vw_sales_bare".to_string());
+        stems.insert("vw_ambig_bare".to_string());
+        stems.insert("vw_explicit_archive".to_string());
+        stems.insert("vw_unique_bare".to_string());
+        stems.insert("vw_missing_schema".to_string());
+        let target_graph = build_er_lineage_for_targets(&duck, "", &stems, 0)
+            .await
+            .unwrap();
+        assert!(target_graph.edges.iter().any(|e| e.from_id == "sales.orders" && e.to_id == "sales.vw_sales_bare"));
+        assert!(target_graph.edges.iter().any(|e| e.from_id == "archive.orders" && e.to_id == "reporting.vw_explicit_archive"));
+        assert!(target_graph.edges.iter().any(|e| e.from_id == "main.unique_src" && e.to_id == "reporting.vw_unique_bare"));
+        assert!(
+            !target_graph.edges.iter().any(|e| e.to_id == "reporting.vw_ambig_bare"),
+            "build_er_lineage_for_targets must NOT bind ambiguous bare `orders` in reporting.vw_ambig_bare: {:?}",
+            target_graph.edges
+        );
+        assert!(
+            !target_graph.edges.iter().any(|e| e.to_id == "reporting.vw_missing_schema"),
+            "build_er_lineage_for_targets must NOT bind missing explicit ghost.orders: {:?}",
+            target_graph.edges
+        );
+
+        let _ = std::fs::remove_file(&sq_path);
+        let _ = std::fs::remove_file(&duck_path);
     }
 }

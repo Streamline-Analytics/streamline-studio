@@ -7,7 +7,7 @@ interface Props {
   initial?: ConnectionProfile | null;
   existingGroups?: string[];
   existingConnections?: ConnectionProfile[];
-  onSave: (profile: ConnectionProfile) => Promise<void>;
+  onSave: (profile: ConnectionProfile, clearSecrets?: boolean) => Promise<void>;
   onSaveMany?: (profiles: ConnectionProfile[]) => Promise<void>;
   onClose: () => void;
 }
@@ -62,6 +62,13 @@ interface PbiWorkspaceOption {
   tenant_id?: string;
   user_principal_name?: string;
 }
+
+interface FabricWorkspaceChoice {
+  id: string;
+  display_name: string;
+}
+
+const workspaceId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 function normalizePbiHost(raw: string): string {
   const trimmed = raw.trim();
@@ -156,12 +163,30 @@ export const ConnectionModal: React.FC<Props> = ({
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [clearSecrets, setClearSecrets] = useState(false);
   const [localInstances, setLocalInstances] = useState<LocalPbiInstance[]>([]);
   const [pbiWorkspaces, setPbiWorkspaces] = useState<PbiWorkspaceOption[]>([]);
   const [selectedWsIds, setSelectedWsIds] = useState<Set<string>>(new Set());
   const [wsSearch, setWsSearch] = useState("");
   const [pbiModels, setPbiModels] = useState<string[]>([]);
   const [browsingPbi, setBrowsingPbi] = useState(false);
+  const [fabricChoices, setFabricChoices] = useState<{ account: string; rows: FabricWorkspaceChoice[] }>();
+  const [loadingFabric, setLoadingFabric] = useState(false);
+  const account = JSON.stringify([form.engine, form.auth_mode, form.group, form.username, form.tenant_id]);
+  const choices = fabricChoices?.account === account ? fabricChoices.rows : [];
+  const browseFabric = async () => {
+    setLoadingFabric(true);
+    setTestMsg(null);
+    try {
+      const rows = await invoke<FabricWorkspaceChoice[]>("list_fabric_workspace_choices", { profile: form });
+      setFabricChoices({ account, rows });
+      if (!rows.length) setTestMsg({ ok: false, text: "No Fabric workspaces are visible to this account." });
+    } catch (e) {
+      setTestMsg({ ok: false, text: String(e) });
+    } finally {
+      setLoadingFabric(false);
+    }
+  };
   const [signingIn, setSigningIn] = useState(false);
 
   const handleBrowserSignIn = async () => {
@@ -232,10 +257,15 @@ export const ConnectionModal: React.FC<Props> = ({
     }
   };
 
-  const handleSelectPbiWorkspace = async (wsName: string) => {
+  const handleSelectPbiWorkspace = async (workspace: PbiWorkspaceOption) => {
+    const wsName = workspace.name;
+    const changed = form.warehouse ? form.warehouse !== workspace.id : normalizePbiHost(form.host) !== normalizePbiHost(wsName);
     const nextForm: ConnectionProfile = {
       ...form,
       host: wsName,
+      warehouse: workspace.id,
+      database: changed ? "" : form.database,
+      catalog: changed ? "" : form.catalog,
       name: form.name.trim() ? form.name : wsName,
     };
     setForm(nextForm);
@@ -246,7 +276,7 @@ export const ConnectionModal: React.FC<Props> = ({
       const models = await invoke<string[]>("list_databases", { profile: nextForm });
       setPbiModels(models);
       if (models.length === 1 && !nextForm.database.trim()) {
-        setForm((f) => ({ ...f, database: models[0] }));
+        setForm((f) => f.warehouse === workspace.id && !f.database ? { ...f, database: models[0] } : f);
       }
     } catch (e) {
       setTestMsg({ ok: false, text: String(e) });
@@ -333,13 +363,17 @@ export const ConnectionModal: React.FC<Props> = ({
   };
 
   const handleSave = async () => {
+    if (form.engine === "fabric" && form.warehouse.trim() && !workspaceId.test(form.warehouse.trim())) {
+      setTestMsg({ ok: false, text: "Choose a Fabric workspace, enter its GUID or leave the field blank for automatic matching." });
+      return;
+    }
     if (!form.name.trim()) {
       setTestMsg({ ok: false, text: "Please enter a connection name." });
       return;
     }
     setSaving(true);
     try {
-      await onSave(form);
+      await onSave(form.engine === "fabric" ? { ...form, warehouse: form.warehouse.trim() } : form, clearSecrets);
       onClose();
     } catch (e) {
       setTestMsg({ ok: false, text: String(e) });
@@ -647,7 +681,10 @@ export const ConnectionModal: React.FC<Props> = ({
                       className="text-input"
                       placeholder="powerbi://api.powerbi.com/v1.0/myorg/MyWorkspace  or  My Workspace"
                       value={form.host}
-                      onChange={(e) => setForm({ ...form, host: e.target.value })}
+                      onChange={(e) => {
+                        setPbiModels([]);
+                        setForm({ ...form, host: e.target.value, warehouse: "", catalog: "" });
+                      }}
                     />
                     {pbiWorkspaces.length > 0 && (() => {
                       const existingHosts = new Set<string>();
@@ -729,7 +766,7 @@ export const ConnectionModal: React.FC<Props> = ({
                               const alreadySaved =
                                 existingHosts.has(w.id.trim().toLowerCase()) ||
                                 existingHosts.has(normalizePbiHost(w.name));
-                              const isCurrent = form.host === w.name;
+                              const isCurrent = form.warehouse ? form.warehouse === w.id : form.host === w.name;
                               return (
                                 <div
                                   key={w.id}
@@ -760,7 +797,7 @@ export const ConnectionModal: React.FC<Props> = ({
                                   )}
                                   <button
                                     type="button"
-                                    onClick={() => void handleSelectPbiWorkspace(w.name)}
+                                    onClick={() => void handleSelectPbiWorkspace(w)}
                                     style={{
                                       border: "none",
                                       background: "transparent",
@@ -903,7 +940,7 @@ export const ConnectionModal: React.FC<Props> = ({
                   className="text-input"
                   placeholder="xxxx.datawarehouse.fabric.microsoft.com or localhost"
                   value={form.host}
-                  onChange={(e) => setForm({ ...form, host: e.target.value })}
+                  onChange={(e) => setForm({ ...form, host: e.target.value, warehouse: "" })}
                 />
               </div>
 
@@ -926,6 +963,36 @@ export const ConnectionModal: React.FC<Props> = ({
                   onChange={(e) => setForm({ ...form, port: Number(e.target.value) || 1433 })}
                 />
               </div>
+
+              {form.engine === "fabric" && (
+                <div className="form-field full">
+                  <label htmlFor="fabric-workspace-id">Fabric workspace ID (optional)</label>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      id="fabric-workspace-id"
+                      className="text-input"
+                      value={form.warehouse}
+                      placeholder="Automatic matching by SQL server and database"
+                      onChange={(event) => setForm({ ...form, warehouse: event.target.value })}
+                    />
+                    {(form.auth_mode === "entra_sso" || form.auth_mode === "azure_cli" || form.auth_mode === "access_token") &&
+                      <button type="button" className="btn" disabled={loadingFabric}
+                        onClick={() => void browseFabric()}>
+                        {loadingFabric ? "Loading…" : "Browse workspaces"}
+                      </button>}
+                  </div>
+                  {choices.length > 0 && (
+                    <select aria-label="Choose Fabric workspace" className="select-input"
+                      value={form.warehouse}
+                      onChange={(event) => setForm({ ...form, warehouse: event.target.value })}>
+                      <option value="">Automatic matching</option>
+                      {form.warehouse && !choices.some(ws => ws.id === form.warehouse) &&
+                        <option disabled value={form.warehouse}>Current ID is absent from this account</option>}
+                      {choices.map(ws => <option key={ws.id} value={ws.id}>{ws.display_name} · {ws.id}</option>)}
+                    </select>
+                  )}
+                </div>
+              )}
 
               {(form.auth_mode === "entra_sso" || form.auth_mode === "azure_cli") && (
                 <div className="form-field full" style={{ display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", borderRadius: 6, background: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
@@ -1722,6 +1789,15 @@ export const ConnectionModal: React.FC<Props> = ({
           )}
         </div>
 
+        {initial && (initial.ssh_enabled || ["sql_auth", "access_token", "pat", "aws_keys", "mother_duck", "google_sso", "service_account"].includes(initial.auth_mode)) && (
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", margin: "8px 0" }}>
+            Leave credential fields blank to keep saved values for the same account and endpoint.
+            <label style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4 }}>
+              <input type="checkbox" checked={clearSecrets} onChange={(e) => setClearSecrets(e.target.checked)} />
+              Clear saved credentials for this connection on save. New values will replace them.
+            </label>
+          </div>
+        )}
         {testMsg && (
           <div
             style={{

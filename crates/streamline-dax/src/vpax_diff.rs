@@ -328,6 +328,18 @@ pub fn diff_vpax_reports(before: &VertiPaqReport, after: &VertiPaqReport) -> Vpa
                 .fold(0u64, u64::saturating_add),
         );
 
+    // M12: Suppress misleading memory deltas when either capture had incomplete storage DMV metrics
+    let storage_incomplete =
+        !before.summary.storage_metrics_complete || !after.summary.storage_metrics_complete;
+    let (size_delta_bytes, size_delta_pct) = if storage_incomplete {
+        (0, 0.0)
+    } else {
+        (
+            signed_delta(before.summary.total_size_bytes, after.summary.total_size_bytes),
+            pct_delta(before.summary.total_size_bytes, after.summary.total_size_bytes),
+        )
+    };
+
     let summary = VpaxDiffSummary {
         before_model: before.summary.model_name.clone(),
         after_model: after.summary.model_name.clone(),
@@ -335,14 +347,8 @@ pub fn diff_vpax_reports(before: &VertiPaqReport, after: &VertiPaqReport) -> Vpa
         after_collected_at: after.summary.collected_at_utc.clone(),
         before_size_bytes: before.summary.total_size_bytes,
         after_size_bytes: after.summary.total_size_bytes,
-        size_delta_bytes: signed_delta(
-            before.summary.total_size_bytes,
-            after.summary.total_size_bytes,
-        ),
-        size_delta_pct: pct_delta(
-            before.summary.total_size_bytes,
-            after.summary.total_size_bytes,
-        ),
+        size_delta_bytes,
+        size_delta_pct,
         before_table_count: before.summary.table_count,
         after_table_count: after.summary.table_count,
         table_count_delta: after.summary.table_count as i64 - before.summary.table_count as i64,
@@ -362,6 +368,7 @@ pub fn diff_vpax_reports(before: &VertiPaqReport, after: &VertiPaqReport) -> Vpa
         ri_violations_delta: signed_delta(ri_before, ri_after),
         diagnostics_resolved: resolved.len(),
         diagnostics_added: added.len(),
+        storage_metrics_incomplete: storage_incomplete,
     };
 
     VpaxDiffReport {
@@ -430,6 +437,10 @@ mod tests {
                 max_table_rows: 1_000_000,
                 dmv_only: true,
                 collection_ms: 100,
+                storage_metrics_complete: true,
+                ri_checked_count: 0,
+                ri_skipped_count: 0,
+                ri_failed_count: 0,
             },
             tables: vec![VertiPaqTableMetric {
                 table_name: "Sales".into(),

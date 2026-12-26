@@ -1,6 +1,6 @@
 [package]
 name = "streamline-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Pure-Rust 13-engine SQL & DAX core, Power BI VertiPaq/XMLA, native Browser SSO, Execution Plan parser, Export/Import & BYOK AI Copilot for Streamline Studio"
 license = "MS-PL"
@@ -38,3 +38,6 @@ tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_j
 tokio-util = { version = "0.7", features = ["compat"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

@@ -771,153 +771,210 @@ pub async fn fetch_fabric_report_definition(
 }
 
 /// Lightweight Microsoft Fabric workspace descriptor (`GET /v1/workspaces`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct FabricWorkspaceInfo {
     pub id: String,
     pub display_name: String,
 }
 
-/// List all Microsoft Fabric workspaces accessible to the caller (`GET https://api.fabric.microsoft.com/v1/workspaces`),
-/// following bounded `continuationUri` pagination (up to 5 pages).
-pub async fn list_fabric_workspaces(fabric_token: &str) -> Result<Vec<FabricWorkspaceInfo>, String> {
-    let client = build_http_client()?;
-    let mut next_url = Some(format!("{}/workspaces", FABRIC_API_BASE));
-    let mut out = Vec::new();
-    let mut pages = 0usize;
-
-    while let Some(url) = next_url.take() {
-        if pages >= 5 {
-            break;
-        }
-        pages += 1;
-        validate_microsoft_https_url(&url)?;
-        let resp = client
-            .get(&url)
-            .bearer_auth(fabric_token)
-            .send()
-            .await
-            .map_err(|e| format!("Fabric workspaces list request failed: {}", e))?;
-        let status = resp.status();
-        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
-        let val: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Invalid Fabric workspaces JSON (HTTP {}): {}", status, e))?;
-        if !status.is_success() {
-            return Err(extract_pbi_error(&val, status.as_u16()));
-        }
-        if let Some(arr) = val.get("value").and_then(|v| v.as_array()) {
-            for ws in arr {
-                let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let display_name = ws
-                    .get("displayName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !id.is_empty() && !display_name.is_empty() {
-                    out.push(FabricWorkspaceInfo { id, display_name });
-                }
-            }
-        }
-        if let Some(cont) = val
-            .get("continuationUri")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+/// Keep the original endpoint, scope and filters on every page. Only the opaque token
+/// is taken from the server's continuation link, never a new bearer-token destination.
+fn fabric_next_token(page: &Value, base: &url::Url) -> Result<Option<String>, String> {
+    let token = page
+        .get("continuationToken")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty());
+    let uri = page
+        .get("continuationUri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(uri) = uri {
+        let next = validate_microsoft_https_url(uri)
+            .map_err(|_| "Fabric returned an invalid continuation URL.")?;
+        if next.origin() != base.origin()
+            || !next
+                .path()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(base.path().trim_end_matches('/'))
         {
-            if validate_microsoft_https_url(cont).is_ok() {
-                next_url = Some(cont.to_string());
-            }
+            return Err("Fabric continuation URL changed the requested collection.".into());
+        }
+        if token.is_none() {
+            return next
+                .query_pairs()
+                .find(|(key, val)| key.eq_ignore_ascii_case("continuationToken") && !val.is_empty())
+                .map(|(_, val)| Some(val.into_owned()))
+                .ok_or_else(|| "Fabric continuation URL omitted its token.".into());
         }
     }
-    Ok(out)
+    Ok(token.map(str::to_owned))
 }
 
-/// List Microsoft Fabric items of a given type (`Notebook`, `DataPipeline`, `Report`, `Lakehouse`, etc.)
-/// in a workspace (`GET https://api.fabric.microsoft.com/v1/workspaces/{wid}/items?type=...`),
-/// including items inside nested workspace folders and following bounded `continuationUri` pagination.
+async fn fabric_list_pages<F, Fut>(
+    base: url::Url,
+    mut fetch: F,
+) -> Result<Option<Vec<FabricWorkspaceItem>>, String>
+where
+    F: FnMut(url::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>, String>>,
+{
+    let mut tokens = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut url = base.clone();
+    loop {
+        let Some(page) = fetch(url).await? else {
+            return if tokens.is_empty() {
+                Ok(None)
+            } else {
+                Err("Incomplete Fabric list. A continuation page returned HTTP 404.".into())
+            };
+        };
+        let items = page["value"]
+            .as_array()
+            .ok_or("Invalid Fabric list response (expected value array).")?;
+        for item in items {
+            let field = |name: &str| item[name].as_str().unwrap_or("").trim().to_owned();
+            let id = field("id");
+            let display_name = field("displayName");
+            if id.is_empty() || display_name.is_empty() {
+                return Err("Invalid Fabric list entry (missing id or displayName).".into());
+            }
+            if ids.insert(id.to_ascii_lowercase()) {
+                out.push(FabricWorkspaceItem {
+                    id,
+                    display_name,
+                    item_type: field("type"),
+                    description: field("description"),
+                });
+            }
+        }
+        let Some(token) = fabric_next_token(&page, &base)? else {
+            return Ok(Some(out));
+        };
+        if !tokens.insert(token.clone()) {
+            return Err("Incomplete Fabric list (repeated continuation token).".into());
+        }
+        url = base.clone();
+        url.query_pairs_mut()
+            .append_pair("continuationToken", &token);
+    }
+}
+
+mod fabric_http;
+pub use fabric_http::fabric_sql_host_matches;
+
+async fn fabric_list(
+    fabric_token: &str,
+    base: url::Url,
+) -> Result<Option<Vec<FabricWorkspaceItem>>, String> {
+    fabric_list_pages(base, |url| fabric_http::list_page(url, fabric_token)).await
+}
+
+pub async fn list_fabric_workspaces(
+    fabric_token: &str,
+) -> Result<Vec<FabricWorkspaceInfo>, String> {
+    let url = validate_microsoft_https_url(&format!("{}/workspaces", FABRIC_API_BASE))?;
+    Ok(fabric_list(fabric_token, url)
+        .await?
+        .ok_or("Fabric workspace discovery returned HTTP 404.")?
+        .into_iter()
+        .map(|ws| FabricWorkspaceInfo {
+            id: ws.id,
+            display_name: ws.display_name,
+        })
+        .collect())
+}
+
+/// Enumerate the whole workspace, including nested folders and every continuation page.
 pub async fn list_fabric_workspace_items(
     fabric_token: &str,
     workspace_id: &str,
     item_type: Option<&str>,
 ) -> Result<Vec<FabricWorkspaceItem>, String> {
+    try_list_fabric_workspace_items(fabric_token, workspace_id, item_type).await?
+        .ok_or_else(|| "Fabric inventory returned HTTP 404. Check the workspace and signed-in account.".into())
+}
+
+/// Only a 404 on the first request marks the inventory as unavailable.
+/// A missing subsequent page is a failed scan, never an empty workspace.
+pub async fn try_list_fabric_workspace_items(
+    fabric_token: &str,
+    workspace_id: &str,
+    item_type: Option<&str>,
+) -> Result<Option<Vec<FabricWorkspaceItem>>, String> {
     let wid = validate_guid(workspace_id, "Workspace")?;
-    let first_url = match item_type.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => {
-            if !t.chars().all(|c| c.is_ascii_alphanumeric()) || t.len() > 64 {
-                return Err(format!("Invalid Fabric item type '{}'.", t));
-            }
-            format!("{}/workspaces/{}/items?type={}", FABRIC_API_BASE, wid, t)
+    let mut url =
+        validate_microsoft_https_url(&format!("{}/workspaces/{}/items", FABRIC_API_BASE, wid))?;
+    url.query_pairs_mut().append_pair("recursive", "true");
+    if let Some(t) = item_type.map(str::trim).filter(|s| !s.is_empty()) {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric()) || t.len() > 64 {
+            return Err("Invalid Fabric item type.".into());
         }
-        None => format!("{}/workspaces/{}/items", FABRIC_API_BASE, wid),
-    };
-    let client = build_http_client()?;
+        url.query_pairs_mut().append_pair("type", t);
+    }
+    fabric_list(fabric_token, url).await
+}
 
-    let mut out = Vec::new();
-    let mut next_url = Some(first_url);
-    let mut pages = 0usize;
+#[cfg(test)]
+mod fabric_listing_tests {
+    use super::*;
 
-    while let Some(url) = next_url.take() {
-        if pages >= 5 {
-            break;
-        }
-        pages += 1;
-        validate_microsoft_https_url(&url)?;
-        let resp = client
-            .get(&url)
-            .bearer_auth(fabric_token)
-            .send()
-            .await
-            .map_err(|e| format!("Fabric items list request failed: {}", e))?;
-        let status = resp.status();
-        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
-        let val: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Invalid Fabric items JSON (HTTP {}): {}", status, e))?;
-        if !status.is_success() {
-            return Err(extract_pbi_error(&val, status.as_u16()));
-        }
+    #[tokio::test]
+    async fn follows_uri_and_token_beyond_five_pages_and_preserves_filters() {
+        let base = url::Url::parse(
+            "https://api.fabric.microsoft.com/v1/workspaces/w/items?recursive=true&type=Notebook",
+        )
+        .unwrap();
+        let mut page = 0;
+        let items = fabric_list_pages(base.clone(), |url| {
+            let params: HashMap<_,_> = url.query_pairs().collect();
+            assert_eq!(params["recursive"], "true");
+            assert_eq!(params["type"], "Notebook");
+            if page != 0 { assert_eq!(params["continuationToken"], format!("{}+/=", page)); }
+            page += 1;
+            let mut obj = json!({"value":[{"id":page.to_string(),"displayName":"same name","type":"Notebook"},
+                                         {"id":"1","displayName":"same name","type":"Notebook"}]});
+            if page == 1 {
+                obj["continuationUri"] = json!(format!("{}&continuationToken=1%2B%2F%3D", base));
+            } else if page < 7 {
+                obj["continuationToken"] = json!(format!("{}+/=", page));
+            }
+            std::future::ready(Ok(Some(obj)))
+        }).await.unwrap().unwrap();
+        assert_eq!(items.len(), 7);
+    }
 
-        if let Some(arr) = val.get("value").and_then(|v| v.as_array()) {
-            for item in arr {
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let display_name = item
-                    .get("displayName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let itype = item
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let description = item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !id.is_empty() && !display_name.is_empty() {
-                    out.push(FabricWorkspaceItem {
-                        id,
-                        display_name,
-                        item_type: itype,
-                        description,
-                    });
-                }
-            }
-        }
-        if let Some(cont) = val
-            .get("continuationUri")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if validate_microsoft_https_url(cont).is_ok() {
-                next_url = Some(cont.to_string());
-            }
+    #[tokio::test]
+    async fn missing_workspace_empty_inventory_and_broken_page_are_distinct() {
+        let base = url::Url::parse("https://api.fabric.microsoft.com/v1/workspaces").unwrap();
+        let missing = fabric_list_pages(base.clone(), |_| std::future::ready(Ok(None))).await.unwrap();
+        assert!(missing.is_none());
+        let empty = fabric_list_pages(base.clone(), |_| std::future::ready(Ok(Some(json!({"value":[]}))))).await.unwrap();
+        assert!(empty.unwrap().is_empty());
+        let interrupted = fabric_list_pages(base, |u| std::future::ready(Ok(
+            u.query().is_none().then(|| json!({"value":[],"continuationToken":"next"}))
+        ))).await;
+        assert!(interrupted.unwrap_err().contains("continuation page"));
+    }
+
+    #[tokio::test]
+    async fn never_reports_a_broken_or_looping_list_as_complete() {
+        let base = url::Url::parse("https://api.fabric.microsoft.com/v1/workspaces").unwrap();
+        for bad in [
+            json!({}),
+            json!({"value":[],"continuationToken":"repeated"}),
+            json!({"value":[],"continuationUri":"https://example.org/v1/workspaces"}),
+            json!({"value":[],"continuationUri":"https://api.fabric.microsoft.com/v1/other"}),
+        ] {
+            assert!(
+                fabric_list_pages(base.clone(), |_| std::future::ready(Ok(Some(bad.clone()))))
+                    .await
+                    .is_err()
+            );
         }
     }
-    Ok(out)
 }
 
 /// Shared bounded Fabric `getDefinition` fetcher for Reports, Notebooks (`format=ipynb`), and Data Pipelines.
@@ -932,7 +989,7 @@ pub async fn fetch_fabric_definition_parts(
     let wid = validate_guid(workspace_id, "Workspace")?;
     let iid = validate_guid(item_id, "Item")?;
     let allowed_res = match resource_plural {
-        "reports" | "notebooks" | "dataPipelines" | "items" => resource_plural,
+        "reports" | "notebooks" | "dataPipelines" | "copyJobs" | "items" => resource_plural,
         other => return Err(format!("Unsupported Fabric resource '{}'.", other)),
     };
     let url = match format_param.map(str::trim).filter(|s| !s.is_empty()) {
@@ -950,150 +1007,7 @@ pub async fn fetch_fabric_definition_parts(
             FABRIC_API_BASE, wid, allowed_res, iid
         ),
     };
-    validate_microsoft_https_url(&url)?;
-    let client = build_http_client()?;
-
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(fabric_token)
-        .header("Content-Length", "0")
-        .send()
-        .await
-        .map_err(|e| format!("Fabric getDefinition request failed: {}", e))?;
-
-    if resp.status().as_u16() == 429 {
-        let wait_secs = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(3)
-            .clamp(1, 8);
-        drop(resp);
-        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-        resp = client
-            .post(&url)
-            .bearer_auth(fabric_token)
-            .header("Content-Length", "0")
-            .send()
-            .await
-            .map_err(|e| format!("Fabric getDefinition retry failed: {}", e))?;
-    }
-
-    let status = resp.status();
-    let loc_header = resp
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let op_id_header = resp
-        .headers()
-        .get("x-ms-operation-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let retry_after = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 4);
-
-    let initial_bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
-    let val = if status.as_u16() == 200 {
-        serde_json::from_slice::<Value>(&initial_bytes)
-            .map_err(|e| format!("Invalid Fabric getDefinition JSON: {}", e))?
-    } else if status.as_u16() == 202 {
-        // Long-running operation: poll status endpoint then fetch `/result`
-        let poll_url = if let Some(loc) = loc_header {
-            validate_microsoft_https_url(&loc)?;
-            loc
-        } else if let Some(op_id) = op_id_header {
-            let valid_op = validate_guid(&op_id, "Operation")?;
-            let u = format!("{}/operations/{}", FABRIC_API_BASE, valid_op);
-            validate_microsoft_https_url(&u)?;
-            u
-        } else {
-            return Err("Fabric getDefinition returned HTTP 202 without Location or x-ms-operation-id.".to_string());
-        };
-
-        let mut result_url = {
-            let mut parsed = url::Url::parse(&poll_url)
-                .map_err(|e| format!("Invalid Fabric LRO poll URL: {}", e))?;
-            let path_trimmed = parsed.path().trim_end_matches('/');
-            if !path_trimmed.ends_with("/result") {
-                parsed.set_path(&format!("{}/result", path_trimmed));
-            }
-            let u = parsed.to_string();
-            validate_microsoft_https_url(&u)?;
-            u
-        };
-        let mut succeeded = false;
-        // Progressive LRO polling: Fabric `getDefinition` typically finishes in 250-700ms even when
-        // the `Retry-After` header suggests 20s; poll fast first (300ms, 600ms, 1000ms, ...) so
-        // scanning 120 notebooks completes in ~15s instead of 2m45s!
-        let poll_delays_ms: [u64; 8] = [300, 600, 1000, 1500, 2000, 2500, 3000, 3500];
-        for (attempt, delay_ms) in poll_delays_ms.iter().enumerate() {
-            let _ = retry_after;
-            tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
-            let poll_resp = client
-                .get(&poll_url)
-                .bearer_auth(fabric_token)
-                .send()
-                .await
-                .map_err(|e| format!("Fabric LRO poll failed: {}", e))?;
-            let p_status = poll_resp.status();
-            let next_loc = poll_resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string());
-            let p_bytes = read_bounded_http_body(poll_resp, 4 * 1024 * 1024).await?;
-            if p_status.as_u16() == 429 && attempt < 6 {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                continue;
-            }
-            if !p_status.is_success() {
-                return Err(format!("Fabric LRO poll returned HTTP {}", p_status.as_u16()));
-            }
-            if let Ok(pv) = serde_json::from_slice::<Value>(&p_bytes) {
-                let st = pv.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if st.eq_ignore_ascii_case("Succeeded") {
-                    if let Some(nl) = next_loc {
-                        validate_microsoft_https_url(&nl)?;
-                        result_url = nl;
-                    }
-                    succeeded = true;
-                    break;
-                } else if st.eq_ignore_ascii_case("Failed") || st.eq_ignore_ascii_case("Cancelled") {
-                    return Err(format!("Fabric getDefinition LRO {}: {}", st, pv));
-                }
-            }
-        }
-        if !succeeded {
-            return Err("Fabric getDefinition timed out waiting for LRO completion.".to_string());
-        }
-        validate_microsoft_https_url(&result_url)?;
-        let res_resp = client
-            .get(&result_url)
-            .bearer_auth(fabric_token)
-            .send()
-            .await
-            .map_err(|e| format!("Fabric LRO result fetch failed: {}", e))?;
-        let r_status = res_resp.status();
-        let r_bytes = read_bounded_http_body(res_resp, MAX_REST_RESPONSE_BYTES).await?;
-        if !r_status.is_success() {
-            return Err(format!("Fabric LRO result returned HTTP {}", r_status.as_u16()));
-        }
-        serde_json::from_slice::<Value>(&r_bytes)
-            .map_err(|e| format!("Invalid Fabric LRO result JSON: {}", e))?
-    } else {
-        let msg = serde_json::from_slice::<Value>(&initial_bytes)
-            .map(|v| extract_pbi_error(&v, status.as_u16()))
-            .unwrap_or_else(|_| format!("Fabric getDefinition failed (HTTP {})", status.as_u16()));
-        return Err(msg);
-    };
-
+    let val = fabric_http::definition(validate_microsoft_https_url(&url)?, fabric_token).await?;
     Ok(decode_fabric_definition_parts(&val))
 }
 

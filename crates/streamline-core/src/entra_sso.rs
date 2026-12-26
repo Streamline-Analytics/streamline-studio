@@ -30,6 +30,7 @@ pub const TAG_SQL: &str = "entra_refresh_sql";
 pub const TAG_DATABRICKS: &str = "entra_refresh_databricks";
 pub const TAG_POWERBI: &str = "entra_refresh_powerbi_v2";
 pub const TAG_FABRIC: &str = "entra_refresh_fabric";
+const TAG_STORAGE: &str = "onelake_storage_access";
 
 fn client_id_for_tag(resource_tag: &str) -> &'static str {
     if resource_tag == TAG_POWERBI {
@@ -137,7 +138,10 @@ pub fn clear_cached_token_for_group(
 ) {
     let shared = shared_identity_key(profile_id, group, tenant_id, login_hint);
     if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
-        map.retain(|(id, tag), _| !(tag == resource_tag && (id == profile_id || id == &shared)));
+        map.retain(|(id, tag), _| {
+            let affected = tag == resource_tag || (tag == TAG_STORAGE && matches!(resource_tag, TAG_SQL | TAG_FABRIC));
+            !(affected && (id == profile_id || id == &shared))
+        });
     }
 }
 
@@ -149,16 +153,17 @@ pub fn clear_tokens_and_keychain_for_group(
     tenant_id: &str,
     login_hint: &str,
     resource_tag: &str,
-) {
+) -> Result<(), String> {
     let shared = shared_identity_key(profile_id, group, tenant_id, login_hint);
     clear_cached_token_for_group(profile_id, group, tenant_id, login_hint, resource_tag);
     if shared != "__ephemeral__" {
-        store::delete_secret_field(&shared, resource_tag);
+        store::delete_secret_field(&shared, resource_tag)?;
     }
     let pid = profile_id.trim();
     if !pid.is_empty() && pid != shared {
-        store::delete_secret_field(pid, resource_tag);
+        store::delete_secret_field(pid, resource_tag)?;
     }
+    Ok(())
 }
 
 fn cache_key(identity_key: &str, resource_tag: &str) -> (String, String) {
@@ -515,7 +520,7 @@ async fn interactive_sign_in_locked(
         &access_token,
         refresh_token.as_deref(),
         expires_in,
-    );
+    )?;
 
     Ok(access_token)
 }
@@ -526,16 +531,17 @@ fn persist_single_identity_token(
     access_token: &str,
     refresh_token: Option<&str>,
     exp_at: Instant,
-) {
+) -> Result<(), String> {
     if identity_key == "__ephemeral__" || identity_key.trim().is_empty() {
-        return;
+        return Ok(());
+    }
+    if let Some(rt) = refresh_token {
+        store::store_secret(identity_key, resource_tag, rt)?;
     }
     if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
         map.insert(cache_key(identity_key, resource_tag), (access_token.to_string(), exp_at));
     }
-    if let Some(rt) = refresh_token {
-        store::store_secret(identity_key, resource_tag, rt);
-    }
+    Ok(())
 }
 
 fn save_tokens_for_identity(
@@ -545,32 +551,142 @@ fn save_tokens_for_identity(
     access_token: &str,
     refresh_token: Option<&str>,
     expires_in: u64,
-) {
+) -> Result<(), String> {
     let ttl = expires_in.saturating_sub(120).max(60);
     let exp_at = Instant::now() + Duration::from_secs(ttl);
 
     // 1. Store strictly under `shared_key` (never "__ephemeral__" and never a duplicate shadow
     // entry under `profile_id`, so evicting `shared_key` on account switch immediately evicts all workspaces).
     if shared_key != "__ephemeral__" {
-        persist_single_identity_token(shared_key, resource_tag, access_token, refresh_token, exp_at);
+        persist_single_identity_token(shared_key, resource_tag, access_token, refresh_token, exp_at)?;
         let pid = profile_id.trim();
         if !pid.is_empty() && pid != shared_key {
             if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
                 map.remove(&cache_key(pid, resource_tag));
             }
-            store::delete_secret_field(pid, resource_tag);
+            // A normal group refresh should never probe a legacy per-profile
+            // credential. Retire it after successfully migrating a cached value.
+            if store::cached_secret(pid, resource_tag).is_some() {
+                store::delete_secret_field(pid, resource_tag)?;
+            }
         }
     }
 
-    // 2. Mirror under the exact cryptographic JWT `(tid, upn)` identity for BOTH interactive
-    // sign-in AND silent Keychain refresh so bulk-discovered workspaces stamped with `(tid, upn)`
-    // immediately hit the cache/Keychain with zero extra prompts.
-    if let (Some(jwt_tid), jwt_upn) = extract_jwt_identity(access_token) {
+    // Unsaved workspace discovery has no persistent profile of its own. A
+    // normal refresh, by contrast, must only rotate the existing item. Writing
+    // a second copy under a derived account can trigger a second Keychain prompt.
+    if shared_key == "__ephemeral__" {
+        let (Some(jwt_tid), jwt_upn) = extract_jwt_identity(access_token) else {
+            return Ok(());
+        };
         let jwt_key = shared_identity_key("", "", &jwt_tid, jwt_upn.as_deref().unwrap_or(""));
         if jwt_key != shared_key && jwt_key != "__ephemeral__" {
-            persist_single_identity_token(&jwt_key, resource_tag, access_token, refresh_token, exp_at);
+            persist_single_identity_token(&jwt_key, resource_tag, access_token, refresh_token, exp_at)?;
         }
     }
+    Ok(())
+}
+
+// Use identity claims only to check routing. The Microsoft services still
+// validate their own tokens. Never include account identifiers in errors.
+fn same_session_account(primary: &str, secondary: &str) -> bool {
+    let (Some(a), Some(x)) = extract_jwt_identity(primary) else { return false };
+    let (Some(b), Some(y)) = extract_jwt_identity(secondary) else { return false };
+    a.eq_ignore_ascii_case(&b) && x.eq_ignore_ascii_case(&y)
+}
+
+pub(crate) fn session_powerbi_token(profile: &crate::models::ConnectionProfile) -> Option<String> {
+    let tenant = normalize_tenant(&profile.tenant_id).ok()?;
+    let shared = shared_identity_key(&profile.id, &profile.group, &tenant, &profile.username);
+    lookup_cached_token(&profile.id, &shared, TAG_POWERBI)
+}
+
+/// Silent Fabric discovery is optional. Use only the primary session already
+/// opened by this profile and mint a token for the proper Fabric audience with
+/// the same client. No browser, credential reads or writes on this path.
+pub(crate) async fn session_fabric_token(
+    profile: &crate::models::ConnectionProfile,
+) -> Option<String> {
+    let primary_tag = match profile.engine {
+        crate::models::EngineKind::Fabric => TAG_SQL,
+        crate::models::EngineKind::PowerBi => TAG_POWERBI,
+        _ => return None,
+    };
+    let tenant = normalize_tenant(&profile.tenant_id).ok()?;
+    let shared = shared_identity_key(&profile.id, &profile.group, &tenant, &profile.username);
+    if shared == "__ephemeral__" || crate::headless_azure::enabled() {
+        return None;
+    }
+    let _guard = INTERACTIVE_SSO_LOCK.lock().await;
+    let primary = lookup_cached_token(&profile.id, &shared, primary_tag)?;
+    if let Some(fabric) = lookup_cached_token(&profile.id, &shared, TAG_FABRIC) {
+        if same_session_account(&primary, &fabric) {
+            return Some(fabric);
+        }
+    }
+    let (Some(tid), Some(_)) = extract_jwt_identity(&primary) else { return None };
+    let tid = uuid::Uuid::parse_str(&tid).ok()?.to_string();
+    let refresh = store::cached_secret(&shared, primary_tag)?;
+    let (access, _, lifetime) = refresh_with_token(
+        &tid, client_id_for_tag(primary_tag), "https://api.fabric.microsoft.com/.default", &refresh,
+    ).await.ok()?;
+    if !same_session_account(&primary, &access) {
+        return None;
+    }
+    if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
+        let expiry = Instant::now() + Duration::from_secs(lifetime.saturating_sub(120));
+        map.insert(cache_key(&shared, TAG_FABRIC), (access.clone(), expiry));
+    }
+    Some(access)
+}
+
+/// Reject an explicit Fabric sign-in that belongs to a different active user.
+pub(crate) fn check_fabric_account(
+    profile: &crate::models::ConnectionProfile,
+    token: &str,
+) -> Result<(), String> {
+    let tag = if profile.engine == crate::models::EngineKind::Fabric { TAG_SQL } else { TAG_POWERBI };
+    let tenant = normalize_tenant(&profile.tenant_id)?;
+    let shared = shared_identity_key(&profile.id, &profile.group, &tenant, &profile.username);
+    let Some(primary) = lookup_cached_token(&profile.id, &shared, tag) else { return Ok(()) };
+    let (a, x) = extract_jwt_identity(&primary);
+    let (b, y) = extract_jwt_identity(token);
+    if a.zip(b).is_some_and(|(a,b)| !a.eq_ignore_ascii_case(&b))
+        || x.zip(y).is_some_and(|(x,y)| !x.eq_ignore_ascii_case(&y)) {
+        clear_cached_token_for_group(&profile.id, &profile.group, &tenant, &profile.username, TAG_FABRIC);
+        return Err("Fabric sign-in differs from the active connection. Sign in again with the same account and tenant.".into());
+    }
+    Ok(())
+}
+
+/// OpenLineage is optional. Only use the existing in-memory session for this
+/// identity and public client. Never start browser SSO or another Keychain read.
+pub(crate) async fn cached_session_storage_token(
+    profile_id: &str,
+    group: &str,
+    tenant_id: &str,
+    login_hint: &str,
+) -> Result<String, String> {
+    let tenant = normalize_tenant(tenant_id)?;
+    let shared = shared_identity_key(profile_id, group, &tenant, login_hint);
+    if crate::headless_azure::enabled() || shared == "__ephemeral__" {
+        return Err("No active Entra session for OneLake.".into());
+    }
+    let _guard = INTERACTIVE_SSO_LOCK.lock().await;
+    if let Some(token) = lookup_cached_token(profile_id, &shared, TAG_STORAGE) {
+        return Ok(token);
+    }
+    let refresh = store::cached_secret(&shared, TAG_FABRIC)
+        .or_else(|| store::cached_secret(&shared, TAG_SQL))
+        .ok_or("OneLake requires an active Fabric or SQL session.")?;
+    let (token, _, lifetime) = refresh_with_token(
+        &tenant, ENTRA_PUBLIC_CLIENT_ID, "https://storage.azure.com/.default", &refresh,
+    ).await.map_err(|_| "Could not obtain OneLake access with the current Fabric session.")?;
+    if let Ok(mut map) = ACCESS_TOKEN_CACHE.lock() {
+        let expiry = Instant::now() + Duration::from_secs(lifetime.saturating_sub(120));
+        map.insert(cache_key(&shared, TAG_STORAGE), (token.clone(), expiry));
+    }
+    Ok(token)
 }
 
 /// Obtain a valid Entra ID access token for this connection (standalone / no folder group).
@@ -599,6 +715,9 @@ pub async fn get_access_token_for_group(
     scope: &str,
     resource_tag: &str,
 ) -> Result<String, String> {
+    if crate::headless_azure::enabled() {
+        return Err("Browser SSO disabled in --headless-azure mode. Select a saved Microsoft connection.".into());
+    }
     let tenant = normalize_tenant(tenant_id)?;
     let shared_key = shared_identity_key(profile_id, group, &tenant, login_hint);
 
@@ -627,7 +746,7 @@ pub async fn get_access_token_for_group(
     }
 
     for key_id in candidate_keys {
-        if let Some(rt) = store::load_secret(key_id, resource_tag) {
+        if let Some(rt) = store::try_load_secret(key_id, resource_tag)? {
             if !rt.trim().is_empty() {
                 if let Ok((at, new_rt, exp)) = refresh_with_token(&tenant, client_id, scope, &rt).await {
                     save_tokens_for_identity(
@@ -637,7 +756,7 @@ pub async fn get_access_token_for_group(
                         &at,
                         new_rt.as_deref().or(Some(&rt)),
                         exp,
-                    );
+                    )?;
                     return Ok(at);
                 }
             }
@@ -715,6 +834,16 @@ mod tests {
         assert_eq!(tid.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
         assert_eq!(upn.as_deref(), Some("alice@contoso.com"));
         assert_eq!(extract_jwt_identity("not-a-jwt"), (None, None));
+        let other_user = URL_SAFE_NO_PAD.encode(
+            br#"{"tid":"11111111-2222-3333-4444-555555555555","upn":"other@example.invalid"}"#,
+        );
+        let other_tenant = URL_SAFE_NO_PAD.encode(
+            br#"{"tid":"99999999-2222-3333-4444-555555555555","upn":"alice@contoso.com"}"#,
+        );
+        assert!(same_session_account(&jwt, &jwt));
+        assert!(!same_session_account(&jwt, &format!("h.{other_user}.s")));
+        assert!(!same_session_account(&jwt, &format!("h.{other_tenant}.s")));
+        assert!(!same_session_account("opaque", "opaque"));
     }
 
     #[test]

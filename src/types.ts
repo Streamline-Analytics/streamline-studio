@@ -127,7 +127,7 @@ export interface QueryResultPayload {
   data_scanned_bytes: number | null;
   plan_xml: string | null;
   plan_tree: PlanOperator | null;
-  plan_mode?: "estimated" | "actual" | null;
+  plan_mode?: "estimated" | "actual" | "cost_estimated" | "pipeline" | "logical" | null;
   missing_indexes?: MissingIndexHint[];
   server_timings?: ServerTimings | null;
   dax_plan?: DaxQueryPlan | null;
@@ -645,7 +645,12 @@ export interface ObjectItem {
     | "CALC_COLUMN"
     | "MEASURE_DEPS"
     | "NOTEBOOK"
-    | "PIPELINE";
+    | "PIPELINE"
+    | "COPY_JOB"
+    | "FABRIC_ITEM";
+  item_id?: string;
+  item_type?: string;
+  lineage_id?: string | null;
 }
 
 export interface ColumnItem {
@@ -672,6 +677,7 @@ export interface ImportPreview {
 export interface QueryTab {
   id: string;
   title: string;
+  definitionPreview?: "py" | "json";
   filePath?: string | null;
   dirty?: boolean;
   connectionId: string | null;
@@ -684,10 +690,14 @@ export interface QueryTab {
   preferredTimingsSubTab?: "se" | "physical" | "logical";
   activeResultSetIdx: number;
   failedRequest?: {
+    runId: number;
     connectionId: string;
     database: string;
     sql: string;
     planMode: "none" | "estimated" | "actual";
+    effectiveEstPlan: boolean;
+    effectiveActPlan: boolean;
+    maxRows: number;
     scalarPreview: boolean;
   } | null;
 }
@@ -817,6 +827,7 @@ export interface ErEdge {
 }
 
 export interface ErGraph {
+  warnings?: string[];
   database: string;
   nodes: ErNode[];
   edges: ErEdge[];
@@ -886,6 +897,9 @@ export interface UnusedModelAudit {
 }
 
 export interface E2eLineageNode {
+  sql_database?: string;
+  sql_reference_only?: boolean;
+  sql_origin?: import("../vscode-extension/src/sqlPreview").SqlOrigin;
   id: string;
   stage:
     | "source_system"
@@ -922,6 +936,8 @@ export interface E2eLineageEdge {
     | "code_writes_table"
     | "code_reads_table"
     | "code_calls_code"
+    | "code_maintains_table"
+    | "sql_inferred"
     | "sql_lineage"
     | "sql_fk"
     | "partition_source"
@@ -953,11 +969,24 @@ export interface AuthExpiredHint {
 }
 
 export interface ExplorerOrder {
+  revision?: number;
   folder_order: string[];
   connection_order: Record<string, string[]>;
 }
 
+export interface FabricCoverage {
+  total_items: number;
+  definitions_loaded: number;
+  unlinked_items: number;
+  unresolved_calls: number;
+  copy_destinations: number;
+  maintenance_only: number;
+  no_consumer: number;
+  gaps: Record<string, "definition_unavailable" | "no_static_links" | "maintenance_only" | "no_consumer">;
+}
+
 export interface E2eLineageGraph {
+  fabric_coverage?: FabricCoverage;
   title: string;
   focus_node: string | null;
   sql_engine: string | null;
@@ -985,9 +1014,9 @@ export interface MeasureEditSpec {
   measure_name: string;
   new_name?: string | null;
   expression: string;
-  description: string;
-  format_string: string;
-  display_folder: string;
+  description?: string | null;
+  format_string?: string | null;
+  display_folder?: string | null;
   is_hidden?: boolean | null;
   expected_revision?: string | null;
 }

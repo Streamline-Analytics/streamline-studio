@@ -2,7 +2,7 @@
 //!
 //! Discovers `SOURCE SYSTEMS ──► NOTEBOOKS / PIPELINES / PROCS / TASKS / MATVIEWS ──► SQL TABLES`:
 //! - **Tier 1:**
-//!   1. Microsoft Fabric: Fabric REST API Notebooks & Data Pipelines + T-SQL `sys.sql_modules` Procs/Functions
+//!   1. Microsoft Fabric: Fabric REST API Copy Jobs, Notebooks & Data Pipelines + T-SQL `sys.sql_modules` Procs/Functions
 //!   2. Databricks: Workspace REST API Notebooks (`/api/2.0/workspace/*`) & Jobs (`/api/2.1/jobs/list`) + SQL Routines
 //!   3. Snowflake: Tasks, Dynamic Tables, Streams, Procs/Functions, External Stages (S3/Azure/GCS)
 //!   4. AWS Athena / Glue: AWS Glue ETL Jobs (`GetJobs` via SigV4) + Athena/Glue S3 `LOCATION` External Sources
@@ -15,7 +15,7 @@
 //!  10. Trino / Starburst: Materialized Views & Cross-Catalog Federation detection
 //!  11. DuckDB / MotherDuck: `duckdb_databases()` (`ATTACH`) + `duckdb_views()` (`read_parquet`/`read_csv`/`s3://`)
 //!  12. SQLite: Triggers (`sqlite_master`) & `PRAGMA database_list` (`ATTACH DATABASE`)
-//!  13. Power BI / Fabric: Workspace Notebooks & Data Pipelines (in addition to M / Dataflows / Excel / SaaS)
+//!  13. Power BI / Fabric: Workspace Copy Jobs, Notebooks & Data Pipelines (in addition to M / Dataflows / Excel / SaaS)
 
 use crate::dispatcher;
 use crate::models::{ConnectionProfile, EngineKind};
@@ -28,8 +28,7 @@ use streamline_dax::models::{
     ExternalColumnLineageEdge, ExternalUpstreamEdge, ExternalUpstreamNode,
 };
 use streamline_dax::upstream_parser::{
-    extract_fabric_py_meta_and_sql, extract_ipynb_default_lakehouse, extract_ipynb_source,
-    materialize_code_lineage, parse_fabric_pipeline_json, parse_openlineage_events_json,
+    materialize_code_lineage, parse_openlineage_events_json,
     parse_python_or_notebook_code, parse_sql_script_lineage, sanitize_endpoint_for_display,
     split_table_identifier,
 };
@@ -38,13 +37,9 @@ type UpstreamCacheKey = (String, String, String, String, String, String); // (id
 type UpstreamCacheVal = (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Instant);
 static UPSTREAM_CACHE: Lazy<Mutex<HashMap<UpstreamCacheKey, UpstreamCacheVal>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-type FabricWsCacheKey = (String, String, String); // (identity_key, host, db_low)
-static FABRIC_WS_FOR_DB_CACHE: Lazy<Mutex<HashMap<FabricWsCacheKey, (String, String, Instant)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-type FabricWsItemsCacheKey = (String, String); // (identity_key, workspace_id)
-static FABRIC_WS_ITEMS_CACHE: Lazy<Mutex<HashMap<FabricWsItemsCacheKey, UpstreamCacheVal>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
+mod glue;
+mod workspace;
+pub(crate) use workspace::resolve_fabric_workspace_for_lakehouse;
 async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
@@ -108,10 +103,12 @@ type RuntimeCatalogCacheVal = (
     Vec<ExternalUpstreamEdge>,
     Vec<ExternalColumnLineageEdge>,
     Vec<String>,
+    Vec<String>, // preserved completeness/cap warnings (H13, M05)
     Instant,
 );
 static RUNTIME_CATALOG_CACHE: Lazy<Mutex<HashMap<UpstreamCacheKey, RuntimeCatalogCacheVal>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static RUNTIME_CATALOG_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Maps (identity_key, profile_id, aws_disc) -> discovered (bucket, openlineage_prefix) hints from Glue/Athena
 static AWS_S3_HINTS_CACHE: Lazy<Mutex<HashMap<(String, String, String), (Vec<(String, String)>, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -128,7 +125,7 @@ fn aws_profile_disc(profile: &ConnectionProfile) -> String {
 
 /// Redact hardcoded credentials, AWS keys, passwords, tokens, PEM blocks, and URI secrets
 /// from fetched Glue scripts before storing in `detail_code`, cache, or shareable HTML Packs.
-fn redact_script_secrets(raw: &str) -> String {
+pub(crate) fn redact_script_secrets(raw: &str) -> String {
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_pem = false;
     for line in raw.lines() {
@@ -240,15 +237,12 @@ fn redact_script_secrets(raw: &str) -> String {
 }
 
 pub fn clear_upstream_cache() {
+    RUNTIME_CATALOG_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = UPSTREAM_CACHE.lock() {
         g.clear();
     }
-    if let Ok(mut g) = FABRIC_WS_FOR_DB_CACHE.lock() {
-        g.clear();
-    }
-    if let Ok(mut g) = FABRIC_WS_ITEMS_CACHE.lock() {
-        g.clear();
-    }
+    workspace::clear_cache();
+    crate::fabric::clear_cache();
     if let Ok(mut g) = RUNTIME_CATALOG_CACHE.lock() {
         g.clear();
     }
@@ -289,6 +283,17 @@ pub async fn collect_upstream_for_profile_opts(
     } else {
         database.trim()
     };
+    // Fabric caches complete workspace scans separately, including Copy Job columns.
+    if matches!(profile.engine, EngineKind::Fabric | EngineKind::PowerBi) && !skip_fabric_rest {
+        let (mut graph, _) = crate::fabric::collect(profile, eff_db, &mut HashSet::new()).await;
+        if profile.engine == EngineKind::Fabric {
+            let (ns, es, ws) = collect_tsql_modules(profile, eff_db, "fabric").await;
+            graph.nodes.extend(ns);
+            graph.edges.extend(es);
+            graph.warnings.extend(ws);
+        }
+        return (graph.nodes, graph.edges, graph.warnings);
+    }
     let id_key = crate::entra_sso::shared_identity_key(
         &profile.id,
         &profile.group,
@@ -325,8 +330,8 @@ pub async fn collect_upstream_for_profile_opts(
     }
 
     let (nodes, edges, warnings) = match profile.engine {
-        EngineKind::Fabric => collect_fabric_upstream(profile, eff_db, table_hints, skip_fabric_rest).await,
-        EngineKind::PowerBi => collect_fabric_workspace_items_for_pbi(profile, table_hints).await,
+        EngineKind::Fabric => collect_tsql_modules(profile, eff_db, "fabric").await,
+        EngineKind::PowerBi => (Vec::new(), Vec::new(), Vec::new()),
         EngineKind::Databricks => collect_databricks_upstream(profile, eff_db).await,
         EngineKind::Snowflake => collect_snowflake_upstream(profile, eff_db).await,
         EngineKind::Athena => collect_athena_glue_upstream(profile, eff_db).await,
@@ -340,7 +345,7 @@ pub async fn collect_upstream_for_profile_opts(
         EngineKind::Sqlite => collect_sqlite_upstream(profile, eff_db).await,
     };
 
-    if !nodes.is_empty() || !edges.is_empty() {
+    if warnings.is_empty() && (!nodes.is_empty() || !edges.is_empty()) {
         if let Ok(mut g) = UPSTREAM_CACHE.lock() {
             g.retain(|_, (_, _, ts)| ts.elapsed() < Duration::from_secs(10 * 60));
             if g.len() >= 64 {
@@ -385,706 +390,6 @@ fn slug(s: &str) -> String {
         .chars()
         .take(64)
         .collect()
-}
-
-// ============================================================================
-// 1. Microsoft Fabric (Notebooks + Data Pipelines + T-SQL Stored Procs/Funcs)
-// ============================================================================
-
-/// List Fabric Workspace Notebooks & Data Pipelines as workspace-level Object Explorer items (`kind = "NOTEBOOK" | "PIPELINE"`).
-/// Works for BOTH Fabric SQL connections AND Power BI / Fabric Workspace connections (including zero-Lakehouse ETL workspaces!).
-/// Non-fatal best-effort: returns an empty list if Fabric REST token/workspace cannot be resolved.
-pub async fn list_fabric_workspace_code_objects(
-    profile: &ConnectionProfile,
-    databases: &[String],
-) -> Vec<crate::models::ObjectItem> {
-    if !matches!(profile.engine, EngineKind::Fabric | EngineKind::PowerBi) {
-        return Vec::new();
-    }
-    let Ok(Some(fabric_tok)) = crate::powerbi::resolve_fabric_token(profile).await else {
-        return Vec::new();
-    };
-    let explicit_ws = profile.warehouse.trim();
-    let (ws_id, ws_name, preloaded) = if uuid::Uuid::parse_str(explicit_ws).is_ok() {
-        (explicit_ws.to_string(), profile.name.clone(), None)
-    } else if profile.engine == EngineKind::PowerBi {
-        let Ok(Some(pbi_tok)) = crate::powerbi::resolve_token(profile).await else {
-            return Vec::new();
-        };
-        let Ok(ws) = streamline_dax::rest_fallback::resolve_workspace(&pbi_tok, profile.host.trim()).await else {
-            return Vec::new();
-        };
-        if !ws.is_on_dedicated_capacity {
-            return Vec::new();
-        }
-        (ws.id, ws.name, None)
-    } else {
-        // Pick the first non-system Lakehouse/Warehouse name to locate the parent Fabric workspace ONCE
-        let hint_db = databases
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| {
-                !s.is_empty()
-                    && !matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "master" | "tempdb" | "model" | "msdb"
-                    )
-            })
-            .or_else(|| {
-                let pd = profile.database.trim();
-                (!pd.is_empty()).then_some(pd)
-            })
-            .unwrap_or("");
-        if hint_db.is_empty() {
-            return Vec::new();
-        }
-        match resolve_fabric_workspace_for_lakehouse(profile, &fabric_tok, hint_db).await {
-            Ok(Some((wid, wname, items))) => (wid, wname, items),
-            _ => return Vec::new(),
-        }
-    };
-    let items = match preloaded {
-        Some(list) => list,
-        None => streamline_dax::rest_fallback::list_fabric_workspace_items(&fabric_tok, &ws_id, None)
-            .await
-            .unwrap_or_default(),
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let kind = if item.item_type.eq_ignore_ascii_case("Notebook") {
-            "NOTEBOOK"
-        } else if item.item_type.eq_ignore_ascii_case("DataPipeline") {
-            "PIPELINE"
-        } else {
-            continue;
-        };
-        out.push(crate::models::ObjectItem {
-            schema: if ws_name.trim().is_empty() {
-                "Fabric".to_string()
-            } else {
-                ws_name.clone()
-            },
-            name: item.display_name,
-            kind: kind.to_string(),
-        });
-    }
-    out.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
-    out
-}
-
-/// Fetch live PySpark/SQL or Data Pipeline JSON source code for a Fabric Notebook or Pipeline item in Object Explorer.
-pub async fn fetch_fabric_code_definition(
-    profile: &ConnectionProfile,
-    database: &str,
-    item_name: &str,
-    kind: &str,
-) -> Result<String, String> {
-    let fabric_tok = crate::powerbi::resolve_fabric_token(profile)
-        .await?
-        .ok_or_else(|| "Fabric Entra ID sign-in required to inspect Notebooks & Pipelines.".to_string())?;
-    let explicit_ws = profile.warehouse.trim();
-    let (ws_id, preloaded) = if uuid::Uuid::parse_str(explicit_ws).is_ok() {
-        (explicit_ws.to_string(), None)
-    } else if profile.engine == EngineKind::PowerBi {
-        let pbi_tok = crate::powerbi::resolve_token(profile)
-            .await?
-            .ok_or_else(|| "Power BI Entra ID sign-in required to resolve workspace.".to_string())?;
-        let ws = streamline_dax::rest_fallback::resolve_workspace(&pbi_tok, profile.host.trim()).await?;
-        (ws.id, None)
-    } else {
-        match resolve_fabric_workspace_for_lakehouse(profile, &fabric_tok, database).await? {
-            Some((wid, _wname, items)) => (wid, items),
-            None => {
-                return Err(format!(
-                    "Could not resolve Fabric workspace hosting '{}'.",
-                    database
-                ))
-            }
-        }
-    };
-    let items = match preloaded {
-        Some(list) => list,
-        None => streamline_dax::rest_fallback::list_fabric_workspace_items(&fabric_tok, &ws_id, None).await?,
-    };
-    let want_type = if kind.eq_ignore_ascii_case("PIPELINE") {
-        "DataPipeline"
-    } else {
-        "Notebook"
-    };
-    let item = items
-        .into_iter()
-        .find(|i| {
-            i.item_type.eq_ignore_ascii_case(want_type)
-                && i.display_name.eq_ignore_ascii_case(item_name.trim())
-        })
-        .ok_or_else(|| format!("Fabric {} '{}' not found in workspace.", want_type, item_name))?;
-
-    if want_type == "DataPipeline" {
-        let parts = streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-            &fabric_tok,
-            &ws_id,
-            "dataPipelines",
-            &item.id,
-            None,
-        )
-        .await?;
-        let mut buf = format!("// Fabric Data Pipeline: {}\n\n", item.display_name);
-        for (p, c) in parts {
-            buf.push_str(&format!("// --- {} ---\n{}\n\n", p, c));
-        }
-        return Ok(buf);
-    }
-
-    let parts = match streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-        &fabric_tok,
-        &ws_id,
-        "notebooks",
-        &item.id,
-        Some("ipynb"),
-    )
-    .await
-    {
-        Ok(p) if !p.is_empty() => p,
-        _ => {
-            streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-                &fabric_tok,
-                &ws_id,
-                "notebooks",
-                &item.id,
-                None,
-            )
-            .await?
-        }
-    };
-    let mut out = format!("# Fabric Notebook: {}\n\n", item.display_name);
-    for (p, content) in parts {
-        let p_low = p.to_ascii_lowercase();
-        if p_low.ends_with(".ipynb") {
-            let (py, sqls) = extract_ipynb_source(&content);
-            if !py.trim().is_empty() {
-                out.push_str(&py);
-                out.push('\n');
-            }
-            for (idx, sc) in sqls.iter().enumerate() {
-                out.push_str(&format!("\n# %%sql (Cell {})\n{}\n", idx + 1, sc));
-            }
-        } else if p_low.ends_with(".py") || p_low.ends_with(".sql") {
-            out.push_str(&content);
-            out.push('\n');
-        }
-    }
-    Ok(out)
-}
-
-async fn collect_fabric_upstream(
-    profile: &ConnectionProfile,
-    database: &str,
-    table_hints: &[String],
-    skip_fabric_rest: bool,
-) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<String>) {
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-    let mut warnings = Vec::new();
-
-    // A. T-SQL Stored Procedures & Functions in the Fabric Warehouse / SQL Endpoint
-    let (sql_n, sql_e, sql_w) = collect_tsql_modules(profile, database, "fabric").await;
-    nodes.extend(sql_n);
-    edges.extend(sql_e);
-    warnings.extend(sql_w);
-
-    if skip_fabric_rest {
-        return (nodes, edges, warnings);
-    }
-
-    // B. Fabric Workspace Notebooks & Data Pipelines via Fabric REST API:
-    //    1) Use explicit workspace GUID in `profile.warehouse` if present;
-    //    2) Otherwise AUTO-DISCOVER the Fabric workspace (e.g. `AnalyticsWorkspace`) hosting `database`
-    //       (`SilverLakehouse`, `Bronze`, etc.) via `GET /v1/workspaces` + `/items`!
-    let fabric_tok = match crate::powerbi::resolve_fabric_token(profile).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return (nodes, edges, warnings),
-        Err(e) => {
-            warnings.push(format!(
-                "Fabric Notebooks/Pipelines skipped for '{}': {}",
-                profile.name, e
-            ));
-            return (nodes, edges, warnings);
-        }
-    };
-
-    let explicit_ws = profile.warehouse.trim();
-    if uuid::Uuid::parse_str(explicit_ws).is_ok() {
-        let (fnodes, fedges, fwarns) = collect_fabric_rest_items_with_token(
-            profile,
-            &fabric_tok,
-            explicit_ws,
-            "",
-            database,
-            None,
-            table_hints,
-        )
-        .await;
-        nodes.extend(fnodes);
-        edges.extend(fedges);
-        warnings.extend(fwarns);
-        return (nodes, edges, warnings);
-    }
-
-    match resolve_fabric_workspace_for_lakehouse(profile, &fabric_tok, database).await {
-        Ok(Some((ws_id, ws_name, preloaded_items))) => {
-            let (fnodes, fedges, fwarns) = collect_fabric_rest_items_with_token(
-                profile,
-                &fabric_tok,
-                &ws_id,
-                &ws_name,
-                database,
-                preloaded_items,
-                table_hints,
-            )
-            .await;
-            nodes.extend(fnodes);
-            edges.extend(fedges);
-            warnings.extend(fwarns);
-        }
-        Ok(None) => {
-            warnings.push(format!(
-                "Could not locate a Fabric workspace hosting Lakehouse/Warehouse '{}' (check Fabric Workspace permissions).",
-                database
-            ));
-        }
-        Err(e) => {
-            warnings.push(format!(
-                "Fabric workspace auto-discovery skipped for '{}': {}",
-                database, e
-            ));
-        }
-    }
-
-    (nodes, edges, warnings)
-}
-
-async fn resolve_fabric_workspace_for_lakehouse(
-    profile: &ConnectionProfile,
-    fabric_tok: &str,
-    database: &str,
-) -> Result<Option<(String, String, Option<Vec<streamline_dax::rest_fallback::FabricWorkspaceItem>>)>, String> {
-    let db_low = database.trim().to_ascii_lowercase();
-    let id_key = crate::entra_sso::shared_identity_key(
-        &profile.id,
-        &profile.group,
-        &profile.tenant_id,
-        &profile.username,
-    );
-    let host_low = profile.host.trim().to_ascii_lowercase();
-    let cache_key = (id_key.clone(), host_low.clone(), db_low.clone());
-    if let Ok(g) = FABRIC_WS_FOR_DB_CACHE.lock() {
-        if let Some((wid, wname, ts)) = g.get(&cache_key) {
-            if ts.elapsed() < Duration::from_secs(10 * 60) {
-                return Ok(Some((wid.clone(), wname.clone(), None)));
-            }
-        }
-        if db_low.is_empty() {
-            if let Some((_, (wid, wname, _ts))) = g
-                .iter()
-                .find(|((ik, hl, _), (_, _, ts))| {
-                    ik == &id_key && hl == &host_low && ts.elapsed() < Duration::from_secs(10 * 60)
-                })
-            {
-                return Ok(Some((wid.clone(), wname.clone(), None)));
-            }
-        }
-    }
-    if db_low.is_empty() {
-        return Ok(None);
-    }
-
-    let workspaces = streamline_dax::rest_fallback::list_fabric_workspaces(fabric_tok).await?;
-    if workspaces.is_empty() {
-        return Ok(None);
-    }
-
-    // Check up to 32 Fabric workspaces concurrently (6 in flight) for a Lakehouse/Warehouse/SQLEndpoint matching `database`
-    use futures_util::stream::{self, StreamExt};
-    let tok_owned = fabric_tok.to_string();
-    let results: Vec<(String, String, Vec<streamline_dax::rest_fallback::FabricWorkspaceItem>)> =
-        stream::iter(workspaces.into_iter().take(32))
-            .map(|ws| {
-                let tok = tok_owned.clone();
-                async move {
-                    let items = streamline_dax::rest_fallback::list_fabric_workspace_items(&tok, &ws.id, None)
-                        .await
-                        .unwrap_or_default();
-                    (ws.id, ws.display_name, items)
-                }
-            })
-            .buffer_unordered(6)
-            .collect()
-            .await;
-
-    let mut matched: Option<(String, String, Vec<streamline_dax::rest_fallback::FabricWorkspaceItem>)> = None;
-    for (wid, wname, items) in results {
-        // Cache EVERY Lakehouse/Warehouse/SQLEndpoint discovered across this workspace so sibling DBs (e.g. Bronze + SilverLakehouse) resolve instantly!
-        for item in &items {
-            let it_low = item.item_type.to_ascii_lowercase();
-            if matches!(
-                it_low.as_str(),
-                "lakehouse" | "warehouse" | "sqlendpoint" | "mirroreddatabase" | "sqldatabase"
-            ) {
-                let item_db_low = item.display_name.trim().to_ascii_lowercase();
-                if !item_db_low.is_empty() {
-                    if let Ok(mut g) = FABRIC_WS_FOR_DB_CACHE.lock() {
-                        if g.len() >= 256 {
-                            g.clear();
-                        }
-                        g.insert(
-                            (id_key.clone(), profile.host.trim().to_ascii_lowercase(), item_db_low.clone()),
-                            (wid.clone(), wname.clone(), Instant::now()),
-                        );
-                    }
-                    if item_db_low == db_low && matched.is_none() {
-                        matched = Some((wid.clone(), wname.clone(), items.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(matched.map(|(wid, wname, items)| (wid, wname, Some(items))))
-}
-
-async fn collect_fabric_workspace_items_for_pbi(
-    profile: &ConnectionProfile,
-    table_hints: &[String],
-) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<String>) {
-    let mut ws_id = profile.warehouse.trim().to_string();
-    let mut ws_name = profile.name.clone();
-    if uuid::Uuid::parse_str(&ws_id).is_err() {
-        if let Ok(Some(pbi_tok)) = crate::powerbi::resolve_token(profile).await {
-            if let Ok(ws) = streamline_dax::rest_fallback::resolve_workspace(&pbi_tok, profile.host.trim()).await {
-                if ws.is_on_dedicated_capacity {
-                    ws_id = ws.id;
-                    ws_name = ws.name;
-                }
-            }
-        }
-    }
-    if uuid::Uuid::parse_str(&ws_id).is_err() {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    let fabric_tok = match crate::powerbi::resolve_fabric_token(profile).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return (Vec::new(), Vec::new(), Vec::new()),
-        Err(e) => {
-            return (
-                Vec::new(),
-                Vec::new(),
-                vec![format!("Fabric Notebooks/Pipelines skipped for '{}': {}", profile.name, e)],
-            );
-        }
-    };
-    collect_fabric_rest_items_with_token(profile, &fabric_tok, &ws_id, &ws_name, "", None, table_hints).await
-}
-
-fn notebook_priority_score(name: &str, table_hints: &[String]) -> i32 {
-    let low = name.to_ascii_lowercase();
-    let mut score = 0;
-    let mut hint_hits = 0;
-    for hint in table_hints {
-        let h = hint.trim().to_ascii_lowercase();
-        if h.len() >= 3 && low.contains(&h) {
-            // Exact multi-segment/full table names score higher than short tokens
-            score -= if h.contains('_') || h.len() >= 8 { 140 } else { 90 };
-            hint_hits += 1;
-            if hint_hits >= 3 {
-                break;
-            }
-        }
-    }
-    if low.contains("adhoc") || low.contains("test") || low.contains("scratch") || low.contains("tmp") || low.contains("copy") || low.contains("old") || low.contains("backup") {
-        score += 50;
-    }
-    if low.contains("backfill") || low.contains("back_fill") || low.contains("dev") {
-        score += 20;
-    }
-    if low.contains("prod") || low.contains("silver") || low.contains("bronze") || low.contains("gold") || low.contains("fact") || low.contains("dim") {
-        score -= 20;
-    }
-    score
-}
-
-async fn collect_fabric_rest_items_with_token(
-    profile: &ConnectionProfile,
-    fabric_tok: &str,
-    workspace_id: &str,
-    workspace_name: &str,
-    _default_db: &str,
-    preloaded_items: Option<Vec<streamline_dax::rest_fallback::FabricWorkspaceItem>>,
-    table_hints: &[String],
-) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<String>) {
-    let id_key = crate::entra_sso::shared_identity_key(
-        &profile.id,
-        &profile.group,
-        &profile.tenant_id,
-        &profile.username,
-    );
-    let ws_cache_key = (id_key, workspace_id.to_ascii_lowercase());
-    // Full workspace scans (up to 150 notebooks / 40 pipelines) are complete for the workspace,
-    // so reuse the 15-minute in-memory workspace cache across all focus clicks!
-    if let Ok(g) = FABRIC_WS_ITEMS_CACHE.lock() {
-        if let Some((ns, es, ts)) = g.get(&ws_cache_key) {
-            if ts.elapsed() < Duration::from_secs(15 * 60) {
-                return (ns.clone(), es.clone(), Vec::new());
-            }
-        }
-    }
-
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-    let mut warnings = Vec::new();
-
-    let all_items = match preloaded_items {
-        Some(list) => list,
-        None => match streamline_dax::rest_fallback::list_fabric_workspace_items(fabric_tok, workspace_id, None).await {
-            Ok(list) => list,
-            Err(e) => {
-                warnings.push(format!("Fabric workspace items skipped ({}): {}", workspace_name, e));
-                return (nodes, edges, warnings);
-            }
-        },
-    };
-
-    let mut notebooks: Vec<streamline_dax::rest_fallback::FabricWorkspaceItem> = all_items
-        .iter()
-        .filter(|i| i.item_type.eq_ignore_ascii_case("Notebook"))
-        .cloned()
-        .collect();
-    notebooks.sort_by(|a, b| {
-        notebook_priority_score(&a.display_name, table_hints)
-            .cmp(&notebook_priority_score(&b.display_name, table_hints))
-            .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
-    });
-
-    let mut pipelines: Vec<streamline_dax::rest_fallback::FabricWorkspaceItem> = all_items
-        .iter()
-        .filter(|i| i.item_type.eq_ignore_ascii_case("DataPipeline"))
-        .cloned()
-        .collect();
-    pipelines.sort_by(|a, b| {
-        notebook_priority_score(&a.display_name, table_hints)
-            .cmp(&notebook_priority_score(&b.display_name, table_hints))
-            .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
-    });
-
-    let total_nb_count = notebooks.len();
-    let total_pl_count = pipelines.len();
-
-    let nb_id_to_node: HashMap<String, String> = notebooks
-        .iter()
-        .map(|nb| {
-            (
-                format!("code:fabric_notebook:{}", slug(&nb.id)),
-                format!("code:fabric_notebook:{}", slug(&nb.display_name)),
-            )
-        })
-        .collect();
-    let ws_tag = if workspace_name.trim().is_empty() {
-        "FABRIC".to_string()
-    } else {
-        workspace_name.trim().to_string()
-    };
-
-    // Fetch up to 150 Fabric Notebooks concurrently (5 in flight) so even large 100+ notebook workspaces
-    // like Bronze+Silver medallion workspaces parse 100% of their notebooks and cache them in RAM!
-    const MAX_NB_FETCH: usize = 150;
-    use futures_util::stream::{self, StreamExt};
-    let tok_nb = fabric_tok.to_string();
-    let wid_nb = workspace_id.to_string();
-    let ws_tag_nb = ws_tag.clone();
-
-    let nb_results: Vec<Result<(Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>), String>> =
-        stream::iter(notebooks.into_iter().take(MAX_NB_FETCH))
-            .map(|nb| {
-                let tok = tok_nb.clone();
-                let wid = wid_nb.clone();
-                let wtag = ws_tag_nb.clone();
-                async move {
-                    let parts = match streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-                        &tok,
-                        &wid,
-                        "notebooks",
-                        &nb.id,
-                        Some("ipynb"),
-                    )
-                    .await
-                    {
-                        Ok(p) if !p.is_empty() => p,
-                        Err(e1) => {
-                            // Fallback to default Fabric `.py` notebook format if `?format=ipynb` fails
-                            match streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-                                &tok,
-                                &wid,
-                                "notebooks",
-                                &nb.id,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(p) if !p.is_empty() => p,
-                                Ok(_) => return Err(format!("{}: empty definition", nb.display_name)),
-                                Err(_) => return Err(format!("{}: {}", nb.display_name, e1)),
-                            }
-                        }
-                        Ok(_) => return Err(format!("{}: empty definition", nb.display_name)),
-                    };
-                    let mut combined_py = String::new();
-                    let mut sql_cells = Vec::new();
-                    let mut nb_default_lh = String::new();
-                    for (path, content) in parts {
-                        let p_low = path.to_ascii_lowercase();
-                        if p_low.ends_with(".ipynb") {
-                            if nb_default_lh.is_empty() {
-                                if let Some(lh) = extract_ipynb_default_lakehouse(&content) {
-                                    nb_default_lh = lh;
-                                }
-                            }
-                            let (py, sqls) = extract_ipynb_source(&content);
-                            combined_py.push_str(&py);
-                            combined_py.push('\n');
-                            sql_cells.extend(sqls);
-                        } else if p_low.ends_with(".py") {
-                            let (py_lh, py_sqls) = extract_fabric_py_meta_and_sql(&content);
-                            if nb_default_lh.is_empty() {
-                                if let Some(lh) = py_lh {
-                                    nb_default_lh = lh;
-                                }
-                            }
-                            sql_cells.extend(py_sqls);
-                            combined_py.push_str(&content);
-                            combined_py.push('\n');
-                        } else if p_low.ends_with(".sql") {
-                            sql_cells.push(content);
-                        }
-                    }
-                    let parsed = parse_python_or_notebook_code(&combined_py, &sql_cells);
-                    let preview = if !combined_py.trim().is_empty() {
-                        combined_py
-                    } else {
-                        sql_cells.join("\n-- sql cell --\n")
-                    };
-                    // Use the notebook's ACTUAL attached default_lakehouse_name when present (e.g. Bronze vs SilverLakehouse);
-                    // otherwise leave empty so e2e_lineage links reads -> upstream (Bronze) & writes -> downstream (Silver)!
-                    Ok(materialize_code_lineage(
-                        format!("code:fabric_notebook:{}", slug(&nb.display_name)),
-                        nb.display_name,
-                        format!("FABRIC NOTEBOOK · {}", wtag),
-                        "fabric".to_string(),
-                        preview,
-                        parsed,
-                        nb_default_lh.as_str(),
-                    ))
-                }
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
-
-    let mut nb_ok = 0usize;
-    let mut nb_err_count = 0usize;
-    let mut first_nb_err: Option<String> = None;
-    for res in nb_results {
-        match res {
-            Ok((ns, es)) => {
-                nb_ok += 1;
-                nodes.extend(ns);
-                edges.extend(es);
-            }
-            Err(e) => {
-                nb_err_count += 1;
-                if first_nb_err.is_none() {
-                    first_nb_err = Some(e);
-                }
-            }
-        }
-    }
-
-    // Fetch up to 40 Fabric Data Pipelines concurrently (4 in flight)
-    let tok_pl = fabric_tok.to_string();
-    let wid_pl = workspace_id.to_string();
-    let pl_results: Vec<Result<(Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>), String>> =
-        stream::iter(pipelines.into_iter().take(40))
-            .map(|pipe| {
-                let tok = tok_pl.clone();
-                let wid = wid_pl.clone();
-                async move {
-                    let parts = streamline_dax::rest_fallback::fetch_fabric_definition_parts(
-                        &tok,
-                        &wid,
-                        "dataPipelines",
-                        &pipe.id,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| format!("{}: {}", pipe.display_name, e))?;
-                    for (path, content) in parts {
-                        if path.to_ascii_lowercase().ends_with(".json") {
-                            return Ok(parse_fabric_pipeline_json(&pipe.display_name, &content));
-                        }
-                    }
-                    Ok((Vec::new(), Vec::new()))
-                }
-            })
-            .buffer_unordered(6)
-            .collect()
-            .await;
-
-    let mut pl_ok = 0usize;
-    for res in pl_results {
-        if let Ok((ns, mut es)) = res {
-            pl_ok += 1;
-            for e in &mut es {
-                if e.edge_type == "code_calls_code" {
-                    if let Some(mapped) = nb_id_to_node.get(&e.to_id) {
-                        e.to_id = mapped.clone();
-                    }
-                }
-            }
-            nodes.extend(ns);
-            edges.extend(es);
-        }
-    }
-
-    if nb_err_count > 0 {
-        warnings.push(format!(
-            "Fabric workspace '{}': parsed {}/{} notebooks & {}/{} pipelines ({} definition fetches failed: {}).",
-            ws_tag,
-            nb_ok,
-            total_nb_count,
-            pl_ok,
-            total_pl_count,
-            nb_err_count,
-            first_nb_err.unwrap_or_default()
-        ));
-    } else if total_nb_count > MAX_NB_FETCH {
-        warnings.push(format!(
-            "Fabric workspace '{}': scanned top {} prioritized notebooks (of {} total) & {} pipelines.",
-            ws_tag, MAX_NB_FETCH, total_nb_count, pl_ok
-        ));
-    }
-
-    if (nb_ok > 0 || pl_ok > 0) && total_nb_count <= MAX_NB_FETCH {
-        if let Ok(mut g) = FABRIC_WS_ITEMS_CACHE.lock() {
-            if g.len() >= 32 {
-                g.clear();
-            }
-            g.insert(ws_cache_key, (nodes.clone(), edges.clone(), Instant::now()));
-        }
-    }
-
-    (nodes, edges, warnings)
 }
 
 // ============================================================================
@@ -1491,28 +796,61 @@ async fn collect_athena_glue_upstream(
     match signing_res {
         Err(e) => warnings.push(format!("AWS Glue/S3 lineage skipped: {}", e)),
         Ok(ctx) => {
-        if let Some(ref out_loc) = ctx.s3_output_location {
-            if let Some((b, p)) = parse_s3_uri(out_loc) {
-                push_s3_hint(b.clone(), "openlineage/".to_string());
-                let trimmed = p.trim_matches('/');
-                if !trimmed.is_empty() {
-                    push_s3_hint(b, format!("{}/openlineage/", trimmed));
+            if let Some(ref out_loc) = ctx.s3_output_location {
+                if let Some((b, p)) = parse_s3_uri(out_loc) {
+                    push_s3_hint(b.clone(), "openlineage/".to_string());
+                    let trimmed = p.trim_matches('/');
+                    if !trimmed.is_empty() {
+                        push_s3_hint(b, format!("{}/openlineage/", trimmed));
+                    }
                 }
             }
-        }
-        match fetch_aws_glue_jobs_signed(&ctx).await {
-            Ok(jobs) => {
-                for job in jobs.into_iter().take(20) {
-                    let jname = job.get("Name").and_then(|v| v.as_str()).unwrap_or("GlueJob").to_string();
+            let mut script_failures = 0;
+            let mut seen_jobs = HashSet::new();
+            let mut pages = glue::Pages::jobs();
+            loop {
+                let jobs = match pages.next(&ctx).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(e) => {
+                        warnings.push(format!("Glue job discovery stopped after {} jobs. {e}", seen_jobs.len()));
+                        break;
+                    }
+                };
+                use futures_util::stream::{self, StreamExt};
+                // Keep job order stable and only hold a few script downloads at a time.
+                let ctx = &ctx;
+                let mut scripts = stream::iter(jobs.into_iter().map(|job| async move {
+                    let loc = job
+                        .pointer("/Command/ScriptLocation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let script = glue::script(ctx, loc).await;
+                    (job, script)
+                }))
+                .buffered(4);
+                while let Some((job, script)) = scripts.next().await {
+                    let jname = job
+                        .get("Name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GlueJob")
+                        .to_string();
+                    if !seen_jobs.insert(jname.clone()) {
+                        continue;
+                    }
                     let script_loc = job
                         .pointer("/Command/ScriptLocation")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
                     let safe_loc = sanitize_endpoint_for_display(&script_loc);
-                    let job_nid = format!("code:aws_glue:{}", slug(&jname));
+                    let job_nid = format!("code:aws_glue:{}", glue::node_key(&profile.id, &jname));
                     let glue_ver = job.get("GlueVersion").and_then(|v| v.as_str()).unwrap_or("4.0");
-                    let job_desc = job.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let job_desc = job
+                        .get("Description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
 
                     // Inspect DefaultArguments for explicit OpenLineage S3 paths (`s3://`, `s3a://`, `s3n://`)
                     if let Some(args) = job.get("DefaultArguments").and_then(|v| v.as_object()) {
@@ -1556,21 +894,13 @@ async fn collect_athena_glue_upstream(
                             }
                         }
                     }
-
-                    // Fetch & parse the actual Glue S3 script (Python/PySpark/SQL) for table & source lineage!
-                    let mut fetched_script: Option<(String, bool)> = None;
-                    if let Some((bucket, key)) = parse_s3_uri(&script_loc) {
-                        push_s3_hint(bucket.clone(), "openlineage/".to_string());
-                        let key_low = key.to_ascii_lowercase();
-                        if key_low.ends_with(".py") || key_low.ends_with(".sql") || key_low.ends_with(".scala") {
-                            if let Ok(code_txt) = s3_get_object_bounded(&ctx, &bucket, &key, 1024 * 1024).await {
-                                if !code_txt.trim().is_empty() {
-                                    fetched_script = Some((code_txt, key_low.ends_with(".sql")));
-                                }
-                            }
-                        }
+                    if let Some((bucket, _)) = parse_s3_uri(&script_loc) {
+                        push_s3_hint(bucket, "openlineage/".to_string());
                     }
-
+                    let fetched_script = script.unwrap_or_else(|_| {
+                        script_failures += 1;
+                        None
+                    });
                     if let Some((script_body, is_sql)) = fetched_script {
                         let parsed = if is_sql {
                             parse_sql_script_lineage(&script_body)
@@ -1618,7 +948,7 @@ async fn collect_athena_glue_upstream(
                     }
 
                     if !safe_loc.is_empty() {
-                        let sid = format!("src:s3:{}", slug(&safe_loc));
+                        let sid = format!("src:s3:{}", glue::node_key(&profile.id, &safe_loc));
                         nodes.push(ExternalUpstreamNode {
                             id: sid.clone(),
                             stage: "source_system".to_string(),
@@ -1641,57 +971,51 @@ async fn collect_athena_glue_upstream(
                     }
                 }
             }
-            Err(e) => warnings.push(format!("AWS Glue GetJobs skipped: {}", e)),
-        }
-        }
-    }
+            if script_failures > 0 {
+                warnings.push(format!("Could not read scripts for {script_failures} Glue jobs. Their inputs and outputs may be missing."));
+            }
 
-    // B. External S3 Locations from Athena table DDLs (`SHOW CREATE TABLE` on up to 20 tables, bounded concurrency — M21)
-    if let Ok(objs) = dispatcher::list_objects(profile, database).await {
-        use futures_util::stream::{self, StreamExt};
-        let table_objs: Vec<_> = objs
-            .into_iter()
-            .filter(|o| o.kind.eq_ignore_ascii_case("TABLE"))
-            .take(20)
-            .collect();
-        let ddl_results: Vec<(crate::models::ObjectItem, Result<String, String>)> =
-            stream::iter(table_objs.into_iter().map(|obj| async move {
-                let res = dispatcher::script_object(profile, database, &obj.schema, &obj.name, "TABLE").await;
-                (obj, res)
-            }))
-            .buffer_unordered(6)
-            .collect()
+            // StorageDescriptor carries S3 locations for every table. Reading it
+            // from Glue avoids issuing an Athena SHOW CREATE query per table.
+            let locations = glue::locations(&ctx, database, |table, bucket, key| {
+                push_s3_hint(bucket.to_owned(), "openlineage/".into());
+                let location = sanitize_endpoint_for_display(&format!("s3://{bucket}/{key}"));
+                let leaf = location
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(bucket);
+                let label = if key.is_empty() {
+                    bucket.to_owned()
+                } else {
+                    format!("{bucket}/{leaf}")
+                };
+                let sid = format!("src:s3:glue:{}", glue::node_key(&profile.id, &location));
+                nodes.push(ExternalUpstreamNode {
+                    id: sid.clone(),
+                    stage: "source_system".to_string(),
+                    label,
+                    subtitle: "AMAZON S3 · External Location".to_string(),
+                    engine: "s3".to_string(),
+                    detail_code: location,
+                    description: String::new(),
+                    metadata: vec![format!("Athena Table: {database}.{table}")],
+                });
+                edges.push(ExternalUpstreamEdge {
+                    from_id: sid,
+                    to_id: String::new(),
+                    target_db: database.to_string(),
+                    target_schema: database.to_string(),
+                    target_table: table.to_string(),
+                    edge_type: "code_writes_table".to_string(),
+                    label: "S3 location".to_string(),
+                });
+            })
             .await;
-        for (obj, ddl_res) in ddl_results {
-            if let Ok(ddl) = ddl_res {
-                let parsed = parse_sql_script_lineage(&ddl);
-                for (s_eng, s_lbl, s_det) in parsed.source_systems {
-                    if s_eng.eq_ignore_ascii_case("s3") {
-                        if let Some((b, _)) = parse_s3_uri(&s_det).or_else(|| parse_s3_uri(&s_lbl)) {
-                            push_s3_hint(b, "openlineage/".to_string());
-                        }
-                    }
-                    let sid = format!("src:{}:{}", slug(&s_eng), slug(&s_lbl));
-                    nodes.push(ExternalUpstreamNode {
-                        id: sid.clone(),
-                        stage: "source_system".to_string(),
-                        label: s_lbl,
-                        subtitle: "AMAZON S3 · External Location".to_string(),
-                        engine: s_eng,
-                        detail_code: s_det,
-                        description: String::new(),
-                        metadata: vec![format!("Athena Table: {}.{}", database, obj.name)],
-                    });
-                    edges.push(ExternalUpstreamEdge {
-                        from_id: sid,
-                        to_id: String::new(),
-                        target_db: database.to_string(),
-                        target_schema: obj.schema.clone(),
-                        target_table: obj.name.clone(),
-                        edge_type: "code_writes_table".to_string(),
-                        label: "S3 location".to_string(),
-                    });
-                }
+            if let Err(e) = locations {
+                warnings.push(format!(
+                    "Glue could not list all table locations for {database}. {e}"
+                ));
             }
         }
     }
@@ -1710,7 +1034,10 @@ async fn collect_athena_glue_upstream(
                     g.remove(&oldest);
                 }
             }
-            g.insert((id_key, profile.id.clone(), aws_profile_disc(profile)), (s3_hints, Instant::now()));
+            g.insert(
+                (id_key, profile.id.clone(), aws_profile_disc(profile)),
+                (s3_hints, Instant::now()),
+            );
         }
     }
 
@@ -1820,75 +1147,6 @@ fn parse_s3_list_objects_xml(xml: &str) -> Vec<String> {
 }
 
 /// Pure-Rust SigV4 signed `AWSGlue.GetJobs` POST call using resolved AWS credentials (SSO/Profile/Keys).
-async fn fetch_aws_glue_jobs_signed(ctx: &crate::athena::AwsSigningContext) -> Result<Vec<Value>, String> {
-    let reg = ctx.region.trim().to_ascii_lowercase();
-    if !is_valid_aws_region(&reg) {
-        return Err("Invalid AWS region for Glue.".to_string());
-    }
-    let host = format!("glue.{}.amazonaws.com", reg);
-    let url = format!("https://{}/", host);
-    let body = br#"{"MaxResults":25}"#;
-    let signed = ctx.sign_request(
-        "POST",
-        &host,
-        "/",
-        "",
-        "glue",
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AWSGlue.GetJobs"),
-        ],
-        body,
-    );
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client
-        .post(&url)
-        .header("host", &host)
-        .header("content-type", "application/x-amz-json-1.1")
-        .header("x-amz-target", "AWSGlue.GetJobs")
-        .header("x-amz-date", &signed.amz_date)
-        .header("x-amz-content-sha256", &signed.payload_hash)
-        .header("authorization", &signed.authorization)
-        .body(body.as_slice());
-    if let Some(ref st) = signed.session_token {
-        req = req.header("x-amz-security-token", st);
-    }
-    let resp = req.send().await.map_err(|e| format!("Glue HTTP error: {}", e))?;
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let detail = read_bounded_text(resp, 4096)
-            .await
-            .ok()
-            .and_then(|txt| {
-                serde_json::from_str::<Value>(&txt).ok().map(|v| {
-                    let typ = v.get("__type").and_then(|x| x.as_str()).unwrap_or("");
-                    let msg = v
-                        .get("message")
-                        .or_else(|| v.get("Message"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    format!("{} {}", typ, msg).trim().to_string()
-                })
-            })
-            .filter(|s| !s.is_empty());
-        return Err(match detail {
-            Some(d) => format!("Glue GetJobs HTTP {}: {}", code, d),
-            None => format!("Glue GetJobs HTTP {}", code),
-        });
-    }
-    let val = read_bounded_json(resp, 8 * 1024 * 1024).await?;
-    Ok(val
-        .get("Jobs")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default())
-}
-
 /// Build S3 `(host, canonical_uri)` using virtual-hosted style normally, or path-style when
 /// bucket contains dots (`.`) so RFC 6125 wildcard TLS verification (`*.s3.<region>.amazonaws.com`) never fails.
 fn s3_host_and_uri(bucket: &str, region: &str, encoded_key_opt: Option<&str>) -> (String, String) {
@@ -2730,6 +1988,33 @@ pub async fn collect_runtime_catalog_lineage(
     database: &str,
     table_hints: &[String],
 ) -> RuntimeCatalogResult {
+    let target = if profile.engine == EngineKind::Fabric {
+        let db = if database.trim().is_empty() { &profile.database } else { database };
+        match crate::fabric::lakehouse_target(profile, db).await {
+            Ok(target) => target,
+            Err(e) => return RuntimeCatalogResult {
+                warnings: vec![format!("OneLake workspace lookup failed. {e}")],
+                had_error: true,
+                ..Default::default()
+            },
+        }
+    } else {
+        None
+    };
+    collect_runtime_for_target(profile, database, table_hints, target).await
+}
+
+pub(crate) async fn collect_runtime_for_target(
+    profile: &ConnectionProfile,
+    database: &str,
+    table_hints: &[String],
+    lakehouse: Option<crate::fabric::OneLakeTarget>,
+) -> RuntimeCatalogResult {
+    // A warehouse has no Lakehouse Files directory. Never request a token
+    // without an unambiguous inventory match for the selected database.
+    if profile.engine == EngineKind::Fabric && lakehouse.is_none() {
+        return RuntimeCatalogResult::default();
+    }
     let eff_db = if database.trim().is_empty() {
         profile.database.trim()
     } else {
@@ -2752,7 +2037,9 @@ pub async fn collect_runtime_catalog_lineage(
     } else {
         profile.warehouse.trim().to_string()
     };
-    let hints_disc = if profile.engine == EngineKind::Bigquery {
+    let hints_disc = if let Some(target) = lakehouse {
+        format!("{}:{}", target.workspace, target.lakehouse)
+    } else if profile.engine == EngineKind::Bigquery {
         let mut h: Vec<String> = table_hints.iter().take(25).map(|s| s.to_ascii_lowercase()).collect();
         h.sort();
         h.join(",")
@@ -2767,15 +2054,16 @@ pub async fn collect_runtime_catalog_lineage(
         format!("{}:{}", profile.warehouse.trim(), hints_disc),
         eff_db.to_string(),
     );
+    let start_gen = RUNTIME_CATALOG_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
     if let Ok(g) = RUNTIME_CATALOG_CACHE.lock() {
-        if let Some((ns, es, cs, srcs, ts)) = g.get(&cache_key) {
+        if let Some((ns, es, cs, srcs, cached_warns, ts)) = g.get(&cache_key) {
             if ts.elapsed() < Duration::from_secs(600) {
                 return RuntimeCatalogResult {
                     nodes: ns.clone(),
                     edges: es.clone(),
                     column_edges: cs.clone(),
                     runtime_sources: srcs.clone(),
-                    warnings: Vec::new(),
+                    warnings: cached_warns.clone(),
                     had_error: false,
                 };
             }
@@ -2799,7 +2087,8 @@ pub async fn collect_runtime_catalog_lineage(
             (r, ok)
         }
         EngineKind::Fabric => {
-            let r = collect_fabric_runtime_lineage(profile, eff_db).await;
+            let Some(target) = lakehouse else { return RuntimeCatalogResult::default() };
+            let r = collect_fabric_runtime_lineage(profile, target).await;
             let ok = !r.had_error;
             (r, ok)
         }
@@ -2811,13 +2100,13 @@ pub async fn collect_runtime_catalog_lineage(
         _ => (RuntimeCatalogResult::default(), true),
     };
 
-    if should_cache {
+    if should_cache && RUNTIME_CATALOG_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) == start_gen {
         if let Ok(mut g) = RUNTIME_CATALOG_CACHE.lock() {
-            g.retain(|_, (_, _, _, _, ts)| ts.elapsed() < Duration::from_secs(600));
+            g.retain(|_, (_, _, _, _, _, ts)| ts.elapsed() < Duration::from_secs(600));
             if g.len() >= 64 {
                 if let Some(oldest_k) = g
                     .iter()
-                    .min_by_key(|(_, (_, _, _, _, ts))| *ts)
+                    .min_by_key(|(_, (_, _, _, _, _, ts))| *ts)
                     .map(|(k, _)| k.clone())
                 {
                     g.remove(&oldest_k);
@@ -2830,6 +2119,7 @@ pub async fn collect_runtime_catalog_lineage(
                     res.edges.clone(),
                     res.column_edges.clone(),
                     res.runtime_sources.clone(),
+                    res.warnings.clone(),
                     Instant::now(),
                 ),
             );
@@ -3362,114 +2652,8 @@ async fn collect_bigquery_dataplex_lineage(
     combined
 }
 
-/// Microsoft Fabric Runtime Lineage Merger:
-/// Scans `Files/openlineage/` inside the Lakehouse via OneLake DFS REST API (best-effort)
-/// for Spark OpenLineage JSON/NDJSON events (exact runtime table & column lineage).
-async fn collect_fabric_runtime_lineage(
-    profile: &ConnectionProfile,
-    database: &str,
-) -> RuntimeCatalogResult {
-    let mut combined = RuntimeCatalogResult::default();
-    let tok = match crate::entra_sso::get_access_token_for_group(
-        &profile.id,
-        &profile.group,
-        &profile.tenant_id,
-        &profile.username,
-        crate::entra_sso::SCOPE_POWERBI,
-        crate::entra_sso::TAG_POWERBI,
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            combined.had_error = true;
-            combined.warnings.push(format!("Fabric OpenLineage auth unavailable: {}", e));
-            return combined;
-        }
-    };
-
-    let id_key = crate::entra_sso::shared_identity_key(
-        &profile.id,
-        &profile.group,
-        &profile.tenant_id,
-        &profile.username,
-    );
-    let ws_id = FABRIC_WS_FOR_DB_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.get(&(id_key, profile.host.to_ascii_lowercase(), database.to_ascii_lowercase()))
-                .map(|(wid, _, _)| wid.clone())
-        });
-
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return combined;
-    };
-
-    if let Some(wid) = ws_id {
-        if !database.is_empty()
-            && wid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            && database.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            let ol_list_url = format!(
-                "https://onelake.dfs.fabric.microsoft.com/{}/{}.Lakehouse/Files/openlineage?resource=filesystem&recursive=false",
-                wid, database
-            );
-            if let Ok(resp) = client.get(&ol_list_url).bearer_auth(&tok).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = read_bounded_json(resp, 2 * 1024 * 1024).await {
-                        let expected_prefix = format!("{}.lakehouse/files/openlineage/", database.to_ascii_lowercase());
-                        if let Some(paths) = val.get("paths").and_then(|v| v.as_array()) {
-                            for p in paths.iter().take(20) {
-                                let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let rel = name.trim_start_matches('/');
-                                let low = rel.to_ascii_lowercase();
-                                let safe_rel = !rel.is_empty()
-                                    && low.starts_with(&expected_prefix)
-                                    && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
-                                    && !rel.contains('?')
-                                    && !rel.contains('#')
-                                    && !rel.contains('\\')
-                                    && !rel.contains('%')
-                                    && !rel.chars().any(|c| c.is_control())
-                                    && rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-                                if !safe_rel {
-                                    continue;
-                                }
-                                let file_url = format!(
-                                    "https://onelake.dfs.fabric.microsoft.com/{}/{}",
-                                    wid,
-                                    rel
-                                );
-                                if let Ok(fresp) = client.get(&file_url).bearer_auth(&tok).send().await {
-                                    if fresp.status().is_success() {
-                                        if let Ok(txt) = read_bounded_text(fresp, 4 * 1024 * 1024).await {
-                                            let (ns, es, cs) = parse_openlineage_events_json(&txt);
-                                            if !ns.is_empty() || !es.is_empty() {
-                                                if !combined.runtime_sources.iter().any(|s| s == "Fabric OpenLineage") {
-                                                    combined.runtime_sources.push("Fabric OpenLineage".to_string());
-                                                }
-                                                combined.nodes.extend(ns);
-                                                combined.edges.extend(es);
-                                                combined.column_edges.extend(cs);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    combined
-}
+mod onelake;
+use onelake::collect_fabric_runtime_lineage;
 
 /// AWS Athena / Glue Runtime Lineage Merger:
 /// Scans `s3://<bucket>/openlineage/` (using the Athena connection's resolved AWS SSO/Profile/Keys SigV4 credentials)
@@ -3755,5 +2939,48 @@ mod tests {
         // S3 error XML surfaces ExpiredToken for Sign In & Retry
         let err_xml = "<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>";
         assert!(parse_s3_error_xml(err_xml).unwrap().contains("ExpiredToken"));
+    }
+
+    #[test]
+    fn h13_m05_p0_runtime_cache_preserves_warnings_and_skips_failed_collections() {
+        clear_upstream_cache();
+        let cache_key: UpstreamCacheKey = (
+            "test-id".into(),
+            "bq-1".into(),
+            "Bigquery".into(),
+            "proj-a".into(),
+            "wh:t1,t2".into(),
+            "analytics".into(),
+        );
+        // Simulate caching a capped 26-table Dataplex result with its warning intact
+        let cap_warn = "BigQuery Dataplex lineage queried first 25 of 26 tables; focus a specific table for targeted lookup.".to_string();
+        if let Ok(mut g) = RUNTIME_CATALOG_CACHE.lock() {
+            g.insert(
+                cache_key.clone(),
+                (
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec!["BigQuery Dataplex Lineage".into()],
+                    vec![cap_warn.clone()],
+                    Instant::now(),
+                ),
+            );
+        }
+        // Cache hit MUST preserve the cap warning (M05 / H13)
+        let hit_warns = RUNTIME_CATALOG_CACHE
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .map(|(_, _, _, _, w, _)| w.clone())
+            .unwrap_or_default();
+        assert_eq!(hit_warns, vec![cap_warn]);
+
+        // Clearing cache bumps generation so stale in-flight writes cannot repopulate
+        let gen_before = RUNTIME_CATALOG_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        clear_upstream_cache();
+        let gen_after = RUNTIME_CATALOG_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(gen_after > gen_before);
+        assert!(RUNTIME_CATALOG_CACHE.lock().unwrap().is_empty());
     }
 }

@@ -1,15 +1,19 @@
 # Streamline Studio Roadmap
 
+## v1.2.0
+
+Fabric inventory, semantic model actions through Fabric SQL, Copy Job discovery, a Glue database picker for cross-stack traces, database-specific swimlanes and analysis tabs are covered in the [changelog](CHANGELOG.md).
+
 ## v1.0.x (Shipped — Full-Stack Lineage, Authoring Lite & CI Gate)
 - Full-stack End-to-End Lineage from **Source Systems → Notebooks / Pipelines / Procs → Medallion Lakehouses → SQL Views → M / DirectLake → Semantic Models → DAX Measures → Report Pages → Exact Report Visuals & Mini Report Page Wireframe**.
 - Unused Measures & Orphan Columns Audit + Offline Interactive HTML Lineage Pack.
 - Cross-Platform TMDL & Live XMLA Measure Authoring Lite (macOS, Windows, Linux).
 - `streamline ci` PR Impact & Quality Gate + Model Memory & Schema Drift Snapshots.
 
-> **WIP Note:** Static parsing of arbitrary Python/Spark notebooks, dynamic SQL strings, and external pipeline definitions inherently covers ~85–90% of common patterns; `v1.1.0` closes the remaining gap by fusing **runtime catalog lineage** directly on top of static parsing.
+> Lineage depends on readable definitions and runtime metadata. Dynamic SQL, generated notebooks and external dependencies can leave unresolved references. Review trace coverage and warnings.
 
 ## v1.1.0 (Shipped — Runtime Catalog Lineage, Auto-Attach SQL & Quality Polish)
-1. **Runtime Catalog & Query-History Lineage Merger (closing the final ~10% of dynamic code):**
+1. **Runtime Catalog & Query-History Lineage Merger:**
    - **Databricks Unity Catalog:** Query `system.access.table_lineage` and `system.access.column_lineage` directly over existing Databricks SQL connections.
    - **Snowflake:** Query `SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY` (`direct_objects_accessed` → `objects_modified`) over existing Snowflake connections.
    - **dbt (All Warehouses):** Auto-ingest compiled `target/manifest.json` (`parent_map` / `child_map`) when attached via `--repo` / local folder.

@@ -10,8 +10,8 @@
   --border: #1e293b;
   --border-strong: #334155;
   --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-secondary: #acbcd0;
+  --text-muted: #94a3b8;
   --accent-fabric: #22d3ee;
   --accent-sql: #60a5fa;
   --accent-athena: #f97316;
@@ -58,7 +58,7 @@
   --border-strong: #cbd5e1;
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-muted: #56667a;
   --accent-fabric: #0891b2;
   --accent-sql: #2563eb;
   --accent-athena: #ea580c;
@@ -124,9 +124,13 @@ html, body, #root {
   align-items: center;
   padding: 0 12px 0 78px; /* leaves room for macOS traffic lights */
   gap: 6px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   flex-shrink: 0;
 }
+
+[data-platform="other"] .topbar { padding-left: 12px; }
+[data-platform="other"] .analysis-surface.expanded .modal-header { padding-left: 14px; }
 
 .dax-ribbon {
   min-height: 36px;
@@ -134,7 +138,8 @@ html, body, #root {
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
   padding: 5px 12px;
   gap: 5px;
   flex-shrink: 0;
@@ -146,13 +151,116 @@ html, body, #root {
 }
 
 .dax-ribbon .btn {
-  height: 24px;
-  font-size: 11px;
+  height: 26px;
+  font-size: 12px;
   padding: 0 7px;
   gap: 4px;
   white-space: nowrap;
   flex-shrink: 0;
 }
+
+/* Shortcuts stay available in More DAX at compact widths. */
+@media (max-width: 1100px) {
+  .dax-ribbon .btn-ghost:nth-last-of-type(2) { display: none; }
+}
+
+.analysis-context {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn.trace-launch {
+  background: var(--active-row-bg);
+  color: var(--accent-sql);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.tool-menu {
+  position: fixed;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  width: min(344px, calc(100vw - 20px));
+  color: var(--text-primary);
+  background: var(--bg-menu);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--card-shadow);
+}
+
+.tool-search, .tool-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-search {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.tool-search input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  color: var(--text-primary);
+  font: inherit;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+.tool-search:focus-within { border-color: var(--accent-sql); }
+
+.tool-menu kbd {
+  margin-inline-start: auto;
+  font: 11px var(--font-mono);
+  color: var(--text-muted);
+}
+
+.tool-list {
+  padding: 0 6px 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tool-list h4 {
+  margin: 11px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.tool-action {
+  width: 100%;
+  padding: 7px 8px;
+  cursor: pointer;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font: 12.5px var(--font-sans);
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.tool-action:not(:disabled):hover, .tool-action:focus-visible {
+  background: var(--active-row-bg);
+  color: var(--active-row-text);
+}
+
+.tool-action svg { color: var(--accent-sql); }
+.tool-action:disabled { cursor: default; color: var(--text-muted); }
+.tool-action:disabled svg { color: inherit; }
+.tool-empty { padding: 18px 8px; font-size: 12px; color: var(--text-secondary); }
 
 .brand {
   display: flex;
@@ -168,8 +276,8 @@ html, body, #root {
 }
 
 .brand-logo {
-  width: 22px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   object-fit: contain;
   flex-shrink: 0;
   pointer-events: none;
@@ -193,6 +301,37 @@ html, body, #root {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.topbar-right .btn-ghost {
+  padding: 0 7px;
+}
+
+@media (max-width: 1490px) {
+  .topbar, .topbar-right { gap: 4px; }
+  .topbar .btn { padding-inline: 6px; }
+}
+
+/* Keep the Dock mark and every command reachable at the minimum window width.
+   Narrow layouts retain the accessible button names and the hover titles. */
+@media (max-width: 1390px) {
+  .topbar .brand span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (max-width: 1270px) {
+  .topbar .toolbar-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 
 .toolbar-sep {
@@ -418,19 +557,57 @@ html, body, #root {
 }
 
 .sidebar-search {
+  display: flex;
+  gap: 4px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
 }
 
 .sidebar-search input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 26px;
+}
+
+.sidebar-search.filtering {
+  background: var(--active-row-bg);
+}
+
+.sidebar-search.filtering input { border-color: var(--accent-sql); }
+
+.sidebar-search .btn {
+  height: 26px;
+  padding-inline: 5px;
+  color: var(--accent-sql);
+}
+
+.catalog-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 3px 6px 6px 24px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.catalog-empty .btn {
+  color: var(--accent-sql);
+  padding-inline: 3px;
+  height: 24px;
+}
+
+.endpoint-link {
+  display: inline-flex;
+  color: var(--accent-green);
 }
 
 .sidebar-tree {
   flex: 1;
   overflow-y: auto;
   padding: 6px 4px;
+  container-type: inline-size;
 }
 
 .tree-row {
@@ -441,9 +618,21 @@ html, body, #root {
   border-radius: 5px;
   cursor: pointer;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 12.5px;
   white-space: nowrap;
   overflow: hidden;
+}
+
+/* Only the name should give up space to counts and hover actions. Keep the
+   chevrons, icons and empty indentation slots aligned across sibling rows. */
+.tree-row > :not(.tree-label) {
+  flex-shrink: 0;
+}
+
+.tree-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
 
@@ -460,10 +649,49 @@ html, body, #root {
 
 .tree-meta {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   color: var(--text-muted);
-  padding-left: 6px;
+  padding-left: 2px;
+}
+
+.tree-meta.filtered-count { color: var(--accent-sql); }
+
+.tree-detail {
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-db-type {
+  font-family: inherit;
+  font-weight: 400;
+}
+
+.tree-db-type + .tree-meta,
+.tree-db-type + .endpoint-link + .tree-meta {
+  margin-left: 0;
+}
+
+@container (max-width: 272px) {
+  .tree-row .tree-db-type { display: none; }
+  .tree-row .tree-db-type ~ .tree-meta { margin-left: auto; }
+}
+
+.workspace-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 4px 8px 6px 18px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.workspace-notice .mini-btn {
+  color: var(--accent-sql);
 }
 
 .tree-actions {
@@ -474,6 +702,22 @@ html, body, #root {
 
 .tree-row:hover .tree-actions {
   display: inline-flex;
+}
+
+/* Leave room for an ellipsis alongside the actions on narrow, nested rows. */
+@container (max-width: 224px) {
+  .tree-row {
+    padding-right: 2px;
+  }
+
+  .tree-actions {
+    gap: 2px;
+  }
+
+  .tree-actions > .mini-btn {
+    min-width: 16px;
+    padding-inline: 1px;
+  }
 }
 
 .tree-row:hover .tree-meta.hide-on-hover {
@@ -536,10 +780,10 @@ html, body, #root {
 .tab-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 3px;
   height: 27px;
   max-width: 220px;
-  padding: 0 9px;
+  padding: 0 6px 0 0;
   border-radius: 6px 6px 0 0;
   background: transparent;
   color: var(--text-secondary);
@@ -562,10 +806,44 @@ html, body, #root {
   background: var(--bg-panel);
   color: var(--text-primary);
   border-color: var(--border);
+  box-shadow: inset 0 2px var(--accent-sql);
 }
 
+.tab-icon.btn {
+  height: 26px;
+  padding-inline: 5px;
+}
+
+.tab-icon[aria-pressed="true"] {
+  color: var(--accent-sql);
+}
+
+.tab-item:hover {
+  background: var(--bg-elevated);
+}
+
+.tab-open, .tab-close {
+  color: inherit;
+  font: inherit;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tab-open {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  gap: 6px;
+  padding: 0 3px 0 9px;
+}
+
+.tab-open svg { flex-shrink: 0; }
+.tab-open .analysis-icon { color: var(--accent-sql); }
+
 .tab-close {
-  opacity: 0.5;
+  opacity: 0.8;
   display: inline-flex;
   padding: 2px;
   border-radius: 3px;
@@ -830,7 +1108,7 @@ html, body, #root {
   justify-content: space-between;
   gap: 12px;
   padding: 0 12px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -861,6 +1139,97 @@ html, body, #root {
   padding: 18px 20px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
 }
+
+/* Keep mounted analyses and explorer trees in memory when their tab is hidden. */
+.workspace.explorer-hidden > :is(.sidebar, .resizer-v),
+.analysis-panel[hidden] {
+  display: none;
+}
+
+.query-workspace, .analysis-panel:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.modal.analysis-surface {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.analysis-surface.expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+}
+
+.analysis-surface .modal-header { padding: 6px 14px; }
+.analysis-surface .modal-body { min-height: 0; }
+.analysis-vertipaq .analysis-surface { padding: 8px 14px 14px; overflow: auto; }
+.analysis-vertipaq .modal-header { padding: 0; }
+.analysis-surface.expanded .modal-header { padding-left: 80px; }
+
+.trace-controls, .trace-files {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.trace-sources {
+  flex: 1 1 40px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.trace-setup:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  max-height: min(43vh, 340px);
+  gap: 7px;
+  padding: 8px 10px;
+  margin: 0;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.trace-setup > div { flex-shrink: 0; }
+.trace-files .btn { height: 25px; background: var(--bg-panel); }
+
+.source-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  order: 10;
+  flex-basis: 100%;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.source-status .btn { color: var(--accent-sql); height: 24px; }
 
 .modal h3 {
   margin: 0 0 14px 0;
@@ -1841,35 +2210,8 @@ html, body, #root {
   outline: 1px solid var(--accent-warn);
 }
 
-.modal-resize-handle {
-  position: absolute;
-  right: 2px;
-  bottom: 2px;
-  width: 16px;
-  height: 16px;
-  cursor: nwse-resize;
-  z-index: 10;
-  opacity: 0.65;
-  background: linear-gradient(
-    135deg,
-    transparent 0%,
-    transparent 45%,
-    var(--text-muted) 45%,
-    var(--text-muted) 56%,
-    transparent 56%,
-    transparent 70%,
-    var(--text-muted) 70%,
-    var(--text-muted) 81%,
-    transparent 81%
-  );
-  border-radius: 0 0 8px 0;
-}
-
-.modal-resize-handle:hover {
-  opacity: 1;
-}
-
 .empty-workspace {
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -1880,6 +2222,104 @@ html, body, #root {
   text-align: center;
   color: var(--text-secondary);
   background: var(--bg-root);
+  overflow-y: auto;
+}
+
+.welcome-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  padding: 2px 8px;
+}
+
+.welcome-brand:focus-visible,
+.brand:focus-visible {
+  outline: 2px solid var(--accent-sql);
+  outline-offset: 4px;
+}
+
+.welcome-icon {
+  display: block;
+  position: relative;
+  margin-bottom: 9px;
+}
+
+.welcome-icon img {
+  display: block;
+}
+
+.welcome-title {
+  font-weight: 700;
+  font-size: 21px;
+  letter-spacing: -0.025em;
+}
+
+.welcome-site {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-sql);
+  margin-top: 5px;
+  font-size: 12px;
+}
+
+.welcome-brand:is(:hover, :focus-visible) .welcome-site {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.welcome-hint {
+  font-size: 13px;
+  max-width: 390px;
+  line-height: 1.55;
+  margin: 14px 0 0;
+}
+
+/* One short sweep over the three bars in the original 512px Dock artwork. */
+.welcome-bars {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-icon {
+    animation: studio-arrive 560ms cubic-bezier(.2,.75,.25,1);
+  }
+
+  .welcome-bars {
+    position: absolute;
+    inset: 29.1% 28.125%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .welcome-bars i {
+    height: 23.8%;
+    background: linear-gradient(105deg, transparent 15%, rgb(255 255 255 / 58%), transparent 85%);
+    transform: translateX(-100%);
+    animation: studio-sweep 530ms ease-in-out 140ms;
+  }
+
+  .welcome-bars i:nth-child(2) { animation-delay: 230ms; }
+  .welcome-bars i:nth-child(3) { animation-delay: 320ms; }
+}
+
+@keyframes studio-arrive {
+  from { transform: translateY(7px) scale(.92); opacity: .35; }
+  68% { transform: translateY(-2px) scale(1.015); }
+  to { transform: none; opacity: 1; }
+}
+
+@keyframes studio-sweep {
+  to { transform: translateX(100%); }
 }
 
 .empty-workspace-actions {
@@ -1887,7 +2327,18 @@ html, body, #root {
   flex-wrap: wrap;
   gap: 8px;
   justify-content: center;
-  margin-top: 16px;
+  margin-top: 20px;
+}
+
+@container (max-width: 780px) {
+  .empty-workspace-actions {
+    max-width: 460px;
+  }
+
+  .empty-workspace-actions .btn {
+    flex-basis: 144px;
+    justify-content: center;
+  }
 }
 
 .btn-update-pill {
@@ -1927,3 +2378,40 @@ textarea.text-input {
 .spin {
   animation: ai-spin 1s linear infinite;
 }
+
+.fabric-coverage {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+.fabric-coverage summary {
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.fabric-coverage > div {
+  padding: 0 10px 8px;
+  max-height: min(24vh, 220px);
+  overflow-y: auto;
+}
+.fabric-coverage p { margin: 4px 0 8px; }
+.fabric-coverage input { width: min(100%, 320px); margin-bottom: 6px; }
+.coverage-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 30%) 1fr;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 4px;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.coverage-row strong { color: var(--text-primary); }
+.coverage-row:hover, .coverage-row:focus-visible { background: var(--bg-hover); }

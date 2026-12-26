@@ -1,3 +1,4 @@
+import { shortcut } from "../utils/shortcuts";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -17,13 +18,15 @@ import {
   Minimize2,
 } from "lucide-react";
 import { ConnectionProfile, ErEdge, ErGraph, ErNode, ObjectItem } from "../types";
-import { useResizableModal } from "../hooks/useResizableModal";
-import { useCanvasPanZoom } from "../hooks/useCanvasPanZoom";
+import { useAnalysisView } from "../hooks/useAnalysisView";
+import { useCanvasPanZoom, useCanvasViewport } from "../hooks/useCanvasPanZoom";
 
 interface Props {
+  tabId: string;
   profile: ConnectionProfile;
   database: string;
   initialFocus?: string;
+  onFabricTrace?: (profile: ConnectionProfile, database: string, focus: string) => void;
   onOpenSql?: (sql: string, title: string) => void;
   onToast: (msg: string) => void;
   onClose: () => void;
@@ -45,20 +48,23 @@ function truncateLabel(s: string, max = 26): string {
 }
 
 export const DiagramModal: React.FC<Props> = ({
+  tabId,
   profile,
   database,
   initialFocus,
+  onFabricTrace,
   onOpenSql,
   onToast,
   onClose,
 }) => {
+  const [expandedCards, setExpandedCards] = useState<Set<string>>(new Set());
   const [graph, setGraph] = useState<ErGraph | null>(null);
   const [allObjects, setAllObjects] = useState<ObjectItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<"graph" | "cards" | "mermaid_lineage" | "mermaid_er">("graph");
   const [edgeFilter, setEdgeFilter] = useState<"all" | "lineage" | "fk">("all");
-  const [maxObjs, setMaxObjs] = useState(30);
+  const [maxObjs, setMaxObjs] = useState(profile.engine === "fabric" ? 0 : 30);
   const [focusObject, setFocusObject] = useState<string>(initialFocus || "");
   const [schemaFilter, setSchemaFilter] = useState<string>("");
   const [focusSearch, setFocusSearch] = useState<string>(initialFocus || "");
@@ -69,11 +75,7 @@ export const DiagramModal: React.FC<Props> = ({
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
-  const { modalRef, maximized, toggleMaximize, onHeaderMouseDown, startResize, modalStyle, headerChromeStyle } =
-    useResizableModal({
-      defaultWidth: 1320,
-      defaultHeight: 880,
-    });
+  const { surfaceProps, maximized, toggleMaximize, onHeaderMouseDown } = useAnalysisView();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -100,7 +102,8 @@ export const DiagramModal: React.FC<Props> = ({
       const matchedFocus = fl
         ? g.nodes.find((n) => n.id.toLowerCase() === fl || n.name.toLowerCase() === fl)
         : null;
-      setSelectedNodeId(matchedFocus?.id ?? g.nodes[0]?.id ?? null);
+      setSelectedNodeId(matchedFocus?.id ?? null);
+      setExpandedCards(new Set());
     } catch (e) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setError(String(e));
@@ -218,38 +221,24 @@ export const DiagramModal: React.FC<Props> = ({
 
     if (focusNode) {
       // Multi-hop BFS upstream (sources feeding focus) and downstream (views reading focus)
-      const upDepth = new Map<string, number>();
-      const downDepth = new Map<string, number>();
-
-      const upQueue: { id: string; d: number }[] = [{ id: focusNode.id, d: 0 }];
-      while (upQueue.length > 0) {
-        const cur = upQueue.shift()!;
-        for (const src of usesById.get(cur.id) ?? []) {
-          if (src === focusNode.id) continue;
-          const nextD = cur.d + 1;
-          if (!upDepth.has(src) || nextD > upDepth.get(src)!) {
-            if (nextD <= 8) {
-              upDepth.set(src, nextD);
-              upQueue.push({ id: src, d: nextD });
-            }
+      // Visit each ID once. Even cyclic view definitions terminate without a
+      // fixed hop count or exponential revisiting of shared dependencies.
+      const distances = (root: string, links: Map<string, string[]>) => {
+        const result = new Map<string, number>();
+        const queue = [root];
+        for (let i = 0; i < queue.length; i++) {
+          const id = queue[i];
+          const depth = (result.get(id) ?? 0) + 1;
+          for (const next of links.get(id) ?? []) {
+            if (next === root || result.has(next)) continue;
+            result.set(next, depth);
+            queue.push(next);
           }
         }
-      }
-
-      const downQueue: { id: string; d: number }[] = [{ id: focusNode.id, d: 0 }];
-      while (downQueue.length > 0) {
-        const cur = downQueue.shift()!;
-        for (const dst of usedById.get(cur.id) ?? []) {
-          if (dst === focusNode.id) continue;
-          const nextD = cur.d + 1;
-          if (!downDepth.has(dst) || nextD > downDepth.get(dst)!) {
-            if (nextD <= 8) {
-              downDepth.set(dst, nextD);
-              downQueue.push({ id: dst, d: nextD });
-            }
-          }
-        }
-      }
+        return result;
+      };
+      const upDepth = distances(focusNode.id, usesById);
+      const downDepth = distances(focusNode.id, usedById);
 
       for (const n of graph.nodes) {
         if (n.id === focusNode.id) {
@@ -294,23 +283,27 @@ export const DiagramModal: React.FC<Props> = ({
         if (!arr.includes(leftId)) arr.push(leftId);
         preds.set(rightId, arr);
       }
-      const maxPasses = Math.min(graph.nodes.length, 10);
-      for (let pass = 0; pass < maxPasses; pass++) {
-        let changed = false;
-        for (const n of graph.nodes) {
-          const ps = preds.get(n.id);
-          if (!ps || ps.length === 0) continue;
-          let best = colById.get(n.id) ?? 0;
-          for (const pid of ps) {
-            const pr = colById.get(pid) ?? 0;
-            if (pr + 1 > best) best = pr + 1;
-          }
-          if (best !== (colById.get(n.id) ?? 0)) {
-            colById.set(n.id, best);
-            changed = true;
-          }
+      // Topological ranking. A cyclic component keeps its incoming rank
+      // instead of causing an unbounded sequence of layout passes.
+      const successors = new Map<string, string[]>();
+      const remaining = new Map<string, number>();
+      for (const [child, parents] of preds) {
+        remaining.set(child, parents.length);
+        for (const parent of parents) {
+          const children = successors.get(parent) ?? [];
+          children.push(child);
+          successors.set(parent, children);
         }
-        if (!changed) break;
+      }
+      const queue = graph.nodes.filter((n) => !remaining.has(n.id)).map((n) => n.id);
+      for (let i = 0; i < queue.length; i++) {
+        const parent = queue[i];
+        for (const child of successors.get(parent) ?? []) {
+          colById.set(child, Math.max(colById.get(child) ?? 0, (colById.get(parent) ?? 0) + 1));
+          const pending = (remaining.get(child) ?? 1) - 1;
+          remaining.set(child, pending);
+          if (pending === 0) queue.push(child);
+        }
       }
     }
 
@@ -428,6 +421,32 @@ export const DiagramModal: React.FC<Props> = ({
     for (const pn of graphStats.nodes) m.set(pn.node.id, pn);
     return m;
   }, [graphStats.nodes]);
+
+  const viewport = useCanvasViewport(canvasRef, zoom, mode === "graph" && !!graph && !loading);
+  const clipped = useMemo(() => {
+    const pad = 280;
+    const intersects = (left: number, top: number, right: number, bottom: number) =>
+      right >= viewport.left - pad && left <= viewport.left + viewport.width + pad &&
+      bottom >= viewport.top - pad && top <= viewport.top + viewport.height + pad;
+    const nodes = graphStats.nodes.filter((n) => intersects(n.x, n.y, n.x + n.w, n.y + n.h));
+    const edges = visibleEdges.filter((e) => {
+      const a = posById.get(e.from_id);
+      const b = posById.get(e.to_id);
+      return a && b && intersects(Math.min(a.x, b.x), Math.min(a.y, b.y),
+        Math.max(a.x + a.w, b.x + b.w) + 36, Math.max(a.y + a.h, b.y + b.h));
+    });
+    return { nodes, edges };
+  }, [viewport, graphStats.nodes, visibleEdges, posById]);
+
+  const jumpTo = (id: string) => {
+    setSelectedNodeId(id);
+    const el = canvasRef.current;
+    const n = posById.get(id);
+    if (el && n) el.scrollTo({
+      left: (n.x + n.w / 2) * zoom - el.clientWidth / 2,
+      top: (n.y + n.h / 2) * zoom - el.clientHeight / 2,
+    });
+  };
 
   const selectedNode = useMemo(
     () => graph?.nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -562,18 +581,7 @@ export const DiagramModal: React.FC<Props> = ({
   const selectedRole = selectedNode ? graphStats.roleById.get(selectedNode.id) ?? "model" : "model";
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="modal dax-select-text"
-        style={modalStyle}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+      <div {...surfaceProps}>
         {/* Header */}
         <div
           className="modal-header"
@@ -585,7 +593,6 @@ export const DiagramModal: React.FC<Props> = ({
             gap: 8,
             borderBottom: "1px solid var(--border)",
             flexWrap: "wrap",
-            ...headerChromeStyle,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -600,10 +607,16 @@ export const DiagramModal: React.FC<Props> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {onFabricTrace && (profile.engine === "fabric" || profile.engine === "power_bi") && (
+              <button className="btn" title="Trace Copy Jobs, pipelines and notebooks for this model or table"
+                onClick={() => onFabricTrace(profile, database, selectedNode?.id || focusObject)}>
+                <Network size={12} /> Fabric Lineage
+              </button>
+            )}
             <button
               className="btn"
               onClick={zoomOut}
-              title="Zoom out (or scroll down)"
+              title="Zoom out" aria-label="Zoom out"
               disabled={mode !== "graph"}
             >
               <ZoomOut size={12} />
@@ -611,7 +624,7 @@ export const DiagramModal: React.FC<Props> = ({
             <button
               className="btn"
               onClick={zoomIn}
-              title="Zoom in (or scroll up)"
+              title="Zoom in" aria-label="Zoom in"
               disabled={mode !== "graph"}
             >
               <ZoomIn size={12} />
@@ -700,7 +713,7 @@ export const DiagramModal: React.FC<Props> = ({
             <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "1 1 240px", minWidth: 0 }}>
               <Crosshair size={13} color="var(--accent-sql)" style={{ flexShrink: 0 }} />
               <input
-                list="er-focus-objects"
+                list={`er-focus-objects-${tabId}`}
                 className="text-input"
                 style={{ flex: 1, minWidth: 0, height: 28, fontSize: 12 }}
                 placeholder="Focus any table or view (e.g. dbo.vw_sales)..."
@@ -710,7 +723,7 @@ export const DiagramModal: React.FC<Props> = ({
                   if (e.key === "Enter") applyFocus(focusSearch);
                 }}
               />
-              <datalist id="er-focus-objects">
+              <datalist id={`er-focus-objects-${tabId}`}>
                 {objectIds.map((id) => (
                   <option key={id} value={id} />
                 ))}
@@ -765,7 +778,7 @@ export const DiagramModal: React.FC<Props> = ({
             >
               <option value="all">All Links ({graph?.edges.length ?? 0})</option>
               <option value="lineage">Lineage ({graphStats.lineageTotal})</option>
-              <option value="fk">FK Only ({graphStats.fkTotal})</option>
+              <option value="fk">Inferred FK Only ({graphStats.fkTotal})</option>
             </select>
 
             <select
@@ -781,7 +794,7 @@ export const DiagramModal: React.FC<Props> = ({
               <option value={30}>Top 30 objs</option>
               <option value={50}>Top 50 objs</option>
               <option value={100}>Top 100 objs</option>
-              <option value={250}>All (up to 250)</option>
+              <option value={0}>All objects</option>
             </select>
           </div>
 
@@ -858,12 +871,17 @@ export const DiagramModal: React.FC<Props> = ({
                   <strong style={{ color: "var(--accent-sql)" }}>──►</strong> View Lineage ({graphStats.lineageTotal})
                 </span>
                 <span>
-                  <strong style={{ color: "var(--accent-warn)" }}>- -►</strong> FK ({graphStats.fkTotal})
+                  <strong style={{ color: "var(--accent-warn)" }}>- -►</strong> Inferred FK ({graphStats.fkTotal})
                 </span>
               </div>
             )}
           </div>
 
+          {!loading && !error && graph?.warnings?.length ? (
+            <div role="status" style={{ fontSize: 12, color: "var(--text-secondary)", borderLeft: "3px solid var(--accent-warn)", paddingLeft: 8 }}>
+              {graph.warnings.join(" · ")}
+            </div>
+          ) : null}
           {error && (
             <div
               style={{
@@ -943,7 +961,7 @@ export const DiagramModal: React.FC<Props> = ({
                   >
                     <defs>
                       <marker
-                        id="sql-arrow-lin"
+                        id={`sql-arrow-lin-${tabId}`}
                         viewBox="0 0 10 10"
                         refX="9"
                         refY="5"
@@ -954,7 +972,7 @@ export const DiagramModal: React.FC<Props> = ({
                         <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-sql)" />
                       </marker>
                       <marker
-                        id="sql-arrow-fk"
+                        id={`sql-arrow-fk-${tabId}`}
                         viewBox="0 0 10 10"
                         refX="9"
                         refY="5"
@@ -967,7 +985,7 @@ export const DiagramModal: React.FC<Props> = ({
                     </defs>
 
                     {/* Edges */}
-                    {[...visibleEdges]
+                    {clipped.edges
                       .map((e, idx) => ({ e, idx, lit: isSqlEdgeLit(e.from_id, e.to_id, e.kind) }))
                       .sort((a, b) => Number(a.lit) - Number(b.lit))
                       .map(({ e, idx, lit }) => {
@@ -1011,7 +1029,7 @@ export const DiagramModal: React.FC<Props> = ({
                           <title>
                             {isLin
                               ? `${e.from_id} → ${e.to_id} (view reads source)`
-                              : `${e.from_id} → ${e.to_id} (FK: ${e.label})`}
+                              : `${e.from_id} → ${e.to_id} (inferred FK: ${e.label})`}
                           </title>
                           <path
                             d={dPath}
@@ -1020,14 +1038,14 @@ export const DiagramModal: React.FC<Props> = ({
                             strokeWidth={highlight ? 2.2 : isLin ? 1.6 : 1.2}
                             strokeDasharray={isLin ? undefined : "4 3"}
                             strokeOpacity={dim ? 0.04 : highlight ? 0.96 : isLin ? 0.8 : 0.6}
-                            markerEnd={dim ? undefined : isLin ? "url(#sql-arrow-lin)" : "url(#sql-arrow-fk)"}
+                            markerEnd={dim ? undefined : isLin ? `url(#sql-arrow-lin-${tabId})` : `url(#sql-arrow-fk-${tabId})`}
                           />
                         </g>
                       );
                     })}
 
                     {/* Nodes */}
-                    {graphStats.nodes.map((pn) => {
+                    {clipped.nodes.map((pn) => {
                       const isSel = selectedNodeId === pn.node.id;
                       const isTouched = !spotlight.active || spotlight.touched.has(pn.node.id);
                       const stroke = nodeStroke(pn);
@@ -1112,13 +1130,13 @@ export const DiagramModal: React.FC<Props> = ({
                     fontSize: 11,
                   }}
                 >
-                  <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomOut} title="Zoom out">−</button>
+                  <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomOut} title="Zoom out" aria-label="Zoom out">−</button>
                   <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 11, fontFamily: "var(--font-mono)", minWidth: 44 }} onClick={resetZoom} title="Reset zoom to 100%">{Math.round(zoom * 100)}%</button>
-                  <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomIn} title="Zoom in">+</button>
+                  <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomIn} title="Zoom in" aria-label="Zoom in">+</button>
                   <span style={{ width: 1, height: 14, background: "var(--border)", margin: "0 2px" }} />
                   <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 10.5 }} onClick={() => fitToView(1.15)} title="Fit full graph in view">Fit</button>
                   <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 10.5 }} onClick={resetZoom} title="Snap to 100% readable size">1:1</button>
-                  <span style={{ color: "var(--text-muted)", fontSize: 10, padding: "0 4px", whiteSpace: "nowrap" }}>Drag to pan · Pinch or ⌘/Ctrl+Scroll to zoom</span>
+                  <span style={{ color: "var(--text-muted)", fontSize: 10, padding: "0 4px", whiteSpace: "nowrap" }}>Drag to pan · Pinch or {shortcut("⌘Scroll")} to zoom</span>
                 </div>
               )}
               </div>
@@ -1258,7 +1276,7 @@ export const DiagramModal: React.FC<Props> = ({
                               key={`u-${id}`}
                               className="btn"
                               style={{ height: 22, fontSize: 10.5, padding: "0 7px", borderColor: "var(--accent-green)" }}
-                              onClick={() => setSelectedNodeId(id)}
+                              onClick={() => jumpTo(id)}
                               title={`Reads ${id}`}
                             >
                               ← {id}
@@ -1269,7 +1287,7 @@ export const DiagramModal: React.FC<Props> = ({
                               key={`d-${id}`}
                               className="btn"
                               style={{ height: 22, fontSize: 10.5, padding: "0 7px", borderColor: "var(--accent-red)" }}
-                              onClick={() => setSelectedNodeId(id)}
+                              onClick={() => jumpTo(id)}
                               title={`Used by ${id}`}
                             >
                               → {id}
@@ -1282,10 +1300,10 @@ export const DiagramModal: React.FC<Props> = ({
                                 key={`fk-${other}-${idx}`}
                                 className="btn"
                                 style={{ height: 22, fontSize: 10.5, padding: "0 7px", borderColor: "var(--accent-warn)" }}
-                                onClick={() => setSelectedNodeId(other)}
+                                onClick={() => jumpTo(other)}
                                 title={`FK ${fk.label}`}
                               >
-                                FK {other} ({fk.label})
+                                Inferred FK {other} ({fk.label})
                               </button>
                             );
                           })}
@@ -1432,7 +1450,7 @@ export const DiagramModal: React.FC<Props> = ({
                         )}
                       </div>
                       <div className="er-cols">
-                        {n.columns.slice(0, 14).map((c) => (
+                        {(expandedCards.has(n.id) ? n.columns : n.columns.slice(0, 14)).map((c) => (
                           <div key={c.name} className="er-col-row">
                             <span className="er-col-name" title={c.name}>
                               {c.is_primary_key && (
@@ -1446,9 +1464,14 @@ export const DiagramModal: React.FC<Props> = ({
                           </div>
                         ))}
                         {n.columns.length > 14 && (
-                          <div style={{ fontSize: 10, color: "var(--text-muted)", paddingTop: 3 }}>
-                            +{n.columns.length - 14} more columns
-                          </div>
+                          <button className="btn btn-ghost" onClick={() => setExpandedCards((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(n.id)) next.delete(n.id);
+                            else next.add(n.id);
+                            return next;
+                          })}>
+                            {expandedCards.has(n.id) ? "Show fewer columns" : `Show ${n.columns.length - 14} more columns`}
+                          </button>
                         )}
                       </div>
                     </div>
@@ -1465,42 +1488,6 @@ export const DiagramModal: React.FC<Props> = ({
             </pre>
           )}
         </div>
-        {!maximized && (
-          <>
-            <div
-              onMouseDown={startResize("e")}
-              title="Drag to resize width"
-              style={{ position: "absolute", top: 10, right: 0, bottom: 16, width: 6, cursor: "ew-resize" }}
-            />
-            <div
-              onMouseDown={startResize("s")}
-              title="Drag to resize height"
-              style={{ position: "absolute", left: 10, right: 16, bottom: 0, height: 6, cursor: "ns-resize" }}
-            />
-            <div
-              onMouseDown={startResize("se")}
-              title="Drag to resize window"
-              style={{
-                position: "absolute",
-                right: 2,
-                bottom: 2,
-                width: 16,
-                height: 16,
-                cursor: "nwse-resize",
-                display: "flex",
-                alignItems: "flex-end",
-                justifyContent: "flex-end",
-                padding: 2,
-                opacity: 0.55,
-              }}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <path d="M9 1 L1 9 M9 5 L5 9" stroke="var(--text-muted)" strokeWidth="1.4" strokeLinecap="round" />
-              </svg>
-            </div>
-          </>
-        )}
       </div>
-    </div>
   );
 };

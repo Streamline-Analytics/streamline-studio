@@ -1,0 +1,43 @@
+# Streamline Studio changelog
+
+## 1.2.0
+
+### From a report visual to its sources
+
+- Explore Fabric Copy Jobs, notebooks, pipelines, semantic models, reports and ML items from Fabric SQL or Power BI. Matching SQL endpoints and storage items share a row. The explorer keeps Power BI content available when Fabric discovery is restricted.
+- Expand a semantic model under Fabric and use the same model actions as a Power BI connection. Choose a workspace when a database name matches several workspaces.
+- Add an Amazon Athena source alongside Fabric and choose databases from Glue. Retry discovery after signing in without losing the trace setup.
+- Trace Copy Jobs and review definition coverage. Locate duplicate chart titles by report and page. Follow dependencies across database-specific lanes, including Bronze and Silver in one workspace.
+- Review unresolved references separately from catalog objects. SQL previews use the original connection, database and identifier. Dynamic expressions and restricted metadata can still leave gaps.
+
+### Desktop
+
+- Keep cross-stack traces, measure lineage, ER diagrams and VertiPaq alongside query tabs. Switching tabs preserves the graph, zoom, selection and editor undo history for the session.
+- Find commands with **Tools** or **Ctrl+Shift+P** (**⌘⇧P** on macOS). Trace setup folds away after the first successful run. Use **Add source** or **Trace setup** to adjust it.
+- Clear a filter directly from an empty catalog. Tree icons keep their size as the explorer narrows. The welcome screen, toolbar and favicon use the app icon, with a short animation that respects reduced motion.
+- Browse large diagrams and definitions without clipping the final nodes or leaving sticky code headers on screen.
+
+### Extension, CLI and MCP
+
+- Use matching Fabric folders, model actions, source pickers and lineage grouping in the extension. Cancelling a trace leaves independent traces running.
+- List Fabric inventory with stable item identifiers, focus traces by ID and request a full SQL catalog with `--sql-max-objects 0`. Use `--headless-azure` for supported metadata checks with a matching signed-in Azure CLI identity.
+- Improved read-only query checks, credential handling, tenant selection, local file safety and error reporting. Connections and explorer ordering remain shared across local tools.
+
+### Packages
+
+- macOS universal DMG, Windows x64 MSI, Windows x64 and ARM64 installers and portable ZIPs, Linux x64 and ARM64 Debian packages, and Linux x64 AppImage.
+- Native CLI and MCP binaries on all six OS and CPU combinations. Windows portable ZIPs include the CLI. The extension includes the matching native binary on Visual Studio Marketplace and Open VSX.
+
+## 1.1.0
+
+Added runtime catalog lineage, automatic SQL attachment, column-level spotlighting, local timestamps, sign-in retry and connection ordering.
+
+## 1.0.1
+
+Fixed read-only classification of SQL expressions that use scalar `REPLACE()`.
+
+## 1.0.0
+
+Added report wireframes, upstream code discovery, measure authoring, model snapshots and CI quality checks.
+
+[Earlier releases](https://github.com/Streamline-Analytics/streamline-studio/releases)

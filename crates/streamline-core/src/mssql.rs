@@ -119,6 +119,7 @@ async fn build_tds_auth(profile: &ConnectionProfile) -> Result<AuthMethod, Strin
             let token = tokio::task::spawn_blocking(fetch_azure_cli_token)
                 .await
                 .map_err(|e| format!("Token task failed: {}", e))??;
+            crate::headless_azure::check_token(profile, &token)?;
             Ok(AuthMethod::AADToken(token))
         }
         AuthMode::AccessToken => {
@@ -306,17 +307,22 @@ pub async fn list_objects(
 
     // Tables & Views
     let q_tables = "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME";
-    if let Ok(stream) = client.simple_query(q_tables).await {
-        if let Ok(rows) = stream.into_first_result().await {
-            for r in rows {
-                let schema = r.try_get::<&str, _>(0).ok().flatten().unwrap_or("dbo").to_string();
-                let name = r.try_get::<&str, _>(1).ok().flatten().unwrap_or_default().to_string();
-                let raw_t = r.try_get::<&str, _>(2).ok().flatten().unwrap_or("BASE TABLE");
-                let kind = if raw_t.contains("VIEW") { "VIEW" } else { "TABLE" }.to_string();
-                if !name.is_empty() {
-                    items.push(ObjectItem { schema, name, kind });
-                }
-            }
+    // A failed metadata request is not an empty catalog. In particular, the
+    // explorer needs the original auth error to offer Sign In & Retry.
+    let table_rows = client
+        .simple_query(q_tables)
+        .await
+        .map_err(|e| format!("Could not list tables and views in '{database}': {e}"))?
+        .into_first_result()
+        .await
+        .map_err(|e| format!("Could not read tables and views in '{database}': {e}"))?;
+    for r in table_rows {
+        let schema = r.try_get::<&str, _>(0).ok().flatten().unwrap_or("dbo").to_string();
+        let name = r.try_get::<&str, _>(1).ok().flatten().unwrap_or_default().to_string();
+        let raw_t = r.try_get::<&str, _>(2).ok().flatten().unwrap_or("BASE TABLE");
+        let kind = if raw_t.contains("VIEW") { "VIEW" } else { "TABLE" }.to_string();
+        if !name.is_empty() {
+            items.push(ObjectItem { schema, name, kind });
         }
     }
 

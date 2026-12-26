@@ -34,8 +34,12 @@ import {
   Workflow,
   GripVertical,
   LogIn,
+  Link2,
+  X,
 } from "lucide-react";
+import { fabricModelProfiles, type FabricModels } from "../../vscode-extension/src/fabricModels";
 import { ColumnItem, ConnectionProfile, ExplorerOrder, ObjectItem } from "../types";
+import { ExplorerInventory, fabricExplorerItems, workspaceAction, workspaceFolders } from "../../vscode-extension/src/fabricExplorer";
 
 function isAuthExpiredText(msg: string): boolean {
   const low = msg.toLowerCase();
@@ -69,13 +73,18 @@ function isAuthExpiredText(msg: string): boolean {
 interface Props {
   width: number;
   connections: ConnectionProfile[];
+  onFabricModels: (id: string, models: FabricModels) => void;
   activeConnectionId: string | null;
   activeDatabase?: string | null;
   onSelectConnection: (conn: ConnectionProfile) => void;
   onNewConnection: () => void;
   onEditConnection: (conn: ConnectionProfile) => void;
   onDeleteConnection: (id: string) => void;
-  onMoveConnectionToGroup?: (conn: ConnectionProfile, group: string) => Promise<void> | void;
+  onMoveConnectionToGroup?: (
+    conn: ConnectionProfile,
+    group: string,
+    beforeConnId?: string | null
+  ) => Promise<ExplorerOrder | void> | ExplorerOrder | void;
   onRenameGroup?: (oldGroup: string, newGroup: string) => Promise<ExplorerOrder | void> | ExplorerOrder | void;
   onSelectTop1000: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
   onCountRows: (conn: ConnectionProfile, db: string, obj: ObjectItem) => void;
@@ -91,10 +100,11 @@ interface Props {
   onRefreshHistoryDatabase?: (conn: ConnectionProfile, db: string) => void;
   onLineageMeasure?: (conn: ConnectionProfile, db: string, measureName?: string) => void;
   onE2eTrace?: (conn: ConnectionProfile, db: string, focusObj?: string, autoAttachSql?: boolean) => void;
-  onDatabasesLoaded?: (connId: string, dbs: string[]) => void;
+  loadDatabases: (conn: ConnectionProfile, refresh?: boolean) => Promise<string[]>;
+  savedConnection: { id: string } | null;
   onSelectDatabase?: (conn: ConnectionProfile, db: string) => void;
   onCopyText: (text: string, label: string) => void;
-  onSchemaLoaded?: (objects: ObjectItem[]) => void;
+  onSchemaLoaded?: (connection: ConnectionProfile, database: string, objects: ObjectItem[]) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -109,6 +119,8 @@ type FolderPromptState =
   | { mode: "new"; conn?: ConnectionProfile }
   | { mode: "rename"; oldName: string };
 
+type WorkspaceState = ReturnType<typeof fabricExplorerItems<ObjectItem>> & { notice?: string | null; models?: FabricModels };
+
 interface FolderGroup {
   id: string;
   label: string;
@@ -119,6 +131,7 @@ interface FolderGroup {
 export const ObjectExplorer: React.FC<Props> = ({
   width,
   connections,
+  onFabricModels,
   activeConnectionId,
   activeDatabase,
   onSelectConnection,
@@ -141,7 +154,8 @@ export const ObjectExplorer: React.FC<Props> = ({
   onRefreshHistoryDatabase,
   onLineageMeasure,
   onE2eTrace,
-  onDatabasesLoaded,
+  loadDatabases,
+  savedConnection,
   onSelectDatabase,
   onCopyText,
   onSchemaLoaded,
@@ -151,7 +165,15 @@ export const ObjectExplorer: React.FC<Props> = ({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [databases, setDatabases] = useState<Record<string, string[]>>({});
-  const [wsItems, setWsItems] = useState<Record<string, ObjectItem[]>>({});
+  const connectionRequests = useRef(new Map<string, number>());
+  // Avoid reusing a delayed response after changing the workspace behind a profile.
+  const catalogRequests = useRef(new Map<string, symbol>());
+  const beginCatalogRequest = (key: string) => {
+    const token = Symbol();
+    catalogRequests.current.set(key, token);
+    return () => catalogRequests.current.get(key) === token;
+  };
+  const [workspaces, setWorkspaces] = useState<Record<string, WorkspaceState | undefined>>({});
   const [objects, setObjects] = useState<Record<string, ObjectItem[]>>({});
   const [columns, setColumns] = useState<Record<string, ColumnItem[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -213,6 +235,7 @@ export const ObjectExplorer: React.FC<Props> = ({
       .then((ord) => {
         if (ord && typeof ord === "object") {
           setExplorerOrder({
+            revision: typeof ord.revision === "number" ? ord.revision : 0,
             folder_order: Array.isArray(ord.folder_order) ? ord.folder_order : [],
             connection_order:
               ord.connection_order && typeof ord.connection_order === "object"
@@ -221,8 +244,8 @@ export const ObjectExplorer: React.FC<Props> = ({
           });
         }
       })
-      .catch(() => {
-        // default ordering
+      .catch((e) => {
+        onToast?.(`Failed loading explorer order: ${String(e)}`);
       });
     return () => {
       pointerCleanupRef.current?.();
@@ -234,19 +257,50 @@ export const ObjectExplorer: React.FC<Props> = ({
     };
   }, []);
 
+  const orderSaveSeqRef = useRef(0);
+  const orderSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+
   const persistOrder = async (next: ExplorerOrder): Promise<boolean> => {
-    const prev = explorerOrderRef.current;
-    setExplorerOrder(next);
-    explorerOrderRef.current = next;
-    try {
-      await invoke("save_explorer_order", { order: next });
-      return true;
-    } catch (e) {
-      setExplorerOrder(prev);
-      explorerOrderRef.current = prev;
-      onToast?.(`Failed saving explorer order: ${String(e)}`);
-      return false;
-    }
+    const seq = ++orderSaveSeqRef.current;
+    const payload: ExplorerOrder = {
+      revision: explorerOrderRef.current.revision ?? 0,
+      folder_order: next.folder_order,
+      connection_order: next.connection_order,
+    };
+    setExplorerOrder(payload);
+    explorerOrderRef.current = payload;
+
+    // M15: Serialize reorder writes and version completions so an earlier slow/failed write
+    // can NEVER revert a newer succeeded reorder. Reload authoritative state on conflict/error.
+    let ok = false;
+    const run = async () => {
+      try {
+        const saved = await invoke<ExplorerOrder>("save_explorer_order", { order: payload });
+        ok = true;
+        if (seq === orderSaveSeqRef.current && saved && typeof saved === "object") {
+          setExplorerOrder(saved);
+          explorerOrderRef.current = saved;
+        }
+      } catch (e) {
+        ok = false;
+        onToast?.(`Failed saving explorer order: ${String(e)}`);
+        if (seq === orderSaveSeqRef.current) {
+          try {
+            const auth = await invoke<ExplorerOrder>("get_explorer_order");
+            if (seq === orderSaveSeqRef.current && auth && typeof auth === "object") {
+              setExplorerOrder(auth);
+              explorerOrderRef.current = auth;
+            }
+          } catch {
+            // keep error visible via toast
+          }
+        }
+      }
+    };
+    const nextChain = orderSaveChainRef.current.then(run, run);
+    orderSaveChainRef.current = nextChain;
+    await nextChain;
+    return ok;
   };
 
   useEffect(() => {
@@ -447,7 +501,7 @@ export const ObjectExplorer: React.FC<Props> = ({
         if (idx >= 0) {
           const insertAt = drop.position === "before" ? idx : idx + 1;
           list.splice(insertAt, 0, payload.folderName);
-          persistOrder({
+          void persistOrder({
             folder_order: list,
             connection_order: curOrd.connection_order,
           });
@@ -461,36 +515,19 @@ export const ObjectExplorer: React.FC<Props> = ({
           setCollapsedFolders((prev) => ({ ...prev, [targetGroup]: false }));
           if (onMoveConnectionToGroup) {
             try {
-              await onMoveConnectionToGroup(dragged, targetGroup);
+              const savedOrd = await onMoveConnectionToGroup(dragged, targetGroup, null);
+              if (savedOrd) {
+                setExplorerOrder(savedOrd);
+                explorerOrderRef.current = savedOrd;
+              }
             } catch {
               return;
             }
           }
-          const nextMap = { ...curOrd.connection_order };
-          nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
-          const targetConns = sortConnsInGroup(
-            latestConns.filter((c) => (c.group || "").trim() === targetGroup && c.id !== dragged.id),
-            targetGroup,
-            curOrd
-          ).map((c) => c.id);
-          targetConns.push(dragged.id);
-          nextMap[targetGroup] = targetConns;
-          persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
         } else if (drop.kind === "conn_pos") {
           const targetGroup = drop.group.trim();
           if (targetGroup) {
             setCollapsedFolders((prev) => ({ ...prev, [targetGroup]: false }));
-          }
-          if (oldGroup !== targetGroup && onMoveConnectionToGroup) {
-            try {
-              await onMoveConnectionToGroup(dragged, targetGroup);
-            } catch {
-              return;
-            }
-          }
-          const nextMap = { ...curOrd.connection_order };
-          if (oldGroup !== targetGroup) {
-            nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
           }
           const siblings = sortConnsInGroup(
             latestConns.filter((c) => (c.group || "").trim() === targetGroup && c.id !== dragged.id),
@@ -499,28 +536,34 @@ export const ObjectExplorer: React.FC<Props> = ({
           ).map((c) => c.id);
           const tIdx = siblings.indexOf(drop.connId);
           const insertAt = tIdx >= 0 ? (drop.position === "before" ? tIdx : tIdx + 1) : siblings.length;
-          siblings.splice(insertAt, 0, dragged.id);
-          nextMap[targetGroup] = siblings;
-          persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
-        } else if (drop.kind === "ungrouped") {
-          if (oldGroup) {
-            if (onMoveConnectionToGroup) {
-              try {
-                await onMoveConnectionToGroup(dragged, "");
-              } catch {
-                return;
+          const beforeId = insertAt < siblings.length ? siblings[insertAt] : null;
+          if (oldGroup !== targetGroup && onMoveConnectionToGroup) {
+            try {
+              const savedOrd = await onMoveConnectionToGroup(dragged, targetGroup, beforeId);
+              if (savedOrd) {
+                setExplorerOrder(savedOrd);
+                explorerOrderRef.current = savedOrd;
               }
+            } catch {
+              return;
             }
+          } else {
             const nextMap = { ...curOrd.connection_order };
-            nextMap[oldGroup] = (nextMap[oldGroup] || []).filter((id) => id !== dragged.id);
-            const ungroupedIds = sortConnsInGroup(
-              latestConns.filter((c) => !(c.group || "").trim() && c.id !== dragged.id),
-              "",
-              curOrd
-            ).map((c) => c.id);
-            ungroupedIds.push(dragged.id);
-            nextMap[""] = ungroupedIds;
-            persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
+            siblings.splice(insertAt, 0, dragged.id);
+            nextMap[targetGroup] = siblings;
+            void persistOrder({ folder_order: curOrd.folder_order, connection_order: nextMap });
+          }
+        } else if (drop.kind === "ungrouped") {
+          if (oldGroup && onMoveConnectionToGroup) {
+            try {
+              const savedOrd = await onMoveConnectionToGroup(dragged, "", null);
+              if (savedOrd) {
+                setExplorerOrder(savedOrd);
+                explorerOrderRef.current = savedOrd;
+              }
+            } catch {
+              return;
+            }
           }
         }
       }
@@ -548,24 +591,34 @@ export const ObjectExplorer: React.FC<Props> = ({
     }
     if (folderPrompt.mode === "new") {
       if (folderPrompt.conn && onMoveConnectionToGroup) {
-        const oldG = (folderPrompt.conn.group || "").trim();
         try {
-          await onMoveConnectionToGroup(folderPrompt.conn, clean);
+          const savedOrd = await onMoveConnectionToGroup(folderPrompt.conn, clean, null);
+          if (savedOrd) {
+            setExplorerOrder(savedOrd);
+            explorerOrderRef.current = savedOrd;
+          } else {
+            const curOrd = explorerOrderRef.current;
+            const oldG = (folderPrompt.conn.group || "").trim();
+            const nextMap = { ...curOrd.connection_order };
+            nextMap[oldG] = (nextMap[oldG] || []).filter((id) => id !== folderPrompt.conn!.id);
+            nextMap[clean] = [...(nextMap[clean] || []).filter((id) => id !== folderPrompt.conn!.id), folderPrompt.conn.id];
+            const ok = await persistOrder({
+              folder_order: curOrd.folder_order.includes(clean)
+                ? curOrd.folder_order
+                : [...curOrd.folder_order, clean],
+              connection_order: nextMap,
+            });
+            if (!ok) {
+              setFolderPrompt(null);
+              setFolderInput("");
+              return;
+            }
+          }
         } catch {
           setFolderPrompt(null);
           setFolderInput("");
           return;
         }
-        const curOrd = explorerOrderRef.current;
-        const nextMap = { ...curOrd.connection_order };
-        nextMap[oldG] = (nextMap[oldG] || []).filter((id) => id !== folderPrompt.conn!.id);
-        nextMap[clean] = [...(nextMap[clean] || []).filter((id) => id !== folderPrompt.conn!.id), folderPrompt.conn.id];
-        await persistOrder({
-          folder_order: curOrd.folder_order.includes(clean)
-            ? curOrd.folder_order
-            : [...curOrd.folder_order, clean],
-          connection_order: nextMap,
-        });
         setCustomFolders((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
         setCollapsedFolders((prev) => ({ ...prev, [clean]: false }));
       } else {
@@ -687,60 +740,119 @@ export const ObjectExplorer: React.FC<Props> = ({
     setExpanded((e) => ({ ...e, [key]: !e[key] }));
   };
 
-  const toggleConn = async (conn: ConnectionProfile, forceReload = false) => {
-    onSelectConnection(conn);
-    const key = `conn:${conn.id}`;
-    const willOpen = forceReload || !expanded[key];
-    setExpanded((e) => ({ ...e, [key]: willOpen }));
-    if (!willOpen) {
-      setErrors((er) => (er[key] ? { ...er, [key]: "" } : er));
-    }
-    if (willOpen && (forceReload || !databases[conn.id])) {
-      setLoading((l) => ({ ...l, [key]: true }));
-      setErrors((er) => ({ ...er, [key]: "" }));
-      try {
-        const dbs = await invoke<string[]>("list_databases", { profile: conn });
-        setDatabases((d) => ({ ...d, [conn.id]: dbs }));
-        onDatabasesLoaded?.(conn.id, dbs);
-        if (conn.engine === "fabric" || conn.engine === "power_bi") {
-          invoke<ObjectItem[]>("list_fabric_workspace_items", { profile: conn, databases: dbs })
-            .then((items) => {
-              setWsItems((prev) => ({ ...prev, [conn.id]: items }));
-            })
-            .catch(() => {
-              // best-effort Fabric workspace notebooks & pipelines
-            });
-        }
-        if (conn.database && dbs.includes(conn.database)) {
-          await toggleDb(conn, conn.database, true);
-        }
-      } catch (err) {
-        setErrors((er) => ({ ...er, [key]: String(err) }));
-      } finally {
-        setLoading((l) => ({ ...l, [key]: false }));
-      }
+  const loadWorkspace = async (conn: ConnectionProfile, dbs: string[], seq: number, connectFabric = false) => {
+    const key = `ws:${conn.id}`;
+    const current = () => connectionRequests.current.get(conn.id) === seq;
+    setLoading((prev) => ({ ...prev, [key]: true }));
+    try {
+      const { items, notice, workspace_id } = await invoke<ExplorerInventory<ObjectItem>>("list_explorer_workspace_items", {
+        profile: conn, databases: dbs, connectFabric,
+      });
+      if (!current()) return;
+      const workspace = fabricExplorerItems(conn.engine, dbs, items);
+      const models = fabricModelProfiles(conn, workspace_id, items);
+      if (conn.engine === "fabric" && (!notice || models.size)) onFabricModels(conn.id, models);
+      setWorkspaces((prev) => ({ ...prev, [conn.id]: { ...workspace, notice, models } }));
+    } catch (err) {
+      if (!current()) return;
+      // A Fabric listing failure must never discard a usable SQL or Power BI catalog.
+      setWorkspaces((prev) => ({
+        ...prev, [conn.id]: {
+          ...(prev[conn.id] ?? fabricExplorerItems<ObjectItem>(conn.engine, dbs, [])), notice: String(err),
+        },
+      }));
+    } finally {
+      if (current()) setLoading((prev) => ({ ...prev, [key]: false }));
     }
   };
 
-  const toggleDb = async (conn: ConnectionProfile, db: string, forceOpen = false) => {
-    onSelectDatabase?.(conn, db);
+  const toggleConn = async (conn: ConnectionProfile, forceReload = false, select = true) => {
+    if (select) onSelectConnection(conn);
+    const key = `conn:${conn.id}`;
+    const willOpen = forceReload || !expanded[key];
+    setExpanded((e) => ({ ...e, [key]: willOpen }));
+    if (willOpen && (forceReload || (!loading[key] && (!databases[conn.id] || errors[key])))) {
+      const seq = (connectionRequests.current.get(conn.id) ?? 0) + 1;
+      connectionRequests.current.set(conn.id, seq);
+      const current = () => connectionRequests.current.get(conn.id) === seq;
+      setLoading((l) => ({ ...l, [key]: true }));
+      setErrors((er) => ({ ...er, [key]: "" }));
+      const fabric = conn.engine === "fabric" || conn.engine === "power_bi";
+      if (fabric) setWorkspaces((prev) => ({ ...prev, [conn.id]: undefined }));
+      let dbs: string[] = [];
+      let authDenied = false;
+      try {
+        dbs = await loadDatabases(conn, forceReload);
+        if (!current()) return;
+        setDatabases((d) => ({ ...d, [conn.id]: dbs }));
+        // Display the default catalog immediately. A slower workspace request
+        // must never select it again after the user switches to a different one.
+        if (conn.database && dbs.includes(conn.database)) {
+          void toggleDb(conn, conn.database, true, false);
+        }
+      } catch (err) {
+        if (!current()) return;
+        setDatabases((d) => ({ ...d, [conn.id]: [] }));
+        setErrors((er) => ({ ...er, [key]: String(err) }));
+        authDenied = /keychain|sign.in was cancelled|sign.in was canceled/i.test(String(err));
+      }
+      setLoading((l) => ({ ...l, [key]: false, [`ws:${conn.id}`]: false }));
+      // A model-less workspace can still contain notebooks and jobs.
+      if (fabric && !authDenied) await loadWorkspace(conn, dbs, seq);
+    }
+  };
+
+  useEffect(() => {
+    if (!savedConnection) return;
+    const { id } = savedConnection;
+    const conn = connectionsRef.current.find(c => c.id === id);
+    if (!conn) return;
+    connectionRequests.current.set(id, (connectionRequests.current.get(id) ?? 0) + 1);
+    setDatabases(prev => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setWorkspaces(prev => ({ ...prev, [id]: undefined }));
+    const other = (key: string) => !key.startsWith(`db:${id}:`) && !key.startsWith(`obj:${id}:`);
+    for (const key of catalogRequests.current.keys()) {
+      if (!other(key)) catalogRequests.current.delete(key);
+    }
+    setObjects(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => other(key))));
+    setColumns(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => other(key))));
+    setExpanded(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => other(key))));
+    setErrors(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => other(key))));
+    setLoading(prev => ({
+      ...Object.fromEntries(Object.entries(prev).filter(([key]) => other(key))),
+      [`conn:${id}`]: false, [`ws:${id}`]: false,
+    }));
+    if (expanded[`conn:${id}`]) void toggleConn(conn, true, false);
+  }, [savedConnection]);
+
+  const toggleDb = async (conn: ConnectionProfile, db: string, forceOpen = false, select = true) => {
+    if (select) onSelectDatabase?.(conn, db);
     const key = `db:${conn.id}:${db}`;
     const willOpen = forceOpen || !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
     if (!willOpen) {
       setErrors((er) => (er[key] ? { ...er, [key]: "" } : er));
     }
-    if (willOpen && (forceOpen || !objects[key])) {
+    if (willOpen && (forceOpen || (!objects[key] && !loading[key]))) {
+      const current = beginCatalogRequest(key);
       setLoading((l) => ({ ...l, [key]: true }));
       setErrors((er) => ({ ...er, [key]: "" }));
       try {
         const objs = await invoke<ObjectItem[]>("list_objects", { profile: conn, database: db });
+        if (!current()) return;
         setObjects((o) => ({ ...o, [key]: objs }));
-        onSchemaLoaded?.(objs);
+        onSchemaLoaded?.(conn, db, objs);
       } catch (err) {
-        setErrors((er) => ({ ...er, [key]: String(err) }));
+        if (current()) setErrors((er) => ({ ...er, [key]: String(err) }));
       } finally {
-        setLoading((l) => ({ ...l, [key]: false }));
+        if (current()) {
+          catalogRequests.current.delete(key);
+          setLoading((l) => ({ ...l, [key]: false }));
+        }
       }
     }
   };
@@ -759,7 +871,8 @@ export const ObjectExplorer: React.FC<Props> = ({
     }
     const willOpen = !expanded[key];
     setExpanded((e) => ({ ...e, [key]: willOpen }));
-    if (willOpen && !columns[key] && (obj.kind === "TABLE" || obj.kind === "VIEW")) {
+    if (willOpen && !columns[key] && !loading[key] && (obj.kind === "TABLE" || obj.kind === "VIEW")) {
+      const current = beginCatalogRequest(key);
       setLoading((l) => ({ ...l, [key]: true }));
       try {
         const cols = await invoke<ColumnItem[]>("list_columns", {
@@ -768,11 +881,14 @@ export const ObjectExplorer: React.FC<Props> = ({
           schema: obj.schema,
           table: obj.name,
         });
-        setColumns((c) => ({ ...c, [key]: cols }));
+        if (current()) setColumns((c) => ({ ...c, [key]: cols }));
       } catch {
         // ignore column error
       } finally {
-        setLoading((l) => ({ ...l, [key]: false }));
+        if (current()) {
+          catalogRequests.current.delete(key);
+          setLoading((l) => ({ ...l, [key]: false }));
+        }
       }
     }
   };
@@ -782,7 +898,7 @@ export const ObjectExplorer: React.FC<Props> = ({
   return (
     <aside className="sidebar" style={{ width }}>
       <div className="sidebar-header">
-        <span>Object Explorer</span>
+        <span className="tree-label" title="Object Explorer">Object Explorer</span>
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
           <button
             className="btn btn-ghost"
@@ -805,13 +921,17 @@ export const ObjectExplorer: React.FC<Props> = ({
           </button>
         </div>
       </div>
-      <div className="sidebar-search">
+      <div className={`sidebar-search${q ? " filtering" : ""}`}>
         <input
           className="text-input"
+          aria-label="Filter Object Explorer"
           placeholder="Filter tables, views, procs..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Escape") setFilter(""); }}
         />
+        {filter && <button type="button" className="btn btn-ghost" aria-label="Clear explorer filter"
+          title="Clear filter (Esc)" onClick={() => setFilter("")}><X size={14} /></button>}
       </div>
 
       {folderPrompt && (
@@ -890,6 +1010,348 @@ export const ObjectExplorer: React.FC<Props> = ({
             const cKey = `conn:${conn.id}`;
             const cOpen = !!expanded[cKey];
             const dbs = databases[conn.id] || [];
+            const workspace = workspaces[conn.id];
+            const owner = conn;
+            const renderDatabase = (db: string, conn = owner) => {
+              const dbKey = `db:${conn.id}:${db}`;
+              const dbOpen = !!expanded[dbKey];
+              const fabricDb = conn === owner ? workspace?.byDatabase.get(db) : undefined;
+              const catalog = objects[dbKey];
+              const allObjs = q ? (catalog ?? []).filter(
+                (o) => `${o.schema}.${o.name}`.toLowerCase().includes(q)
+              ) : catalog ?? [];
+              const paired = fabricDb?.items.some((item) => item.item_type?.toLowerCase() === "sqlendpoint");
+
+              const tableItems = allObjs.filter((o) => o.kind === "TABLE");
+              const viewItems = allObjs.filter((o) => o.kind === "VIEW");
+              const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
+              const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
+              const calcGroupItems = allObjs.filter((o) => o.kind === "CALC_GROUP");
+              const notebookItems = allObjs.filter((o) => o.kind === "NOTEBOOK");
+              const pipelineItems = allObjs.filter((o) => o.kind === "PIPELINE");
+
+              const folders: FolderGroup[] =
+                conn.engine === "power_bi"
+                  ? [
+                      { id: "tables", label: "Tables", color: "var(--accent-power_bi)", items: tableItems },
+                      { id: "funcs", label: "Measures", color: "var(--dax-fe)", items: funcItems },
+                      ...(calcGroupItems.length > 0
+                        ? [{ id: "calc_groups", label: "Calculation Groups", color: "#a855f7", items: calcGroupItems }]
+                        : []),
+                    ]
+                  : [
+                      { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
+                      { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
+                    ];
+              if (notebookItems.length > 0) {
+                folders.push({
+                  id: "notebooks",
+                  label: "Notebooks",
+                  color: "#f97316",
+                  items: notebookItems,
+                });
+              }
+              if (pipelineItems.length > 0) {
+                folders.push({
+                  id: "pipelines",
+                  label: "Data Pipelines",
+                  color: "#6366f1",
+                  items: pipelineItems,
+                });
+              }
+              if (
+                conn.engine !== "power_bi" &&
+                (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks"))
+              ) {
+                folders.push({
+                  id: "procs",
+                  label: "Stored Procedures",
+                  color: "var(--accent-athena)",
+                  items: procItems,
+                });
+              }
+              if (conn.engine !== "power_bi" && (funcItems.length > 0 || conn.engine !== "athena")) {
+                folders.push({
+                  id: "funcs",
+                  label: "Functions",
+                  color: "#7c3aed",
+                  items: funcItems,
+                });
+              }
+
+              const isActiveDb = activeConnectionId === conn.id && activeDatabase === db;
+              return (
+                <div key={dbKey} style={{ paddingLeft: 12 }}>
+                  <div
+                    className={`tree-row ${isActiveDb ? "active" : ""}`}
+                    title={conn !== owner ? `${db} · Semantic model · ${owner.name}` : fabricDb ? `${db} · ${fabricDb.detail}` : db}
+                    onClick={() => toggleDb(conn, db)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setCtxMenu({ kind: "database", x: e.clientX, y: e.clientY, conn, db });
+                    }}
+                  >
+                    {dbOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <Database size={13} color="var(--accent-snowflake)" />
+                    <span className="tree-label">{db}</span>
+                    {fabricDb && conn.engine !== "power_bi" && <span className="tree-meta tree-detail tree-db-type">{fabricDb.label}</span>}
+                    {paired && <span className="endpoint-link" title="SQL endpoint attached" aria-label="SQL endpoint attached">
+                      <Link2 size={13} aria-hidden />
+                    </span>}
+                    {catalog && <span className={`tree-meta${q ? " filtered-count" : ""}`}
+                      title={q ? `${allObjs.length} of ${catalog.length} objects match the filter` : `${catalog.length} objects`}>
+                      {q ? `${allObjs.length}/${catalog.length}` : catalog.length}
+                    </span>}
+                  </div>
+
+                  {loading[dbKey] && (
+                    <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--text-muted)" }}>
+                      Loading objects...
+                    </div>
+                  )}
+                  {dbOpen && errors[dbKey] && (
+                    <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--accent-red)", wordBreak: "break-word" }}>
+                      <div>{errors[dbKey]}</div>
+                      {isAuthExpiredText(errors[dbKey]) && (
+                        <button
+                          className="btn"
+                          style={{
+                            marginTop: 6,
+                            height: 24,
+                            fontSize: 11,
+                            borderColor: "var(--accent-warn)",
+                            color: "var(--accent-warn)",
+                          }}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setLoading((l) => ({ ...l, [dbKey]: true }));
+                            setErrors((er) => ({ ...er, [dbKey]: "" }));
+                            try {
+                              await invoke<string>("reauthenticate_connection", { profile: conn });
+                              await toggleDb(conn, db, true);
+                            } catch (err) {
+                              setErrors((er) => ({ ...er, [dbKey]: String(err) }));
+                            } finally {
+                              setLoading((l) => ({ ...l, [dbKey]: false }));
+                            }
+                          }}
+                        >
+                          <LogIn size={11} /> Sign In &amp; Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {dbOpen && !loading[dbKey] && !errors[dbKey] && catalog && !allObjs.length && (
+                    <div className="catalog-empty">
+                      {q && catalog.length ? <>
+                        <span>No matches for “{filter.trim()}”</span>
+                        <button className="btn btn-ghost" onClick={() => setFilter("")}>Clear filter</button>
+                      </> : <>
+                        <span>No objects visible.</span>
+                        <button className="btn btn-ghost" onClick={() => void toggleDb(conn, db, true, false)}>Refresh</button>
+                      </>}
+                    </div>
+                  )}
+                  {dbOpen &&
+                    objects[dbKey] &&
+                    folders.map((folder) => {
+                      // Hide empty folders while actively filtering
+                      if (q && folder.items.length === 0) return null;
+                      const fKey = `folder:${dbKey}:${folder.id}`;
+                      // Auto-expand matching folders during search
+                      const fOpen = q ? folder.items.length > 0 : !!expanded[fKey];
+
+                      return (
+                        <div key={fKey} style={{ paddingLeft: 14 }}>
+                          <div className="tree-row" onClick={() => toggleKey(fKey)}>
+                            {fOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            {fOpen ? (
+                              <FolderOpen size={13} color={folder.color} />
+                            ) : (
+                              <Folder size={13} color={folder.color} />
+                            )}
+                            <span className="tree-label" title={folder.label} style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                              {folder.label}
+                            </span>
+                            <span className="tree-meta">{folder.items.length}</span>
+                          </div>
+
+                          {fOpen && folder.items.length === 0 && (
+                            <div
+                              style={{
+                                padding: "3px 28px",
+                                fontSize: 11,
+                                color: "var(--text-muted)",
+                                fontStyle: "italic",
+                              }}
+                            >
+                              (none)
+                            </div>
+                          )}
+
+                          {fOpen &&
+                            folder.items.map((obj) => {
+                              const oKey = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
+                              const oOpen = !!expanded[oKey];
+                              const cols = columns[oKey] || [];
+                              const isPbiMeasure =
+                                conn.engine === "power_bi" && obj.kind === "FUNCTION";
+                              const isFabricCode =
+                                obj.kind === "NOTEBOOK" || obj.kind === "PIPELINE";
+                              const display = isFabricCode
+                                ? obj.name
+                                : conn.engine === "power_bi"
+                                ? isPbiMeasure
+                                  ? `[${obj.name}]`
+                                  : obj.name
+                                : conn.engine === "athena"
+                                ? obj.name
+                                : `${obj.schema}.${obj.name}`;
+                              return (
+                                <div key={oKey} style={{ paddingLeft: 14 }}>
+                                  <div
+                                    className={`tree-row ${selectedKey === oKey ? "active" : ""}`}
+                                    onClick={() => toggleObject(conn, db, obj)}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setSelectedKey(oKey);
+                                      setCtxMenu({
+                                        kind: "object",
+                                        x: e.clientX,
+                                        y: e.clientY,
+                                        conn,
+                                        db,
+                                        obj,
+                                      });
+                                    }}
+                                  >
+                                    {obj.kind === "TABLE" || obj.kind === "VIEW" ? (
+                                      oOpen ? (
+                                        <ChevronDown size={12} />
+                                      ) : (
+                                        <ChevronRight size={12} />
+                                      )
+                                    ) : (
+                                      <span style={{ width: 12 }} />
+                                    )}
+                                    {obj.kind === "TABLE" && <Table2 size={13} color="var(--accent-sql)" />}
+                                    {obj.kind === "VIEW" && <Eye size={13} color="var(--accent-fabric)" />}
+                                    {(obj.kind === "PROCEDURE" || obj.kind === "FUNCTION") && (
+                                      <Code2 size={13} color="var(--accent-athena)" />
+                                    )}
+                                    {obj.kind === "CALC_GROUP" && (
+                                      <Layers size={13} color="#a855f7" />
+                                    )}
+                                    {obj.kind === "NOTEBOOK" && (
+                                      <FileCode2 size={13} color="#f97316" />
+                                    )}
+                                    {obj.kind === "PIPELINE" && (
+                                      <Workflow size={13} color="#6366f1" />
+                                    )}
+                                    <span
+                                      className="tree-label"
+                                      title={
+                                        isPbiMeasure && obj.schema
+                                          ? `${obj.schema}[${obj.name}]`
+                                          : isFabricCode && obj.schema
+                                          ? `${obj.name} (${obj.schema})`
+                                          : display
+                                      }
+                                    >
+                                      {display}
+                                    </span>
+                                    {(isPbiMeasure || isFabricCode) && obj.schema && (
+                                      <span className="tree-meta tree-detail hide-on-hover" title={obj.schema}>
+                                        {obj.schema}
+                                      </span>
+                                    )}
+                                    <span
+                                      className="tree-actions"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      {(obj.kind === "TABLE" || obj.kind === "VIEW") && (
+                                        <button
+                                          className="mini-btn"
+                                          title={
+                                            conn.engine === "power_bi"
+                                              ? "Evaluate Top 1000 Rows (DAX)"
+                                              : "Select Top 1000 Rows"
+                                          }
+                                          onClick={() => onSelectTop1000(conn, db, obj)}
+                                        >
+                                          Top
+                                        </button>
+                                      )}
+                                      <button
+                                        className="mini-btn"
+                                        title={
+                                          conn.engine === "power_bi"
+                                            ? isPbiMeasure
+                                              ? "Script / Evaluate DAX Measure"
+                                              : "Inspect Table Schema & DAX"
+                                            : "Script as CREATE"
+                                        }
+                                        onClick={() => onScriptObject(conn, db, obj)}
+                                      >
+                                        {conn.engine === "power_bi" ? "DAX" : "DDL"}
+                                      </button>
+                                    </span>
+                                  </div>
+
+                                  {oOpen &&
+                                    cols.map((col) => (
+                                      <div
+                                        key={col.name}
+                                        className="tree-row"
+                                        style={{
+                                          paddingLeft: 26,
+                                          fontSize: 11,
+                                          color: "var(--text-secondary)",
+                                        }}
+                                        onContextMenu={(e) => {
+                                          if (conn.engine !== "power_bi") return;
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setCtxMenu({
+                                            kind: "column",
+                                            x: e.clientX,
+                                            y: e.clientY,
+                                            conn,
+                                            db,
+                                            table: obj,
+                                            col,
+                                          });
+                                        }}
+                                        onClick={() => {
+                                          if (conn.engine === "power_bi" && col.data_type === "measure") {
+                                            const mName = col.name.replace(/^\[/, "").replace(/\]$/, "");
+                                            onScriptObject(conn, db, { schema: obj.name, name: mName, kind: "FUNCTION" });
+                                          }
+                                        }}
+                                      >
+                                        {col.is_primary_key ? (
+                                          <KeyRound size={11} color="var(--accent-warn)" />
+                                        ) : col.data_type === "measure" ? (
+                                          <Code2 size={11} color="var(--dax-fe)" />
+                                        ) : (
+                                          <Columns3 size={11} color="var(--text-muted)" />
+                                        )}
+                                        <span className="tree-label" title={col.name}>{col.name}</span>
+                                        <span className="tree-meta tree-detail" title={col.data_type}>{col.data_type}</span>
+                                      </div>
+                                    ))}
+                                </div>
+                              );
+                            })}
+                        </div>
+                      );
+                    })}
+                </div>
+              );
+            };
             const connGroup = (conn.group || "").trim();
             const isBeingDragged = dragState?.kind === "conn" && dragState.connId === conn.id;
             const dropPos =
@@ -915,7 +1377,6 @@ export const ObjectExplorer: React.FC<Props> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    onSelectConnection(conn);
                     setCtxMenu({ kind: "connection", x: e.clientX, y: e.clientY, conn });
                   }}
                 >
@@ -939,7 +1400,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                     ? "CH"
                     : conn.engine}
                 </span>
-                <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                <span className="tree-label" title={conn.name} style={{ fontWeight: 600 }}>
                   {conn.name}
                 </span>
                 <span className="tree-actions" onClick={(e) => e.stopPropagation()}>
@@ -993,19 +1454,28 @@ export const ObjectExplorer: React.FC<Props> = ({
                 </div>
               )}
 
-              {cOpen && (conn.engine === "fabric" || conn.engine === "power_bi") && (() => {
-                const allWs = (wsItems[conn.id] || []).filter(
-                  (o) => !q || `${o.schema}.${o.name}`.toLowerCase().includes(q)
+              {cOpen && loading[`ws:${conn.id}`] && (
+                <div className="workspace-notice" role="status">Loading Fabric items…</div>
+              )}
+              {cOpen && workspace?.notice && !loading[`ws:${conn.id}`] && (() => {
+                const action = workspaceAction(conn.engine, conn.auth_mode, workspace.notice);
+                return (
+                  <div className="workspace-notice" role="status">
+                    <span>{workspace.notice}</span>
+                    <button type="button" className="mini-btn" onClick={() => {
+                      if (action === "Choose workspace") return onEditConnection(conn);
+                      const seq = (connectionRequests.current.get(conn.id) ?? 0) + 1;
+                      connectionRequests.current.set(conn.id, seq);
+                      void loadWorkspace(conn, dbs, seq, action === "Connect Fabric");
+                    }}>
+                      {action}
+                    </button>
+                  </div>
                 );
-                const wsNotebooks = allWs.filter((o) => o.kind === "NOTEBOOK");
-                const wsPipelines = allWs.filter((o) => o.kind === "PIPELINE");
-                const wsFolders: FolderGroup[] = [];
-                if (wsNotebooks.length > 0) {
-                  wsFolders.push({ id: "ws_notebooks", label: "Notebooks", color: "#f97316", items: wsNotebooks });
-                }
-                if (wsPipelines.length > 0) {
-                  wsFolders.push({ id: "ws_pipelines", label: "Data Pipelines", color: "#6366f1", items: wsPipelines });
-                }
+              })()}
+
+              {cOpen && (conn.engine === "fabric" || conn.engine === "power_bi") && (() => {
+                const wsFolders = workspaceFolders(conn.engine, dbs, workspace?.items ?? [], q, workspace?.models);
                 if (wsFolders.length === 0) return null;
                 const primaryDb =
                   (conn.database && dbs.includes(conn.database) && !/^(master|tempdb|model|msdb)$/i.test(conn.database)
@@ -1015,34 +1485,51 @@ export const ObjectExplorer: React.FC<Props> = ({
                   "";
                 return wsFolders.map((folder) => {
                   const fKey = `wsfolder:${conn.id}:${folder.id}`;
-                  const fOpen = q ? folder.items.length > 0 : !!expanded[fKey];
+                  const defaultOpen = folder.models.length > 0;
+                  const fOpen = !!q || (expanded[fKey] ?? defaultOpen);
+                  const count = folder.items.length + folder.models.length;
+                  const color = folder.kind === "NOTEBOOK" ? "var(--accent-warn)"
+                    : folder.kind === "COPY_JOB" ? "var(--accent-fabric)"
+                    : folder.kind === "PIPELINE" ? "var(--accent-sql)"
+                    : folder.label === "Semantic Models" ? "var(--accent-power_bi)" : "var(--text-muted)";
                   const wsLabel = folder.items[0]?.schema;
                   return (
                     <div key={fKey} style={{ paddingLeft: 12 }}>
                       <div
                         className="tree-row"
-                        onClick={() => toggleKey(fKey)}
+                        onClick={() => setExpanded(prev => ({ ...prev, [fKey]: !(prev[fKey] ?? defaultOpen) }))}
                         title={wsLabel ? `Fabric Workspace: ${wsLabel}` : folder.label}
                       >
                         {fOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                         {fOpen ? (
-                          <FolderOpen size={13} color={folder.color} />
+                          <FolderOpen size={13} color={color} />
                         ) : (
-                          <Folder size={13} color={folder.color} />
+                          <Folder size={13} color={color} />
                         )}
-                        <span style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                        <span className="tree-label" title={folder.label} style={{ color: "var(--text-primary)", fontWeight: 600 }}>
                           {folder.label}
                         </span>
-                        {wsLabel && (
-                          <span className="tree-meta" style={{ fontSize: 10, opacity: 0.7 }}>
-                            {wsLabel}
-                          </span>
-                        )}
-                        <span className="tree-meta">{folder.items.length}</span>
+                        <span className="tree-meta">{count < folder.totalCount ? `${count}/${folder.totalCount}` : count}</span>
                       </div>
+                      {fOpen && folder.models.map((db) => renderDatabase(db))}
                       {fOpen &&
                         folder.items.map((obj) => {
-                          const oKey = `wsobj:${conn.id}:${obj.kind}:${obj.schema}.${obj.name}`;
+                          const oKey = `wsobj:${conn.id}:${obj.kind}:${obj.item_id || obj.name}`;
+                          if (obj.kind === "FABRIC_ITEM") {
+                            const model = obj.item_id && workspace?.models?.get(obj.item_id);
+                            if (model) return renderDatabase(obj.name, model);
+                            return (
+                              <div key={oKey} className="tree-row" style={{ paddingLeft: 26 }}
+                                title={`${obj.item_type} · ${obj.name}`}>
+                                {folder.label === "Reports" ? <BarChart3 size={13} /> :
+                                  folder.label === "Semantic Models" ? <Database size={13} /> :
+                                  <Layers size={13} color="var(--text-muted)" />}
+                                <span className="tree-label">{obj.name}</span>
+                                <button className="mini-btn tree-actions" title="Copy item name"
+                                  onClick={() => onCopyText(obj.name, "item name")}><Copy size={11} /></button>
+                              </div>
+                            );
+                          }
                           return (
                             <div key={oKey} style={{ paddingLeft: 14 }}>
                               <div
@@ -1067,12 +1554,14 @@ export const ObjectExplorer: React.FC<Props> = ({
                               >
                                 <span style={{ width: 12 }} />
                                 {obj.kind === "NOTEBOOK" ? (
-                                  <FileCode2 size={13} color="#f97316" />
+                                  <FileCode2 size={13} color={color} />
+                                ) : obj.kind === "COPY_JOB" ? (
+                                  <Copy size={13} color={color} />
                                 ) : (
-                                  <Workflow size={13} color="#6366f1" />
+                                  <Workflow size={13} color={color} />
                                 )}
                                 <span
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                                  className="tree-label"
                                   title={obj.schema ? `${obj.name} (${obj.schema})` : obj.name}
                                 >
                                   {obj.name}
@@ -1083,7 +1572,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                                 >
                                   <button
                                     className="mini-btn"
-                                    title={obj.kind === "NOTEBOOK" ? "View Notebook Code" : "View Pipeline JSON"}
+                                    title={obj.kind === "NOTEBOOK" ? "View Notebook Code" : obj.kind === "COPY_JOB" ? "View Copy Job JSON" : "View Pipeline JSON"}
                                     onClick={() => onScriptObject(conn, primaryDb, obj)}
                                   >
                                     Code
@@ -1098,327 +1587,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                 });
               })()}
 
-              {cOpen &&
-                dbs.map((db) => {
-                  const dbKey = `db:${conn.id}:${db}`;
-                  const dbOpen = !!expanded[dbKey];
-                  const allObjs = (objects[dbKey] || []).filter(
-                    (o) => !q || `${o.schema}.${o.name}`.toLowerCase().includes(q)
-                  );
-
-                  const tableItems = allObjs.filter((o) => o.kind === "TABLE");
-                  const viewItems = allObjs.filter((o) => o.kind === "VIEW");
-                  const procItems = allObjs.filter((o) => o.kind === "PROCEDURE");
-                  const funcItems = allObjs.filter((o) => o.kind === "FUNCTION");
-                  const calcGroupItems = allObjs.filter((o) => o.kind === "CALC_GROUP");
-                  const notebookItems = allObjs.filter((o) => o.kind === "NOTEBOOK");
-                  const pipelineItems = allObjs.filter((o) => o.kind === "PIPELINE");
-
-                  const folders: FolderGroup[] =
-                    conn.engine === "power_bi"
-                      ? [
-                          { id: "tables", label: "Tables", color: "var(--accent-power_bi)", items: tableItems },
-                          { id: "funcs", label: "Measures", color: "var(--dax-fe)", items: funcItems },
-                          ...(calcGroupItems.length > 0
-                            ? [{ id: "calc_groups", label: "Calculation Groups", color: "#a855f7", items: calcGroupItems }]
-                            : []),
-                        ]
-                      : [
-                          { id: "tables", label: "Tables", color: "var(--accent-sql)", items: tableItems },
-                          { id: "views", label: "Views", color: "var(--accent-fabric)", items: viewItems },
-                        ];
-                  if (notebookItems.length > 0) {
-                    folders.push({
-                      id: "notebooks",
-                      label: "Notebooks",
-                      color: "#f97316",
-                      items: notebookItems,
-                    });
-                  }
-                  if (pipelineItems.length > 0) {
-                    folders.push({
-                      id: "pipelines",
-                      label: "Data Pipelines",
-                      color: "#6366f1",
-                      items: pipelineItems,
-                    });
-                  }
-                  if (
-                    conn.engine !== "power_bi" &&
-                    (procItems.length > 0 || (conn.engine !== "athena" && conn.engine !== "databricks"))
-                  ) {
-                    folders.push({
-                      id: "procs",
-                      label: "Stored Procedures",
-                      color: "var(--accent-athena)",
-                      items: procItems,
-                    });
-                  }
-                  if (conn.engine !== "power_bi" && (funcItems.length > 0 || conn.engine !== "athena")) {
-                    folders.push({
-                      id: "funcs",
-                      label: "Functions",
-                      color: "#7c3aed",
-                      items: funcItems,
-                    });
-                  }
-
-                  const isActiveDb = activeConnectionId === conn.id && activeDatabase === db;
-                  return (
-                    <div key={dbKey} style={{ paddingLeft: 12 }}>
-                      <div
-                        className={`tree-row ${isActiveDb ? "active" : ""}`}
-                        onClick={() => toggleDb(conn, db)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onSelectDatabase?.(conn, db);
-                          setCtxMenu({ kind: "database", x: e.clientX, y: e.clientY, conn, db });
-                        }}
-                      >
-                        {dbOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <Database size={13} color="var(--accent-snowflake)" />
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{db}</span>
-                        {objects[dbKey] && <span className="tree-meta">{allObjs.length}</span>}
-                      </div>
-
-                      {loading[dbKey] && (
-                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--text-muted)" }}>
-                          Loading objects...
-                        </div>
-                      )}
-                      {dbOpen && errors[dbKey] && (
-                        <div style={{ padding: "3px 22px", fontSize: 11, color: "var(--accent-red)", wordBreak: "break-word" }}>
-                          <div>{errors[dbKey]}</div>
-                          {isAuthExpiredText(errors[dbKey]) && (
-                            <button
-                              className="btn"
-                              style={{
-                                marginTop: 6,
-                                height: 24,
-                                fontSize: 11,
-                                borderColor: "var(--accent-warn)",
-                                color: "var(--accent-warn)",
-                              }}
-                              onClick={async (e) => {
-                                e.stopPropagation();
-                                setLoading((l) => ({ ...l, [dbKey]: true }));
-                                setErrors((er) => ({ ...er, [dbKey]: "" }));
-                                try {
-                                  await invoke<string>("reauthenticate_connection", { profile: conn });
-                                  await toggleDb(conn, db, true);
-                                } catch (err) {
-                                  setErrors((er) => ({ ...er, [dbKey]: String(err) }));
-                                } finally {
-                                  setLoading((l) => ({ ...l, [dbKey]: false }));
-                                }
-                              }}
-                            >
-                              <LogIn size={11} /> Sign In &amp; Retry
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {dbOpen &&
-                        objects[dbKey] &&
-                        folders.map((folder) => {
-                          // Hide empty folders while actively filtering
-                          if (q && folder.items.length === 0) return null;
-                          const fKey = `folder:${dbKey}:${folder.id}`;
-                          // Auto-expand matching folders during search
-                          const fOpen = q ? folder.items.length > 0 : !!expanded[fKey];
-
-                          return (
-                            <div key={fKey} style={{ paddingLeft: 14 }}>
-                              <div className="tree-row" onClick={() => toggleKey(fKey)}>
-                                {fOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                                {fOpen ? (
-                                  <FolderOpen size={13} color={folder.color} />
-                                ) : (
-                                  <Folder size={13} color={folder.color} />
-                                )}
-                                <span style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-                                  {folder.label}
-                                </span>
-                                <span className="tree-meta">{folder.items.length}</span>
-                              </div>
-
-                              {fOpen && folder.items.length === 0 && (
-                                <div
-                                  style={{
-                                    padding: "3px 28px",
-                                    fontSize: 11,
-                                    color: "var(--text-muted)",
-                                    fontStyle: "italic",
-                                  }}
-                                >
-                                  (none)
-                                </div>
-                              )}
-
-                              {fOpen &&
-                                folder.items.map((obj) => {
-                                  const oKey = `obj:${conn.id}:${db}:${obj.kind}:${obj.schema}.${obj.name}`;
-                                  const oOpen = !!expanded[oKey];
-                                  const cols = columns[oKey] || [];
-                                  const isPbiMeasure =
-                                    conn.engine === "power_bi" && obj.kind === "FUNCTION";
-                                  const isFabricCode =
-                                    obj.kind === "NOTEBOOK" || obj.kind === "PIPELINE";
-                                  const display = isFabricCode
-                                    ? obj.name
-                                    : conn.engine === "power_bi"
-                                    ? isPbiMeasure
-                                      ? `[${obj.name}]`
-                                      : obj.name
-                                    : conn.engine === "athena"
-                                    ? obj.name
-                                    : `${obj.schema}.${obj.name}`;
-                                  return (
-                                    <div key={oKey} style={{ paddingLeft: 14 }}>
-                                      <div
-                                        className={`tree-row ${selectedKey === oKey ? "active" : ""}`}
-                                        onClick={() => toggleObject(conn, db, obj)}
-                                        onContextMenu={(e) => {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          onSelectDatabase?.(conn, db);
-                                          setSelectedKey(oKey);
-                                          setCtxMenu({
-                                            kind: "object",
-                                            x: e.clientX,
-                                            y: e.clientY,
-                                            conn,
-                                            db,
-                                            obj,
-                                          });
-                                        }}
-                                      >
-                                        {obj.kind === "TABLE" || obj.kind === "VIEW" ? (
-                                          oOpen ? (
-                                            <ChevronDown size={12} />
-                                          ) : (
-                                            <ChevronRight size={12} />
-                                          )
-                                        ) : (
-                                          <span style={{ width: 12 }} />
-                                        )}
-                                        {obj.kind === "TABLE" && <Table2 size={13} color="var(--accent-sql)" />}
-                                        {obj.kind === "VIEW" && <Eye size={13} color="var(--accent-fabric)" />}
-                                        {(obj.kind === "PROCEDURE" || obj.kind === "FUNCTION") && (
-                                          <Code2 size={13} color="var(--accent-athena)" />
-                                        )}
-                                        {obj.kind === "CALC_GROUP" && (
-                                          <Layers size={13} color="#a855f7" />
-                                        )}
-                                        {obj.kind === "NOTEBOOK" && (
-                                          <FileCode2 size={13} color="#f97316" />
-                                        )}
-                                        {obj.kind === "PIPELINE" && (
-                                          <Workflow size={13} color="#6366f1" />
-                                        )}
-                                        <span
-                                          style={{ overflow: "hidden", textOverflow: "ellipsis" }}
-                                          title={
-                                            isPbiMeasure && obj.schema
-                                              ? `${obj.schema}[${obj.name}]`
-                                              : isFabricCode && obj.schema
-                                              ? `${obj.name} (${obj.schema})`
-                                              : display
-                                          }
-                                        >
-                                          {display}
-                                        </span>
-                                        {(isPbiMeasure || isFabricCode) && obj.schema && (
-                                          <span className="tree-meta hide-on-hover" style={{ fontSize: 10 }}>
-                                            {obj.schema}
-                                          </span>
-                                        )}
-                                        <span
-                                          className="tree-actions"
-                                          onClick={(e) => e.stopPropagation()}
-                                        >
-                                          {(obj.kind === "TABLE" || obj.kind === "VIEW") && (
-                                            <button
-                                              className="mini-btn"
-                                              title={
-                                                conn.engine === "power_bi"
-                                                  ? "Evaluate Top 1000 Rows (DAX)"
-                                                  : "Select Top 1000 Rows"
-                                              }
-                                              onClick={() => onSelectTop1000(conn, db, obj)}
-                                            >
-                                              Top
-                                            </button>
-                                          )}
-                                          <button
-                                            className="mini-btn"
-                                            title={
-                                              conn.engine === "power_bi"
-                                                ? isPbiMeasure
-                                                  ? "Script / Evaluate DAX Measure"
-                                                  : "Inspect Table Schema & DAX"
-                                                : "Script as CREATE"
-                                            }
-                                            onClick={() => onScriptObject(conn, db, obj)}
-                                          >
-                                            {conn.engine === "power_bi" ? "DAX" : "DDL"}
-                                          </button>
-                                        </span>
-                                      </div>
-
-                                      {oOpen &&
-                                        cols.map((col) => (
-                                          <div
-                                            key={col.name}
-                                            className="tree-row"
-                                            style={{
-                                              paddingLeft: 26,
-                                              fontSize: 11,
-                                              color: "var(--text-secondary)",
-                                            }}
-                                            onContextMenu={(e) => {
-                                              if (conn.engine !== "power_bi") return;
-                                              e.preventDefault();
-                                              e.stopPropagation();
-                                              setCtxMenu({
-                                                kind: "column",
-                                                x: e.clientX,
-                                                y: e.clientY,
-                                                conn,
-                                                db,
-                                                table: obj,
-                                                col,
-                                              });
-                                            }}
-                                            onClick={() => {
-                                              if (conn.engine === "power_bi" && col.data_type === "measure") {
-                                                const mName = col.name.replace(/^\[/, "").replace(/\]$/, "");
-                                                onScriptObject(conn, db, { schema: obj.name, name: mName, kind: "FUNCTION" });
-                                              }
-                                            }}
-                                          >
-                                            {col.is_primary_key ? (
-                                              <KeyRound size={11} color="var(--accent-warn)" />
-                                            ) : col.data_type === "measure" ? (
-                                              <Code2 size={11} color="var(--dax-fe)" />
-                                            ) : (
-                                              <Columns3 size={11} color="var(--text-muted)" />
-                                            )}
-                                            <span>{col.name}</span>
-                                            <span className="tree-meta">{col.data_type}</span>
-                                          </div>
-                                        ))}
-                                    </div>
-                                  );
-                                })}
-                            </div>
-                          );
-                        })}
-                    </div>
-                  );
-                })}
+              {cOpen && conn.engine !== "power_bi" && dbs.map((db) => renderDatabase(db))}
               </div>
             );
           };
@@ -1472,14 +1641,14 @@ export const ObjectExplorer: React.FC<Props> = ({
                       }}
                       title="Drag folder to reorder · Drop connections here to group"
                     >
-                      <GripVertical size={11} style={{ color: "var(--text-muted)", opacity: 0.55, flexShrink: 0 }} />
+                      <GripVertical size={11} style={{ color: "var(--text-muted)", opacity: 0.55 }} />
                       {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       {isOpen ? (
                         <FolderOpen size={13} color="var(--accent-sql)" />
                       ) : (
                         <Folder size={13} color="var(--accent-sql)" />
                       )}
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{fname}</span>
+                      <span className="tree-label" title={fname}>{fname}</span>
                       <span className="tree-meta">{members.length}</span>
                     </div>
                     {isOpen && (
@@ -1563,8 +1732,16 @@ export const ObjectExplorer: React.FC<Props> = ({
                   setCtxMenu(null);
                 }}
               >
-                <RefreshCw size={12} /> Refresh Databases
+                <RefreshCw size={12} /> {ctxMenu.conn.engine === "power_bi" ? "Refresh Workspace" : "Refresh Databases"}
               </button>
+              {onE2eTrace && ctxMenu.conn.engine === "power_bi" && (
+                <button className="ctx-item" onClick={() => {
+                  onE2eTrace(ctxMenu.conn, "__ALL__");
+                  setCtxMenu(null);
+                }}>
+                  <Workflow size={12} /> Trace Workspace End-to-End
+                </button>
+              )}
               <button
                 className="ctx-item"
                 onClick={() => {
@@ -1916,16 +2093,18 @@ export const ObjectExplorer: React.FC<Props> = ({
                 }}
               >
                 <FileCode2 size={13} />{" "}
-                {ctxMenu.conn.engine === "power_bi"
+                {ctxMenu.obj.kind === "COPY_JOB"
+                  ? "View Copy Job Definition (JSON)"
+                  : ctxMenu.obj.kind === "NOTEBOOK"
+                  ? "View Notebook Code (PySpark / SQL)"
+                  : ctxMenu.obj.kind === "PIPELINE"
+                  ? "View Pipeline Definition (JSON)"
+                  : ctxMenu.conn.engine === "power_bi"
                   ? ctxMenu.obj.kind === "TABLE"
                     ? "Inspect Table Schema / Calc Table (DAX)"
                     : ctxMenu.obj.kind === "CALC_GROUP"
                     ? "Script Calculation Group (DAX)"
                     : "Define Measure (DAX)"
-                  : ctxMenu.obj.kind === "NOTEBOOK"
-                  ? "View Notebook Code (PySpark / SQL)"
-                  : ctxMenu.obj.kind === "PIPELINE"
-                  ? "View Pipeline Definition (JSON)"
                   : ctxMenu.obj.kind === "VIEW"
                   ? "View Definition (CREATE)"
                   : ctxMenu.obj.kind === "TABLE"
@@ -1975,6 +2154,7 @@ export const ObjectExplorer: React.FC<Props> = ({
               {ctxMenu.obj.kind !== "TABLE" &&
                 ctxMenu.obj.kind !== "NOTEBOOK" &&
                 ctxMenu.obj.kind !== "PIPELINE" &&
+                ctxMenu.obj.kind !== "COPY_JOB" &&
                 (ctxMenu.conn.engine === "fabric" || ctxMenu.conn.engine === "sql_server") && (
                 <button
                   className="ctx-item"
@@ -2039,17 +2219,18 @@ export const ObjectExplorer: React.FC<Props> = ({
                   )}
                 </>
               )}
-              {(ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE") && onE2eTrace && (
+              {(ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE" || ctxMenu.obj.kind === "COPY_JOB") && onE2eTrace && (
                 <>
                   <div className="ctx-sep" />
                   <button
                     className="ctx-item"
                     onClick={() => {
-                      onE2eTrace(ctxMenu.conn, ctxMenu.db, ctxMenu.obj.name);
+                      onE2eTrace(ctxMenu.conn, ctxMenu.conn.engine === "power_bi" ? "__ALL__" : ctxMenu.db,
+                        ctxMenu.obj.lineage_id || ctxMenu.obj.name);
                       setCtxMenu(null);
                     }}
                   >
-                    <Workflow size={12} /> Trace End-to-End (Notebook → Report)
+                    <Workflow size={12} /> Trace Fabric Item End-to-End
                   </button>
                 </>
               )}
@@ -2058,7 +2239,7 @@ export const ObjectExplorer: React.FC<Props> = ({
                 className="ctx-item"
                 onClick={() => {
                   const qualified =
-                    ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE"
+                    ctxMenu.obj.kind === "NOTEBOOK" || ctxMenu.obj.kind === "PIPELINE" || ctxMenu.obj.kind === "COPY_JOB"
                       ? ctxMenu.obj.name
                       : ctxMenu.conn.engine === "power_bi"
                       ? ctxMenu.obj.kind === "FUNCTION"

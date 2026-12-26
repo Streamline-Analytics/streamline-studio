@@ -12,5 +12,20 @@ export default defineConfig({
     target: ["es2022", "safari15"],
     minify: "esbuild",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Keep the shared dynamic-import helper out of the lazy editor bundle.
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          if (id.includes("node_modules/monaco-editor")) {
+            return "monaco-core";
+          }
+          if (id.includes("node_modules/react") || id.includes("node_modules/lucide-react")) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

@@ -1065,6 +1065,7 @@ fn synthesize_offline_vertipaq(schema: &ModelSchema, collection_ms: u64) -> Vert
             used_size_bytes: 0,
             missing_keys: 0,
             invalid_rows: 0,
+            ri_check_status: "skipped".to_string(),
         })
         .collect();
 
@@ -1080,6 +1081,10 @@ fn synthesize_offline_vertipaq(schema: &ModelSchema, collection_ms: u64) -> Vert
             max_table_rows: 0,
             dmv_only: true,
             collection_ms,
+            storage_metrics_complete: false,
+            ri_checked_count: 0,
+            ri_skipped_count: relationships.len(),
+            ri_failed_count: 0,
         },
         tables,
         columns,

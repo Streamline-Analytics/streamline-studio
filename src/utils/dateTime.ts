@@ -27,9 +27,38 @@ export function setStoredTimeDisplayMode(mode: TimeDisplayMode): void {
   }
 }
 
-// L03: Cache Intl.DateTimeFormat instances at module scope so rendering large tables is zero-allocation
+// L03: Cache Intl.DateTimeFormat instances, resolved IANA zone, and today's short TZ abbreviation
+// at module scope (with lightweight 60s refresh) so formatting large tables avoids per-row Intl overhead.
 let cachedTzPartsFmt: Intl.DateTimeFormat | null = null;
 let cachedShortMediumFmt: Intl.DateTimeFormat | null = null;
+let cachedTzMetaAt = 0;
+let cachedTzIana = "Local";
+let cachedTzShort = "Local";
+
+function refreshTzMetaIfNeeded(): void {
+  const now = Date.now();
+  if (cachedTzMetaAt > 0 && now - cachedTzMetaAt < 60_000) return;
+  cachedTzMetaAt = now;
+  try {
+    cachedTzIana = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
+  } catch {
+    cachedTzIana = "Local";
+  }
+  try {
+    const fmt = getTzPartsFormatter();
+    const parts = fmt ? fmt.formatToParts(new Date(now)) : [];
+    const tz = parts.find((p) => p.type === "timeZoneName")?.value?.trim();
+    cachedTzShort = tz || cachedTzIana || "Local";
+  } catch {
+    cachedTzShort = cachedTzIana || "Local";
+  }
+}
+
+export function resetTimeZoneCache(): void {
+  cachedTzMetaAt = 0;
+  cachedTzPartsFmt = null;
+  cachedShortMediumFmt = null;
+}
 
 function getTzPartsFormatter(): Intl.DateTimeFormat | null {
   if (cachedTzPartsFmt) return cachedTzPartsFmt;
@@ -55,46 +84,53 @@ function getShortMediumFormatter(): Intl.DateTimeFormat | null {
 }
 
 export function getLocalTimeZoneShort(): string {
-  try {
-    const fmt = getTzPartsFormatter();
-    const parts = fmt ? fmt.formatToParts(new Date()) : [];
-    const tz = parts.find((p) => p.type === "timeZoneName")?.value?.trim();
-    if (tz) return tz;
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
-  } catch {
-    return "Local";
-  }
+  refreshTzMetaIfNeeded();
+  return cachedTzShort;
 }
 
 export function getLocalTimeZoneIana(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
-  } catch {
-    return "Local";
-  }
+  refreshTzMetaIfNeeded();
+  return cachedTzIana;
 }
 
 /**
  * Parse an ISO-8601 UTC string (treating naive ISO strings without a TZ suffix as UTC,
  * as returned by Power BI / XMLA / Fabric APIs), numeric epoch, or pure-digit epoch string into a `Date`.
- * M19: Uses `< 1e11` threshold so pre-2001 ms timestamps (e.g. `946684800000` for 2000-01-01) stay ms
- * while 10-digit Unix seconds (e.g. `1700000000`) convert cleanly to milliseconds.
+ * M19: Explicitly checks `raw === null || raw === undefined || raw === ""` so `0` / `"0"` (1970)
+ * and 9-digit epochs like `"946684800"` (2000-01-01) parse identically across Desktop & VS Code!
  */
-export function parseUtcTimestamp(raw: string | number | null | undefined): Date | null {
-  if (raw == null || raw === "") return null;
+export function parseUtcTimestamp(
+  raw: string | number | null | undefined,
+  epochUnit?: "s" | "ms"
+): Date | null {
+  if (raw === null || raw === undefined || raw === "") return null;
   if (typeof raw === "number") {
     if (!Number.isFinite(raw)) return null;
-    const ms = Math.abs(raw) < 1e11 ? raw * 1000 : raw;
+    const ms =
+      epochUnit === "ms"
+        ? raw
+        : epochUnit === "s"
+        ? raw * 1000
+        : Math.abs(raw) < 1e11
+        ? raw * 1000
+        : raw;
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? null : d;
   }
   const trimmed = String(raw).trim();
   if (!trimmed) return null;
-  // Handle pure numeric epoch strings (10-digit seconds or 12-13 digit milliseconds)
-  if (/^-?\d{10,13}$/.test(trimmed)) {
+  // Handle pure numeric epoch strings (including "0", 9-digit seconds like "946684800", 10-digit seconds, 12-13 digit ms)
+  if (/^-?\d{1,13}$/.test(trimmed)) {
     const num = Number(trimmed);
     if (Number.isFinite(num)) {
-      const ms = Math.abs(num) < 1e11 ? num * 1000 : num;
+      const ms =
+        epochUnit === "ms"
+          ? num
+          : epochUnit === "s"
+          ? num * 1000
+          : Math.abs(num) < 1e11
+          ? num * 1000
+          : num;
       const d = new Date(ms);
       return Number.isNaN(d.getTime()) ? null : d;
     }

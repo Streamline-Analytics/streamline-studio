@@ -3,7 +3,7 @@
 use crate::models::*;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use athena_odbc::arrow_engine::execute_to_arrow;
-use athena_odbc::aws::AthenaClient;
+use athena_odbc::aws::{AthenaClient, GlueTableInfo};
 use athena_odbc::config::{ConnectionConfig, ResultFetcherMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -219,19 +219,55 @@ pub fn list_databases(profile: &ConnectionProfile) -> Result<Vec<String>, String
 }
 
 pub fn list_objects(profile: &ConnectionProfile, database: &str) -> Result<Vec<ObjectItem>, String> {
+    Ok(index_glue_tables(glue_tables(profile, database)?, None))
+}
+
+type GlueColumns = std::collections::HashMap<String, Vec<ColumnItem>>;
+
+pub(crate) fn lineage_catalog(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> Result<(Vec<ObjectItem>, GlueColumns), String> {
+    let mut columns = GlueColumns::new();
+    let items = index_glue_tables(glue_tables(profile, database)?, Some(&mut columns));
+    Ok((items, columns))
+}
+
+fn glue_tables(profile: &ConnectionProfile, database: &str) -> Result<Vec<GlueTableInfo>, String> {
     let cfg = build_config(profile, Some(database))?;
     let client = AthenaClient::connect(cfg)?;
-    let tables = client.glue_get_tables(database)?;
+    client.glue_get_tables(database)
+}
+
+fn index_glue_tables(tables: Vec<GlueTableInfo>, mut columns: Option<&mut GlueColumns>) -> Vec<ObjectItem> {
     let mut items: Vec<ObjectItem> = tables
         .into_iter()
-        .map(|t| ObjectItem {
-            schema: t.database,
-            name: t.name,
-            kind: t.table_type,
+        .map(|t| {
+            if let Some(cols) = &mut columns {
+                let key = format!("{}.{}", t.database, t.name).to_ascii_lowercase();
+                cols.insert(key, glue_columns(t.columns));
+            }
+            ObjectItem {
+                schema: t.database,
+                name: t.name,
+                kind: t.table_type,
+            }
         })
         .collect();
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
-    Ok(items)
+    items
+}
+
+fn glue_columns(columns: Vec<(String, String, String)>) -> Vec<ColumnItem> {
+    columns
+        .into_iter()
+        .map(|(name, data_type, _)| ColumnItem {
+            name,
+            data_type,
+            nullable: true,
+            is_primary_key: false,
+        })
+        .collect()
 }
 
 pub fn list_columns(
@@ -239,21 +275,9 @@ pub fn list_columns(
     database: &str,
     table: &str,
 ) -> Result<Vec<ColumnItem>, String> {
-    let cfg = build_config(profile, Some(database))?;
-    let client = AthenaClient::connect(cfg)?;
-    let tables = client.glue_get_tables(database)?;
-    for t in tables {
+    for t in glue_tables(profile, database)? {
         if t.name.eq_ignore_ascii_case(table) {
-            return Ok(t
-                .columns
-                .into_iter()
-                .map(|(name, data_type, _)| ColumnItem {
-                    name,
-                    data_type,
-                    nullable: true,
-                    is_primary_key: false,
-                })
-                .collect());
+            return Ok(glue_columns(t.columns));
         }
     }
     Ok(Vec::new())
@@ -854,6 +878,27 @@ pub fn kill_session(profile: &ConnectionProfile, query_execution_id: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lineage_reuses_glue_columns_for_the_entire_catalog() {
+        let tables: Vec<_> = (0..231)
+            .rev()
+            .map(|i| GlueTableInfo {
+                name: format!("Orders_{i:03}"),
+                database: "Sales".into(),
+                table_type: if i == 0 { "VIEW" } else { "TABLE" }.into(),
+                description: String::new(),
+                columns: vec![(format!("amount_{i}"), "decimal".into(), String::new())],
+            })
+            .collect();
+        let mut cols = GlueColumns::new();
+        let items = index_glue_tables(tables, Some(&mut cols));
+        assert_eq!(cols.len(), 231);
+        assert_eq!(items.first().unwrap().name, "Orders_001");
+        assert_eq!(items.last().unwrap().kind, "VIEW");
+        assert_eq!(cols["sales.orders_230"][0].name, "amount_230");
+        assert_eq!(cols["sales.orders_000"][0].data_type, "decimal");
+    }
 
     #[test]
     fn parses_multi_fragment_athena_explain_json() {

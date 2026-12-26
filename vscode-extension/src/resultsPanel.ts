@@ -499,7 +499,15 @@ export class ResultsPanelManager implements vscode.WebviewViewProvider {
     ${
       hasPlan
         ? `<button class="tab${defaultTab === "plan" ? " active" : ""}" data-tab="plan">${
-            payload.plan_mode === "actual" ? "Actual" : "Estimated"
+            payload.plan_mode === "actual"
+              ? "Actual"
+              : payload.plan_mode === "cost_estimated"
+              ? "Cost-Estimated"
+              : payload.plan_mode === "pipeline"
+              ? "Pipeline"
+              : payload.plan_mode === "logical"
+              ? "Logical"
+              : "Estimated"
           } Plan</button>`
         : ""
     }

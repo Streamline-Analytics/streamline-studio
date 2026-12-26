@@ -91,18 +91,18 @@ fn config_path() -> PathBuf {
     store::data_dir().join("ai_config.json")
 }
 
-pub fn load_config() -> AiConfig {
+pub fn load_config() -> Result<AiConfig, String> {
     let path = config_path();
     let mut cfg: AiConfig = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     if cfg.api_key.is_empty() {
-        if let Some(k) = store::load_secret(AI_KEYCHAIN_ID, "api_key") {
+        if let Some(k) = store::try_load_secret(AI_KEYCHAIN_ID, "api_key")? {
             cfg.api_key = k;
         }
     }
-    cfg
+    Ok(cfg)
 }
 
 pub fn save_config(cfg: &AiConfig) -> Result<(), String> {
@@ -111,7 +111,7 @@ pub fn save_config(cfg: &AiConfig) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating AI config dir: {}", e))?;
     }
-    store::store_secret(AI_KEYCHAIN_ID, "api_key", cfg.api_key.trim());
+    store::store_secret(AI_KEYCHAIN_ID, "api_key", cfg.api_key.trim())?;
     let mut scrubbed = cfg.clone();
     scrubbed.api_key = String::new();
     let json = serde_json::to_string_pretty(&scrubbed)
@@ -196,14 +196,31 @@ pub fn has_multiple_sql_statements(sql: &str) -> bool {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Single-quoted or double-quoted string/ident
-        if b == b'\'' || b == b'"' {
+        // Single-quoted, double-quoted, or backtick-quoted string/ident (M23)
+        if b == b'\'' || b == b'"' || b == b'`' {
             cur_has_token = true;
             let q = b;
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == q {
                     if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Bracket-quoted identifier `[north;south]` (SQLite / T-SQL, with `]]` escape — M23)
+        if b == b'[' {
+            cur_has_token = true;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b']' {
                         i += 2;
                         continue;
                     }
@@ -258,23 +275,212 @@ pub fn has_multiple_sql_statements(sql: &str) -> bool {
     stmt_count > 1
 }
 
+fn preceded_by_as_keyword(prefix: &str) -> bool {
+    if !prefix.ends_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.len() < 2 {
+        return false;
+    }
+    let split_at = trimmed.len() - 2;
+    if !trimmed.is_char_boundary(split_at) || !trimmed[split_at..].eq_ignore_ascii_case("AS") {
+        return false;
+    }
+    trimmed[..split_at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, ')' | '\'' | '"' | ']' | '`'))
+}
+
+fn is_valid_simple_alias_after_close(next: Option<char>, next2: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(c) if c.is_ascii_whitespace() || matches!(c, ',' | ';' | ')') => true,
+        Some('-') if next2 == Some('-') => true,
+        Some('/') if next2 == Some('*') => true,
+        _ => false,
+    }
+}
+
+/// Validates a simple bracketed `[...]` or backtick-quoted `` `...` `` identifier after `AS`
+/// that contains one or more semicolons (M23).
+/// Rejects ambiguous/non-simple forms (nested/escaped delimiters, quotes, comments,
+/// whitespace, newlines, punctuation/operators, empty segments, or statement/control keywords).
+fn is_simple_as_alias_with_semicolon(inner: &[char], open: char, close: char) -> bool {
+    if inner.is_empty() || !inner.contains(&';') {
+        return false;
+    }
+    if inner.iter().any(|&c| {
+        c == open
+            || c == close
+            || !(c.is_alphanumeric() || matches!(c, '_' | '-' | ';'))
+    }) {
+        return false;
+    }
+    if inner.windows(2).any(|w| w == ['-', '-']) {
+        return false;
+    }
+
+    const AMBIGUOUS_ALIAS_KEYWORDS: &[&str] = &[
+        "SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE", "DESC", "EVALUATE", "DEFINE",
+        "BEGIN", "COMMIT", "ROLLBACK", "START", "SAVEPOINT", "RELEASE",
+        "CHECKPOINT", "ANALYZE", "RESET", "DISCARD", "PREPARE", "DEALLOCATE",
+        "LISTEN", "NOTIFY", "LOCK", "UNLOCK", "FLUSH", "OPTIMIZE", "RENAME", "CLUSTER", "GO",
+    ];
+
+    let mut seg = String::new();
+    for &c in inner.iter().chain(std::iter::once(&';')) {
+        if c == ';' {
+            if seg.is_empty() || !seg.chars().any(|ch| ch.is_alphanumeric() || ch == '_') {
+                return false;
+            }
+            let up = seg.to_ascii_uppercase();
+            if AMBIGUOUS_ALIAS_KEYWORDS.contains(&up.as_str()) {
+                return false;
+            }
+            seg.clear();
+        } else {
+            seg.push(c);
+        }
+    }
+    true
+}
+
+/// Strips comments and single-quoted string literals and splits top-level `;`-separated statements
+/// for `is_read_only_sql`. Only a validated simple `[...]` or `` `...` `` alias immediately after `AS`
+/// may retain an internal `;` without splitting — and its identifier tokens remain visible to the
+/// `FORBIDDEN` keyword gate (never hidden). Ambiguous `AS [...]` / ``AS `...` `` forms fail closed.
+fn split_read_only_statements(sql: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut statements: Vec<String> = Vec::new();
+    let mut cur = String::with_capacity(sql.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            cur.push(' ');
+            continue;
+        }
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            cur.push(' ');
+            continue;
+        }
+        if chars[i] == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            cur.push_str(" '' ");
+            continue;
+        }
+        if matches!(chars[i], '[' | '`') && preceded_by_as_keyword(&cur) {
+            let open = chars[i];
+            let close = if open == '[' { ']' } else { '`' };
+            let mut end_idx: Option<usize> = None;
+            let mut j = i + 1;
+            while j < chars.len() {
+                if chars[j] == '\n' || chars[j] == '\r' {
+                    break;
+                }
+                if chars[j] == close {
+                    end_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            match end_idx {
+                Some(end) => {
+                    let inner = &chars[i + 1..end];
+                    let has_smuggled_syntax = inner.contains(&'\'')
+                        || inner.windows(2).any(|w| w == ['-', '-'] || w == ['/', '*']);
+                    if has_smuggled_syntax {
+                        return None;
+                    }
+                    if inner.contains(&';') {
+                        let next = chars.get(end + 1).copied();
+                        let next2 = chars.get(end + 2).copied();
+                        if !is_simple_as_alias_with_semicolon(inner, open, close)
+                            || !is_valid_simple_alias_after_close(next, next2)
+                        {
+                            return None;
+                        }
+                        // Preserve every identifier token for FORBIDDEN keyword checks; only neutralize
+                        // internal `;` inside this validated simple alias so it does not split statements.
+                        cur.push(open);
+                        for &ch in inner {
+                            cur.push(if ch == ';' { ' ' } else { ch });
+                        }
+                        cur.push(close);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                None => {
+                    if chars[i + 1..].contains(&';') {
+                        return None;
+                    }
+                }
+            }
+        }
+        if chars[i] == ';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(chars[i]);
+        i += 1;
+    }
+
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_string());
+    }
+    Some(statements)
+}
+
 /// Strictly classifies whether a SQL script is read-only (safe for auto dry-run / read-only execution).
 /// Strips comments and single-quoted string literals before checking tokens.
 /// Allows semicolon-separated multi-SELECT batches only when EVERY statement individually passes
 /// the read-only allowlist and forbidden-keyword checks (up to 20 statements; standalone GO blocked).
 pub fn is_read_only_sql(sql: &str) -> bool {
-    let stripped = strip_comments_and_strings(sql);
-    if stripped.trim().is_empty() {
+    let Some(statements) = split_read_only_statements(sql) else {
+        return false;
+    };
+    if statements.is_empty() || statements.len() > 20 {
         return false;
     }
 
     // Reject standalone T-SQL GO batch separators (UTF-8 safe — H17)
-    if stripped.lines().any(|line| {
-        let t = line.trim();
-        t.eq_ignore_ascii_case("GO")
-            || (t.as_bytes().get(..2).is_some_and(|b| b.eq_ignore_ascii_case(b"GO"))
-                && t.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace())
-                && t[3..].trim().chars().all(|c| c.is_ascii_digit()))
+    if statements.iter().any(|stmt| {
+        stmt.lines().any(|line| {
+            let t = line.trim();
+            t.eq_ignore_ascii_case("GO")
+                || (t.as_bytes().get(..2).is_some_and(|b| b.eq_ignore_ascii_case(b"GO"))
+                    && t.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace())
+                    && t[3..].trim().chars().all(|c| c.is_ascii_digit()))
+        })
     }) {
         return false;
     }
@@ -288,16 +494,7 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         "OPENROWSET", "BULK", "WAITFOR",
     ];
 
-    let statements: Vec<&str> = stripped
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if statements.is_empty() || statements.len() > 20 {
-        return false;
-    }
-
-    for stmt in statements {
+    for stmt in &statements {
         // Tokenize with byte offsets so we can distinguish scalar function calls like `REPLACE(...)`
         // from write/DDL keywords like `REPLACE INTO` or `CREATE OR REPLACE`.
         let bytes = stmt.as_bytes();
@@ -920,9 +1117,84 @@ mod tests {
     fn handles_multibyte_utf8_and_quoted_semicolons() {
         // H17: Multibyte UTF-8 line starting with non-ASCII bytes must never panic on GO check
         assert!(is_read_only_sql("SELECT '🎉' AS emoji\n€100_alias"));
-        // M23: Semicolons inside single quotes, double quotes, comments, and $$ blocks are single statements
+        // M23: Semicolons inside single quotes, double quotes, bracketed idents, backticks, comments, and $$ blocks
         assert!(!has_multiple_sql_statements("SELECT 'North;South' AS region;"));
+        assert!(!has_multiple_sql_statements("SELECT 1 AS [north;south];"));
+        assert!(!has_multiple_sql_statements("SELECT 1 AS `north;south`;"));
         assert!(!has_multiple_sql_statements("SELECT $$a;b;c$$ AS body -- comment ; here\n;"));
         assert!(has_multiple_sql_statements("SELECT 1; SELECT 2;"));
+    }
+
+    #[test]
+    fn m23_read_only_guard_allows_simple_as_quoted_semicolon_aliases_and_rejects_ambiguous_or_unsafe() {
+        // Allowed: simple bracketed or backtick-quoted identifiers after AS containing semicolons
+        assert!(is_read_only_sql("SELECT 1 AS [north;south] WHERE 1=0"));
+        assert!(is_read_only_sql("SELECT 1 AS [north;south]"));
+        assert!(is_read_only_sql("SELECT 1 AS [north;south];"));
+        assert!(is_read_only_sql("SELECT 1 AS `north;south` WHERE 1=0"));
+        assert!(is_read_only_sql("SELECT 1 as `north_1;south-2`;"));
+        assert!(is_read_only_sql("SELECT 1 AS [a;b], 2 AS `c;d` FROM [dbo].[t] WHERE 1=0"));
+        assert!(is_read_only_sql("SELECT 1 AS [a;b;c] WHERE 1=0"));
+        assert!(is_read_only_sql("SELECT 1 AS [café;naïve] WHERE 1=0"));
+        assert!(is_read_only_sql("WITH cte AS (SELECT 1 AS [north;south]) SELECT * FROM cte"));
+        assert!(is_read_only_sql("SELECT 1 AS [north;south]; SELECT 2 AS `east;west`;"));
+        assert!(is_read_only_sql("SELECT 1 AS [Total Sales] WHERE 1=0"));
+
+        // Rejected: forbidden keywords must NEVER be hidden inside bracket/backtick aliases
+        assert!(!is_read_only_sql("SELECT 1 AS [north;DROP] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [DROP] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS `north;delete` WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;PRAGMA] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;ATTACH] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;INSERT] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;INTO] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;REPLACE] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;DROP-table] WHERE 1=0"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south] INTO dbo.bak FROM dbo.t"));
+
+        // Rejected: real second write/non-read-only statements after a valid simple alias
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south]; DROP TABLE users"));
+        assert!(!is_read_only_sql("SELECT 1 AS `north;south`; DELETE FROM users"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south]; PRAGMA table_info('t')"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south]; ATTACH '/tmp/x.db' AS x"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south]\nGO"));
+
+        // Rejected: arbitrary bracket/backtick blocks NOT after AS (must not weaken other dialects)
+        assert!(!is_read_only_sql("SELECT [north;south] FROM t"));
+        assert!(!is_read_only_sql("SELECT `north;south` FROM t"));
+        assert!(!is_read_only_sql("SELECT arr[1;2] FROM t"));
+        assert!(!is_read_only_sql("SELECT 1 FROM [north;south]"));
+        assert!(!is_read_only_sql("SELECT 1 ALIAS [north;south]"));
+        assert!(!is_read_only_sql("SELECT t.as [north;south] FROM t"));
+        assert!(!is_read_only_sql("SELECT 'AS ' [north;south]"));
+        assert!(!is_read_only_sql("SELECT 1 /* AS */ [north;south]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [a;b] [c;d]"));
+
+        // Rejected: ambiguous / malformed / smuggled alias forms
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south"));
+        assert!(!is_read_only_sql("SELECT 1 AS `north;south"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;SELECT 1"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north; SELECT 1]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [a;SELECT;b]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [a;CHECKPOINT;b]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [a;GO]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north; south]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north]]south;east]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south]] ; SELECT 2"));
+        assert!(!is_read_only_sql("SELECT 1 AS `north;south`` ; SELECT 2"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north[;south]]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;\nsouth]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north; -- ] ; DROP TABLE users"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north; /* ] ; DROP TABLE users */]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north; ' ] ; DROP TABLE users --']"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north--] ; DROP TABLE users"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south=1]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south()]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [;]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [;south]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;;south]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;--south]"));
+        assert!(!is_read_only_sql("SELECT 1 AS [north;south].col"));
     }
 }

@@ -239,7 +239,7 @@ pub fn interactive_sign_in(
     };
 
     if !profile_id.trim().is_empty() {
-        store::store_secret(profile_id, TAG_AWS_SSO_TOKEN, &sso_access_token);
+        store::store_secret(profile_id, TAG_AWS_SSO_TOKEN, &sso_access_token)?;
     }
 
     let creds = fetch_role_credentials_blocking(
@@ -280,7 +280,7 @@ pub fn try_get_role_credentials_silent(
     let region = validate_aws_region(sso_region)?;
     let portal_base = format!("https://portal.sso.{}.amazonaws.com", region);
     if !profile_id.trim().is_empty() {
-        if let Some(saved_tok) = store::load_secret(profile_id, TAG_AWS_SSO_TOKEN) {
+        if let Some(saved_tok) = store::try_load_secret(profile_id, TAG_AWS_SSO_TOKEN)? {
             if !saved_tok.trim().is_empty() {
                 if let Ok(client) = reqwest::blocking::Client::builder()
                     .timeout(Duration::from_secs(20))

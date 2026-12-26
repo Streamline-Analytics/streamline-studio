@@ -68,6 +68,17 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
   const [isHidden, setIsHidden] = useState<boolean>(false);
 
   const [preview, setPreview] = useState<MeasureEditPreview | null>(null);
+  const [frozenPreview, setFrozenPreview] = useState<{
+    preview: MeasureEditPreview;
+    targetKind: "tmdl" | "xmla";
+    tmdlPath: string | null;
+    profile: ConnectionProfile | null;
+    database: string | null;
+    spec: MeasureEditSpec;
+  } | null>(null);
+  const [hydratedBaseline, setHydratedBaseline] = useState<ModelMeasure | null>(null);
+  const [hydrationFailed, setHydrationFailed] = useState(false);
+  const [schemaReloadNonce, setSchemaReloadNonce] = useState(0);
   const previewReqSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -76,71 +87,71 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
   const invalidatePreview = () => {
     previewReqSeqRef.current += 1;
     setPreview(null);
+    setFrozenPreview(null);
     setBusy(false);
   };
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (targetKind === "tmdl" && !tmdlPath.trim()) return;
-      if (targetKind === "xmla" && !profile) return;
+      if (targetKind === "tmdl" && !tmdlPath.trim()) {
+        setLoadingSchema(false);
+        return;
+      }
+      if (targetKind === "xmla" && !profile) {
+        setLoadingSchema(false);
+        return;
+      }
+      // H01: Invalidate any prior preview as soon as a new schema target starts loading
+      invalidatePreview();
       setLoadingSchema(true);
+      setHydrationFailed(false);
       setError(null);
       try {
-        if (targetKind === "tmdl") {
-          const bundle = await invoke<{ schema: ModelSchema }>("dax_load_tmdl", {
-            path: tmdlPath.trim(),
-          });
-          if (!cancelled) {
-            const list = bundle.schema.measures || [];
-            setMeasures(list);
-            const targetMeasure = (initialMeasure || measureName).toLowerCase();
-            const found = targetMeasure
-              ? list.find(
-                  (m) =>
-                    m.name.toLowerCase() === targetMeasure &&
-                    (!tableName || m.table_name.toLowerCase() === tableName.toLowerCase())
-                )
-              : undefined;
-            if (found) {
-              setTableName(found.table_name);
-              setMeasureName(found.name);
-              if (!expression) setExpression(found.expression || "");
-              if (!description) setDescription(found.description || "");
-              if (!formatString) setFormatString(found.format_string || "");
-              if (!displayFolder) setDisplayFolder(found.display_folder || "");
-              setIsHidden(!!found.is_hidden);
-            } else if (!initialMeasure && list.length > 0 && !measureName) {
-              selectMeasure(list[0]);
-            }
-          }
-        } else if (profile) {
-          const sch = await invoke<ModelSchema>("dax_schema", {
-            profile,
-            database: database || profile.database || "",
-          });
-          if (!cancelled) {
-            setMeasures(sch.measures || []);
-            const found = sch.measures.find(
+        const list: ModelMeasure[] =
+          targetKind === "tmdl"
+            ? (
+                await invoke<{ schema: ModelSchema }>("dax_load_tmdl", {
+                  path: tmdlPath.trim(),
+                })
+              ).schema.measures || []
+            : (
+                await invoke<ModelSchema>("dax_schema", {
+                  profile,
+                  database: database || profile?.database || "",
+                })
+              ).measures || [];
+        if (cancelled) return;
+        setMeasures(list);
+        const targetMeasure = (initialMeasure || measureName).toLowerCase();
+        const found = targetMeasure
+          ? list.find(
               (m) =>
-                m.name.toLowerCase() === (initialMeasure || measureName).toLowerCase() &&
+                m.name.toLowerCase() === targetMeasure &&
                 (!tableName || m.table_name.toLowerCase() === tableName.toLowerCase())
-            );
-            if (found) {
-              setTableName(found.table_name);
-              setMeasureName(found.name);
-              if (!expression) setExpression(found.expression || "");
-              if (!description) setDescription(found.description || "");
-              if (!formatString) setFormatString(found.format_string || "");
-              if (!displayFolder) setDisplayFolder(found.display_folder || "");
-              setIsHidden(!!found.is_hidden);
-            } else if (!measureName && sch.measures.length > 0) {
-              selectMeasure(sch.measures[0]);
-            }
-          }
+            )
+          : undefined;
+        if (found) {
+          setTableName(found.table_name);
+          setMeasureName(found.name);
+          setHydratedBaseline(found);
+          if (!expression) setExpression(found.expression || "");
+          if (!description) setDescription(found.description || "");
+          if (!formatString) setFormatString(found.format_string || "");
+          if (!displayFolder) setDisplayFolder(found.display_folder || "");
+          setIsHidden(!!found.is_hidden);
+          // H01: Programmatic hydration always invalidates any prior preview
+          invalidatePreview();
+        } else if (!initialMeasure && list.length > 0 && !measureName) {
+          selectMeasure(list[0]);
+        } else {
+          setHydratedBaseline(null);
         }
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) {
+          setHydrationFailed(true);
+          setError(String(e));
+        }
       } finally {
         if (!cancelled) setLoadingSchema(false);
       }
@@ -149,7 +160,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [targetKind, tmdlPath, profile?.id, database]);
+  }, [targetKind, tmdlPath, profile?.id, database, schemaReloadNonce]);
 
   const selectMeasure = (m: ModelMeasure) => {
     setTableName(m.table_name);
@@ -160,6 +171,8 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     setFormatString(m.format_string || "");
     setDisplayFolder(m.display_folder || "");
     setIsHidden(!!m.is_hidden);
+    setHydratedBaseline(m);
+    setHydrationFailed(false);
     invalidatePreview();
     setError(null);
   };
@@ -192,31 +205,61 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
     }
   };
 
-  const buildSpec = (expectedRevision?: string | null): MeasureEditSpec => ({
-    table_name: tableName.trim(),
-    measure_name: measureName.trim(),
-    new_name: newName.trim() ? newName.trim() : null,
-    expression,
-    description,
-    format_string: formatString,
-    display_folder: displayFolder,
-    is_hidden: isHidden,
-    expected_revision: expectedRevision ?? null,
-  });
+  const buildSpec = (expectedRevision?: string | null): MeasureEditSpec => {
+    const sameBaseline =
+      hydratedBaseline &&
+      hydratedBaseline.table_name.toLowerCase() === tableName.trim().toLowerCase() &&
+      hydratedBaseline.name.toLowerCase() === measureName.trim().toLowerCase();
+    // C02/H01: Omit untouched metadata fields on an existing hydrated measure so untouched TMDL lines stay verbatim
+    const descField = sameBaseline && description.trim() === (hydratedBaseline.description || "").trim() ? undefined : description;
+    const fmtField = sameBaseline && formatString.trim() === (hydratedBaseline.format_string || "").trim() ? undefined : formatString;
+    const folderField = sameBaseline && displayFolder.trim() === (hydratedBaseline.display_folder || "").trim() ? undefined : displayFolder;
+    const hiddenField = sameBaseline && isHidden === Boolean(hydratedBaseline.is_hidden) ? undefined : isHidden;
+    return {
+      table_name: tableName.trim(),
+      measure_name: measureName.trim(),
+      new_name: newName.trim() ? newName.trim() : null,
+      expression,
+      ...(descField !== undefined ? { description: descField } : {}),
+      ...(fmtField !== undefined ? { format_string: fmtField } : {}),
+      ...(folderField !== undefined ? { display_folder: folderField } : {}),
+      ...(hiddenField !== undefined ? { is_hidden: hiddenField } : {}),
+      expected_revision: expectedRevision ?? null,
+    };
+  };
 
   const handlePreview = async () => {
+    if (loadingSchema) return;
+    if (hydrationFailed && Boolean(initialMeasure)) {
+      setError("Schema hydration failed — retry loading model metadata before previewing edits to an existing measure.");
+      return;
+    }
     setError(null);
     setBusy(true);
     const reqSeq = ++previewReqSeqRef.current;
+    // H01: Freeze target & specification at preview dispatch time
+    const snapTargetKind = targetKind;
+    const snapProfile = snapTargetKind === "xmla" ? profile : null;
+    const snapDatabase = snapTargetKind === "xmla" ? database || profile?.database || "" : null;
+    const snapTmdlPath = snapTargetKind === "tmdl" ? tmdlPath.trim() : null;
+    const snapSpec = buildSpec(null);
     try {
       const res = await invoke<MeasureEditPreview>("dax_preview_measure_edit", {
-        profile: targetKind === "xmla" ? profile : null,
-        database: targetKind === "xmla" ? database || profile?.database || "" : null,
-        tmdlPath: targetKind === "tmdl" ? tmdlPath.trim() : null,
-        spec: buildSpec(null),
+        profile: snapProfile,
+        database: snapDatabase,
+        tmdlPath: snapTmdlPath,
+        spec: snapSpec,
       });
       if (previewReqSeqRef.current !== reqSeq) return;
       setPreview(res);
+      setFrozenPreview({
+        preview: res,
+        targetKind: snapTargetKind,
+        tmdlPath: snapTmdlPath,
+        profile: snapProfile,
+        database: snapDatabase,
+        spec: snapSpec,
+      });
     } catch (e) {
       if (previewReqSeqRef.current !== reqSeq) return;
       setError(String(e));
@@ -226,15 +269,19 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
   };
 
   const handleApply = async () => {
-    if (!preview) return;
+    if (!frozenPreview || loadingSchema) return;
     setError(null);
     setApplying(true);
     try {
+      // H01: Always apply the EXACT frozen target, spec, and base_revision that were previewed
       const res = await invoke<MeasureEditApplyResult>("dax_apply_measure_edit", {
-        profile: targetKind === "xmla" ? profile : null,
-        database: targetKind === "xmla" ? database || profile?.database || "" : null,
-        tmdlPath: targetKind === "tmdl" ? tmdlPath.trim() : null,
-        spec: buildSpec(preview.base_revision || null),
+        profile: frozenPreview.profile,
+        database: frozenPreview.database,
+        tmdlPath: frozenPreview.tmdlPath,
+        spec: {
+          ...frozenPreview.spec,
+          expected_revision: frozenPreview.preview.base_revision || null,
+        },
       });
       onToast(res.message);
       onSaved?.(res);
@@ -364,6 +411,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                       setFormatString("");
                       setDisplayFolder("");
                       setIsHidden(false);
+                      setHydratedBaseline(null);
                       invalidatePreview();
                       setError(null);
                       return;
@@ -506,9 +554,23 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   background: "rgba(220, 38, 38, 0.08)",
                   color: "var(--accent-red)",
                   fontSize: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
                 }}
               >
-                {error}
+                <span>{error}</span>
+                {hydrationFailed && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                    onClick={() => setSchemaReloadNonce((n) => n + 1)}
+                  >
+                    <RefreshCw size={11} /> Retry Load
+                  </button>
+                )}
               </div>
             )}
 
@@ -517,10 +579,17 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handlePreview()}
-                disabled={busy || !tableName.trim() || !measureName.trim() || !expression.trim()}
+                disabled={
+                  loadingSchema ||
+                  busy ||
+                  (hydrationFailed && Boolean(initialMeasure)) ||
+                  !tableName.trim() ||
+                  !measureName.trim() ||
+                  !expression.trim()
+                }
               >
-                {busy ? <RefreshCw size={12} className="spin" /> : <Eye size={12} />}
-                Preview Diff &amp; BPA Pre-Check
+                {busy || loadingSchema ? <RefreshCw size={12} className="spin" /> : <Eye size={12} />}
+                {loadingSchema ? "Loading Schema..." : "Preview Diff & BPA Pre-Check"}
               </button>
               <button
                 type="button"
@@ -531,7 +600,7 @@ export const MeasureAuthoringModal: React.FC<Props> = ({
                   fontWeight: 700,
                 }}
                 onClick={() => void handleApply()}
-                disabled={!preview || applying}
+                disabled={!frozenPreview || applying || loadingSchema}
                 title="Preview diff & BPA pre-check before saving or deploying"
               >
                 {applying ? <RefreshCw size={12} className="spin" /> : <CheckCircle2 size={12} />}

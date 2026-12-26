@@ -376,6 +376,64 @@ fn format_bq_cell(val: &Value) -> Option<String> {
     Some(val.to_string())
 }
 
+/// Validate every BigQuery `getQueryResults` response page (first page AND subsequent pages — N05).
+fn validate_bq_results_page(status: reqwest::StatusCode, body: &Value) -> Result<(), String> {
+    if !status.is_success() {
+        return Err(extract_bq_error(status, body));
+    }
+    if let Some(errs) = body.get("errors").and_then(|v| v.as_array()) {
+        if let Some(first_msg) = errs
+            .first()
+            .and_then(|e| e.get("message").or_else(|| e.get("reason")))
+            .and_then(|v| v.as_str())
+        {
+            return Err(format!("BigQuery query error: {}", first_msg));
+        }
+        if !errs.is_empty() {
+            return Err(format!("BigQuery query returned {} error(s).", errs.len()));
+        }
+    }
+    if let Some(msg) = body
+        .pointer("/status/errorResult/message")
+        .and_then(|v| v.as_str())
+    {
+        return Err(format!("BigQuery job error: {}", msg));
+    }
+    if let Some(complete) = body.get("jobComplete").and_then(|v| v.as_bool()) {
+        if !complete {
+            return Err("BigQuery returned an incomplete results page (jobComplete=false).".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_bq_job_best_effort(
+    client: &reqwest::Client,
+    base: &str,
+    proj: &str,
+    job_id: &str,
+    job_loc: Option<&str>,
+    token: &str,
+) -> String {
+    let mut url = format!("{}/projects/{}/jobs/{}/cancel", base, proj, job_id);
+    if let Some(loc) = job_loc.filter(|s| !s.trim().is_empty()) {
+        url.push_str(&format!("?location={}", loc.trim()));
+    }
+    match client.post(&url).bearer_auth(token).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            format!("cancellation confirmed (HTTP {})", resp.status().as_u16())
+        }
+        Ok(resp) => {
+            format!(
+                "cancellation FAILED/rejected (HTTP {}) — job '{}' may still be running",
+                resp.status().as_u16(),
+                job_id
+            )
+        }
+        Err(e) => format!("cancellation status UNKNOWN ({})", e),
+    }
+}
+
 pub async fn execute_query(
     profile: &ConnectionProfile,
     database: Option<&str>,
@@ -383,6 +441,19 @@ pub async fn execute_query(
     max_rows: usize,
     estimated_plan: bool,
     actual_plan: bool,
+) -> Result<QueryResultPayload, String> {
+    execute_query_with_poll_limits(profile, database, sql, max_rows, estimated_plan, actual_plan, 120, 400).await
+}
+
+async fn execute_query_with_poll_limits(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    sql: &str,
+    max_rows: usize,
+    estimated_plan: bool,
+    actual_plan: bool,
+    max_polls: usize,
+    poll_sleep_ms: u64,
 ) -> Result<QueryResultPayload, String> {
     let start = Instant::now();
     let proj = project_id(profile)?;
@@ -494,7 +565,7 @@ pub async fn execute_query(
 
     // Poll getQueryResults until jobComplete == true
     let mut results_body = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..max_polls {
         let mut url = format!(
             "{}/projects/{}/queries/{}?maxResults={}&timeoutMs=5000",
             base,
@@ -517,19 +588,30 @@ pub async fn execute_query(
             return Err(extract_bq_error(st, &b));
         }
         if b.get("jobComplete").and_then(|v| v.as_bool()).unwrap_or(false) {
+            validate_bq_results_page(st, &b)?;
             results_body = b;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        if poll_sleep_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(poll_sleep_ms)).await;
+        }
     }
 
     if results_body.is_null() {
-        return Err("BigQuery query timed out while waiting for completion.".to_string());
-    }
-    if let Some(errs) = results_body.get("errors").and_then(|v| v.as_array()) {
-        if let Some(first_msg) = errs.first().and_then(|e| e.get("message")).and_then(|v| v.as_str()) {
-            return Err(format!("BigQuery query error: {}", first_msg));
-        }
+        // N05: Attempt cancellation of the timed-out job using known job_id & location
+        let cancel_status = cancel_bq_job_best_effort(
+            &client,
+            &base,
+            proj,
+            &job_id,
+            job_loc.as_deref(),
+            &token,
+        )
+        .await;
+        return Err(format!(
+            "BigQuery query job '{}' timed out while waiting for completion ({}).",
+            job_id, cancel_status
+        ));
     }
 
     let cols: Vec<ColumnDef> = results_body
@@ -567,12 +649,12 @@ pub async fn execute_query(
                         .iter()
                         .map(|v| v.as_ref().map_or(0, |s| s.len()))
                         .sum();
-                    total_bytes_buffered = total_bytes_buffered.saturating_add(row_bytes);
-                    rows.push(row_vals);
-                    if total_bytes_buffered >= MAX_RESULT_BYTES {
+                    if total_bytes_buffered.saturating_add(row_bytes) > MAX_RESULT_BYTES {
                         hit_byte_cap = true;
                         break;
                     }
+                    total_bytes_buffered = total_bytes_buffered.saturating_add(row_bytes);
+                    rows.push(row_vals);
                 }
             }
         }
@@ -614,9 +696,8 @@ pub async fn execute_query(
             .map_err(|e| format!("BigQuery page fetch failed: {}", e))?;
         let pst = pr.status();
         let pb: Value = pr.json().await.map_err(|e| e.to_string())?;
-        if !pst.is_success() {
-            return Err(extract_bq_error(pst, &pb));
-        }
+        // N05: Validate EVERY subsequent page for HTTP errors, `errors[]`, `errorResult`, and `jobComplete`
+        validate_bq_results_page(pst, &pb)?;
         page_body = pb;
     }
 
@@ -838,5 +919,84 @@ mod tests {
         assert_eq!(res.result_sets.len(), 1);
         assert_eq!(res.result_sets[0].rows[0][0].as_deref(), Some("42"));
         assert_eq!(res.data_scanned_bytes, Some(10485760));
+    }
+
+    #[tokio::test]
+    async fn n05_bigquery_rejects_page_two_error_and_cancels_on_timeout() {
+        // 1. Page 2 carries an error with HTTP 200 and no nextToken -> MUST error (not return partial rows)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for step in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = match step {
+                        0 => r#"{"jobReference":{"jobId":"job-p2","location":"US"}}"#,
+                        1 => r#"{"jobComplete":true,"totalRows":"2","pageToken":"tok2","schema":{"fields":[{"name":"x","type":"INTEGER"}]},"rows":[{"f":[{"v":"1"}]}]}"#,
+                        _ => r#"{"jobComplete":true,"errors":[{"message":"backend page 2 aborted"}]}"#,
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let mut profile = ConnectionProfile::default();
+        profile.id = "bq-n05".into();
+        profile.engine = EngineKind::Bigquery;
+        profile.auth_mode = AuthMode::AccessToken;
+        profile.host = format!("http://127.0.0.1:{}", port);
+        profile.access_token = "tok".into();
+        profile.project_id = "demo-proj".into();
+        profile.location = "US".into();
+
+        let err = execute_query(&profile, Some("analytics"), "SELECT 1", 100, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("backend page 2 aborted"), "Page 2 error must propagate: {}", err);
+
+        // 2. Timeout cancels job with location
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let cancel_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_seen_bg = cancel_seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener2.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/jobs/job-slow/cancel") && req.contains("location=EU") {
+                        cancel_seen_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                        r#"{"job":{"status":{"state":"DONE"}}}"#
+                    } else if req.starts_with("POST ") {
+                        r#"{"jobReference":{"jobId":"job-slow","location":"EU"}}"#
+                    } else {
+                        r#"{"jobComplete":false}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        profile.host = format!("http://127.0.0.1:{}", port2);
+        profile.location = "EU".into();
+        let terr = execute_query_with_poll_limits(&profile, Some("analytics"), "SELECT 1", 10, false, false, 2, 0)
+            .await
+            .unwrap_err();
+        assert!(terr.contains("timed out") && terr.contains("cancellation confirmed"), "Unexpected timeout msg: {}", terr);
+        assert!(cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "Cancel POST with location=EU must be sent");
     }
 }

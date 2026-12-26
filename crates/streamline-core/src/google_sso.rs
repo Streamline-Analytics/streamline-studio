@@ -278,7 +278,7 @@ pub fn interactive_google_sso_login(
         .to_string();
     let expires_in = body.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(3500);
     if let Some(rt) = body.get("refresh_token").and_then(|v| v.as_str()) {
-        store::store_secret(connection_id, "google_refresh_token", rt);
+        store::store_secret(connection_id, "google_refresh_token", rt)?;
     }
     if let Ok(mut map) = GOOGLE_TOKEN_CACHE.lock() {
         map.insert(
@@ -304,7 +304,7 @@ pub async fn get_google_sso_token(
             }
         }
     }
-    if let Some(refresh_token) = store::load_secret(connection_id, "google_refresh_token") {
+    if let Some(refresh_token) = store::try_load_secret(connection_id, "google_refresh_token")? {
         if !refresh_token.is_empty() && !client_id.trim().is_empty() {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))

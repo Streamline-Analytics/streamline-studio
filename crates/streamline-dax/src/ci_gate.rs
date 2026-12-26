@@ -98,7 +98,12 @@ pub fn evaluate_ci_gate(
         });
     }
     if let Some(ref diff) = vpax_diff {
-        if diff.summary.size_delta_pct > cfg.max_size_growth_pct {
+        if diff.summary.storage_metrics_incomplete {
+            lineage.warnings.push(
+                "VPAX memory growth gate skipped: before or after capture has incomplete storage DMV metrics."
+                    .to_string(),
+            );
+        } else if diff.summary.size_delta_pct > cfg.max_size_growth_pct {
             violations.push(CiGateViolation {
                 gate: "vpax_memory_growth".to_string(),
                 message: format!(

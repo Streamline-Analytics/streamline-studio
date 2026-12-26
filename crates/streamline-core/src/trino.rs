@@ -196,13 +196,29 @@ async fn run_statement(
     }
 
     if !completed {
-        // H15: Never silently return partial rows as success when polling deadline expires; cancel on coordinator!
-        if let Some(cancel_uri) = last_next_uri {
-            let _ = attach_auth(client.delete(&cancel_uri), profile).send().await;
-        }
+        // H15 & N03: Never silently return partial rows as success when polling deadline expires.
+        // Attempt coordinator DELETE cancellation and report exact confirmed/failed/unknown status!
+        let cancel_note = if let Some(cancel_uri) = last_next_uri {
+            match attach_auth(client.delete(&cancel_uri), profile).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    format!("cancellation confirmed by coordinator (HTTP {})", resp.status().as_u16())
+                }
+                Ok(resp) => {
+                    format!(
+                        "cancellation FAILED/rejected by coordinator (HTTP {}) — query may still be running",
+                        resp.status().as_u16()
+                    )
+                }
+                Err(e) => {
+                    format!("cancellation status UNKNOWN (DELETE failed: {})", e)
+                }
+            }
+        } else {
+            "cancellation status UNKNOWN (no nextUri available)".to_string()
+        };
         return Err(format!(
-            "Trino query timed out after 300 poll cycles before completing ({} partial row(s) discarded; query cancelled on coordinator).",
-            total
+            "Trino query timed out after 300 poll cycles before completing ({} partial row(s) discarded; {}).",
+            total, cancel_note
         ));
     }
 
@@ -518,5 +534,63 @@ mod tests {
             .unwrap();
         assert_eq!(res.result_sets[0].rows[0][0].as_deref(), Some("99"));
         assert_eq!(res.data_scanned_bytes, Some(512));
+    }
+
+    #[tokio::test]
+    async fn n03_trino_timeout_reports_rejected_cancellation_accurately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..305 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("DELETE ") {
+                    let body = r#"{"error":"forbidden"}"#;
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = format!(
+                        r#"{{"id":"q-timeout","nextUri":"http://127.0.0.1:{}/v1/statement/q-timeout/next","stats":{{"state":"RUNNING"}}}}"#,
+                        port
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                if req.starts_with("DELETE ") {
+                    break;
+                }
+            }
+        });
+
+        let mut profile = ConnectionProfile::default();
+        profile.id = "trino-n03".into();
+        profile.engine = EngineKind::Trino;
+        profile.auth_mode = AuthMode::None;
+        profile.host = format!("http://127.0.0.1:{}", port);
+        profile.port = port;
+        profile.catalog = "iceberg".into();
+        profile.database = "default".into();
+
+        let err = execute_query(&profile, Some("default"), "SELECT 1", 100, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "Expected timeout error: {}", err);
+        assert!(
+            err.contains("FAILED/rejected") && err.contains("403"),
+            "Rejected DELETE must report failed cancellation, not confirmed: {}",
+            err
+        );
     }
 }

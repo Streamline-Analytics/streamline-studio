@@ -290,6 +290,9 @@ pub struct VertiPaqRelationshipMetric {
     pub used_size_bytes: u64,
     pub missing_keys: u64,
     pub invalid_rows: u64,
+    /// M11: Explicit RI check state ("checked" | "skipped" | "failed" | "unchecked")
+    #[serde(default)]
+    pub ri_check_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +303,10 @@ pub struct VertiPaqDiagnostic {
     pub object: String,
     pub message: String,
     pub recommendation: String,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +321,15 @@ pub struct VertiPaqSummary {
     pub max_table_rows: u64,
     pub dmv_only: bool,
     pub collection_ms: u64,
+    /// M12: False when one or more storage DMVs failed or returned absent rowsets
+    #[serde(default = "default_true_flag")]
+    pub storage_metrics_complete: bool,
+    #[serde(default)]
+    pub ri_checked_count: usize,
+    #[serde(default)]
+    pub ri_skipped_count: usize,
+    #[serde(default)]
+    pub ri_failed_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +546,9 @@ pub struct VpaxDiffSummary {
     pub ri_violations_delta: i64,
     pub diagnostics_resolved: usize,
     pub diagnostics_added: usize,
+    /// M12: True when either before or after VertiPaq capture had incomplete storage DMV metrics
+    #[serde(default)]
+    pub storage_metrics_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -865,7 +884,7 @@ pub struct ExternalUpstreamEdge {
     pub target_schema: String,
     #[serde(default)]
     pub target_table: String,
-    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_calls_code"
+    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_maintains_table" | "code_calls_code"
     pub edge_type: String,
     #[serde(default)]
     pub label: String,
@@ -957,9 +976,27 @@ pub struct UnusedModelAudit {
     pub note: String,
 }
 
+/// Local routing information for an object retrieved from a SQL catalog.
+/// Synthetic references, imported diagrams and offline exports have no route.
+#[derive(Debug, Clone, Serialize)]
+pub struct SqlNodeOrigin {
+    pub connection_id: String,
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eLineageNode {
     pub id: String,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub sql_origin: Option<SqlNodeOrigin>,
+    /// Display-only database/lakehouse, also available on qualified references and offline exports.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sql_database: String,
+    /// This object is mentioned in code, DDL or model metadata but absent from the loaded catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sql_reference_only: bool,
     /// "source_system" | "upstream_code" | "sql_table" | "sql_view" | "upstream_model" |
     /// "pbi_table" | "dax_measure" | "report_page" | "report_visual"
     pub stage: String,
@@ -996,7 +1033,7 @@ pub struct E2eLineageNode {
 pub struct E2eLineageEdge {
     pub from_id: String,
     pub to_id: String,
-    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_calls_code" |
+    /// "source_to_code" | "code_writes_table" | "code_reads_table" | "code_maintains_table" | "code_calls_code" |
     /// "sql_lineage" | "sql_fk" | "partition_source" | "table_measure" | "measure_dep" |
     /// "page_uses" | "page_contains" | "visual_binding"
     pub edge_type: String,
@@ -1051,6 +1088,39 @@ pub struct AuthExpiredHint {
     pub message: String,
 }
 
+/// Coverage is measured across the whole trace before narrowing the diagram.
+/// Only node IDs present in the returned graph are included in `gaps`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FabricCoverage {
+    pub total_items: usize,
+    pub definitions_loaded: usize,
+    pub unlinked_items: usize,
+    pub unresolved_calls: usize,
+    pub copy_destinations: usize,
+    pub maintenance_only: usize,
+    pub no_consumer: usize,
+    pub gaps: std::collections::BTreeMap<String, FabricCoverageGap>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FabricCoverageGap {
+    DefinitionUnavailable,
+    NoStaticLinks,
+    MaintenanceOnly,
+    NoConsumer,
+}
+
+impl FabricCoverage {
+    pub fn summary(&self) -> String {
+        format!(
+            "Fabric · {}/{} definitions loaded · {} items without static links · {} unresolved calls · {} copy destinations ({} maintenance only, {} without a known consumer)",
+            self.definitions_loaded, self.total_items, self.unlinked_items, self.unresolved_calls,
+            self.copy_destinations, self.maintenance_only, self.no_consumer
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct E2eLineageGraph {
     pub title: String,
@@ -1065,6 +1135,8 @@ pub struct E2eLineageGraph {
     pub nodes: Vec<E2eLineageNode>,
     pub edges: Vec<E2eLineageEdge>,
     pub stage_counts: std::collections::HashMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_coverage: Option<FabricCoverage>,
     #[serde(default)]
     pub warnings: Vec<String>,
     pub mermaid: String,
@@ -1097,16 +1169,20 @@ pub struct MeasureEditSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
     pub expression: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub format_string: String,
-    #[serde(default)]
-    pub display_folder: String,
+    /// `None` preserves existing description untouched; `Some("")` explicitly clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `None` preserves existing formatString untouched; `Some("")` explicitly clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_string: Option<String>,
+    /// `None` preserves existing displayFolder untouched; `Some("")` explicitly clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_folder: Option<String>,
+    /// `None` preserves existing visibility untouched; `Some(bool)` sets/clears `isHidden`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_hidden: Option<bool>,
-    /// Optional optimistic-concurrency fingerprint from `MeasureEditPreview.base_revision`.
-    /// When provided, Apply rejects the edit if the underlying TMDL file or live measure changed since preview.
+    /// Required optimistic-concurrency fingerprint from `MeasureEditPreview.base_revision` on Apply.
+    /// Apply rejects missing or stale revisions if the underlying TMDL file or live measure changed since preview.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<String>,
 }

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import { shortcut } from "../utils/shortcuts";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Moon, Sun, Monitor, RotateCcw, Sparkles, SlidersHorizontal, X, ArrowUpCircle, RefreshCw } from "lucide-react";
 import { AiConfig, AiProviderKind, AppSettings, AppUpdateInfo, DEFAULT_SETTINGS, ThemeMode } from "../types";
@@ -60,12 +61,19 @@ export const SettingsModal: React.FC<Props> = ({
   const [aiStatus, setAiStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [testingAi, setTestingAi] = useState(false);
   const [savingAi, setSavingAi] = useState(false);
+  const requestedAiConfig = useRef(false);
+  const [aiReady, setAiReady] = useState(false);
 
   useEffect(() => {
+    if (tab !== "ai" || requestedAiConfig.current) return;
+    requestedAiConfig.current = true;
     invoke<AiConfig>("get_ai_config")
-      .then((c) => setAiCfg(c))
-      .catch(() => {});
-  }, []);
+      .then((c) => { setAiCfg(c); setAiReady(true); })
+      .catch((e) => {
+        requestedAiConfig.current = false;
+        setAiStatus({ ok: false, text: String(e) });
+      });
+  }, [tab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -119,7 +127,7 @@ export const SettingsModal: React.FC<Props> = ({
           <div>
             <h3 style={{ margin: 0 }}>Settings</h3>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-              Preferences &amp; Bring-Your-Own-AI configuration (⌘,)
+              Preferences &amp; Bring-Your-Own-AI configuration ({shortcut("⌘,")})
             </div>
           </div>
           <button className="btn btn-ghost" style={{ padding: "0 6px" }} onClick={onClose} title="Close">
@@ -267,7 +275,7 @@ export const SettingsModal: React.FC<Props> = ({
               <label className="settings-row settings-toggle-row">
                 <div>
                   <div className="settings-row-label">Enable Server Timings by Default</div>
-                  <div className="settings-row-desc">Capture FE / SE / xmSQL timings automatically on DAX Execute (⌘↵ / F5)</div>
+                  <div className="settings-row-desc">Capture FE / SE / xmSQL timings automatically on DAX Execute ({shortcut("⌘↵ / F5")})</div>
                 </div>
                 <input
                   type="checkbox"
@@ -484,14 +492,14 @@ export const SettingsModal: React.FC<Props> = ({
             </div>
 
             <div className="modal-footer">
-              <button className="btn" onClick={() => void handleTestAi()} disabled={testingAi}>
+              <button className="btn" onClick={() => void handleTestAi()} disabled={!aiReady || testingAi}>
                 {testingAi ? "Testing..." : "Test AI Connection"}
               </button>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="btn btn-ghost" onClick={onClose}>
                   Close
                 </button>
-                <button className="btn btn-primary" onClick={() => void handleSaveAi()} disabled={savingAi}>
+                <button className="btn btn-primary" onClick={() => void handleSaveAi()} disabled={!aiReady || savingAi}>
                   {savingAi ? "Saving..." : "Save AI Settings"}
                 </button>
               </div>

@@ -1,7 +1,8 @@
 //! Streamline CLI, MCP Server, and VS Code JSON-RPC sidecar binary.
-//! Shares `streamline-core` (all 12 native SQL engines, OS Keychain SSO, zero ODBC/pyodbc).
+//! Shares `streamline-core` across 12 SQL engines and Power BI semantic models.
 
 mod dax_cmd;
+mod fabric_targets;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
@@ -16,9 +17,13 @@ use streamline_core::{ai, dispatcher, io_transfer, power_tools, store};
 #[command(
     name = "streamline",
     version,
-    about = "Streamline Studio CLI, MCP Server, and VS Code RPC engine (12 native SQL engines, zero ODBC)"
+    about = "Streamline Studio CLI, MCP server and editor tools for SQL, DAX and data lineage across 13 engines"
 )]
 struct Cli {
+    /// Use the matching, already signed-in Azure CLI account for saved Microsoft
+    /// connections. No Studio Keychain access, browser sign-in or profile changes.
+    #[arg(long, global = true)]
+    headless_azure: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -65,6 +70,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inventory a Fabric or Power BI workspace, including items without a semantic model
+    FabricItems {
+        #[arg(long)]
+        conn: String,
+        /// Lakehouse name when resolving a Fabric SQL endpoint without a workspace ID
+        #[arg(long)]
+        db: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List columns and primary keys for a table or view
     Columns {
         #[arg(long)]
@@ -78,7 +93,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Retrieve CREATE DDL for a table, view, procedure, or function
+    /// Retrieve SQL DDL or preview a Fabric COPY_JOB, PIPELINE or NOTEBOOK
     Ddl {
         #[arg(long)]
         conn: String,
@@ -90,6 +105,9 @@ enum Commands {
         name: String,
         #[arg(long, default_value = "VIEW")]
         kind: String,
+        /// Fabric item ID from fabric-items for duplicate display names
+        #[arg(long)]
+        item_id: Option<String>,
     },
     /// Run a zero-scan Estimated Execution Plan (or Actual Plan with --actual)
     Explain {
@@ -193,6 +211,9 @@ enum Commands {
         /// Expose deploy_view tool (strictly restricted to CREATE [OR ALTER|OR REPLACE] VIEW)
         #[arg(long)]
         allow_view_deploy: bool,
+        /// Expose a separate execute_write tool for DDL/DML writes (keeps execute_query strictly read-only so clients can gate execute_write behind interactive approval)
+        #[arg(long)]
+        allow_write_tool: bool,
     },
     /// Check GitHub Releases for a newer Streamline Studio version (and optionally download & open the installer)
     Update {
@@ -207,27 +228,39 @@ enum Commands {
 }
 
 fn find_connection(conn_ref: &str) -> Result<ConnectionProfile, String> {
-    let conns = store::load_connections();
+    let conns = store::try_load_connection_metadata()?;
     let needle = conn_ref.trim();
     if needle.is_empty() {
-        return Err("Connection name or ID is required.".to_string());
+        return Err("Connection name or ID is required.".into());
     }
-    conns
-        .iter()
-        .find(|c| c.id.eq_ignore_ascii_case(needle) || c.name.eq_ignore_ascii_case(needle))
-        .or_else(|| {
-            let low = needle.to_ascii_lowercase();
-            conns.iter().find(|c| c.name.to_ascii_lowercase().contains(&low))
-        })
-        .cloned()
-        .ok_or_else(|| {
-            let names: Vec<String> = conns.iter().map(|c| format!("'{}'", c.name)).collect();
-            format!(
-                "Connection '{}' not found. Available: [{}]",
-                conn_ref,
-                names.join(", ")
-            )
-        })
+    let selected = if let Some(p) = conns.iter().find(|c| c.id.eq_ignore_ascii_case(needle)) {
+        p
+    } else {
+        let low = needle.to_ascii_lowercase();
+        let exact = conns.iter().any(|c| c.name.eq_ignore_ascii_case(needle));
+        let mut matches = conns.iter().filter(|c| {
+            if exact { c.name.eq_ignore_ascii_case(needle) } else { c.name.to_ascii_lowercase().contains(&low) }
+        });
+        let selected = matches.next().ok_or_else(|| format!("Connection '{needle}' not found."))?;
+        if matches.next().is_some() {
+            return Err(format!("Ambiguous connection '{needle}'. Select the saved connection by ID."));
+        }
+        selected
+    };
+    store::try_load_connection_by_id(&selected.id)
+}
+
+async fn fabric_items(
+    connection: &str,
+    database: Option<&str>,
+) -> Result<Vec<streamline_core::fabric::WorkspaceObject>, String> {
+    let profile = find_connection(connection)?;
+    use streamline_core::models::EngineKind;
+    if !matches!(profile.engine, EngineKind::PowerBi | EngineKind::Fabric) {
+        return Err("Choose a saved Power BI or Fabric connection.".into());
+    }
+    let databases: Vec<_> = database.into_iter().map(str::to_owned).collect();
+    dispatcher::list_fabric_workspace_items(&profile, &databases).await
 }
 
 fn read_sql_input(sql: Option<String>, file: Option<PathBuf>) -> Result<String, String> {
@@ -400,8 +433,8 @@ fn format_grid_table(grid: &ResultSetGrid) -> String {
     out
 }
 
-fn scrubbed_connections_json() -> Value {
-    let conns = store::load_connections();
+fn scrubbed_connections_json() -> Result<Value, String> {
+    let conns = store::try_load_connection_metadata()?;
     let list: Vec<Value> = conns
         .into_iter()
         .map(|c| {
@@ -418,10 +451,10 @@ fn scrubbed_connections_json() -> Value {
             })
         })
         .collect();
-    Value::Array(list)
+    Ok(Value::Array(list))
 }
 
-fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
+fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool, allow_write_tool: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "list_connections",
@@ -452,6 +485,18 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
             }
         }),
         json!({
+            "name": "list_fabric_workspace_items",
+            "description": "List all visible Fabric workspace items. Use lineage_id to focus dax_e2e_lineage, or item_id to preview a notebook, pipeline or Copy Job.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string" },
+                    "database": { "type": "string", "description": "Optional Lakehouse for Fabric SQL endpoints" }
+                },
+                "required": ["connection"]
+            }
+        }),
+        json!({
             "name": "list_columns",
             "description": "List columns, data types, nullability, and primary keys for a table or view.",
             "inputSchema": {
@@ -467,7 +512,7 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
         }),
         json!({
             "name": "script_object",
-            "description": "Return the CREATE SQL definition for a view, table, procedure, or function.",
+            "description": "Return SQL DDL or a Fabric COPY_JOB, NOTEBOOK or PIPELINE definition. Use an empty database for a workspace without models.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -475,7 +520,8 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
                     "database": { "type": "string" },
                     "schema": { "type": "string", "default": "dbo" },
                     "name": { "type": "string" },
-                    "kind": { "type": "string", "default": "VIEW" }
+                    "kind": { "type": "string", "default": "VIEW" },
+                    "item_id": { "type": "string", "description": "Fabric item ID, required for duplicate display names" }
                 },
                 "required": ["connection", "database", "name"]
             }
@@ -547,7 +593,7 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
                 "properties": {
                     "connection": { "type": "string" },
                     "database": { "type": "string" },
-                    "max_objects": { "type": "integer", "default": 30 },
+                    "max_objects": { "type": "integer", "minimum": 0, "default": 30, "description": "SQL tables and views to include, 0 for all" },
                     "focus_object": { "type": "string", "description": "Optional schema.table or view name to trace upstream/downstream lineage and FK neighbors" },
                     "schema_filter": { "type": "string", "description": "Optional schema name to scope the diagram" }
                 },
@@ -572,6 +618,23 @@ fn mcp_tools_schema(allow_write: bool, allow_view_deploy: bool) -> Value {
         }));
     }
 
+    if allow_write_tool || allow_write {
+        tools.push(json!({
+            "name": "execute_write",
+            "description": "Execute a write/DDL SQL statement (DROP, DELETE, ALTER, CREATE TABLE, INSERT, UPDATE, MSCK REPAIR TABLE) against a saved connection. Intended to be gated behind explicit human approval; keep read-only queries on execute_query and views on deploy_view.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string", "description": "Saved connection name or ID" },
+                    "database": { "type": "string", "description": "Optional database override" },
+                    "sql": { "type": "string", "description": "Write or DDL SQL statement to execute" },
+                    "reason": { "type": "string", "description": "Short human-readable reason shown in the approval prompt" }
+                },
+                "required": ["connection", "sql", "reason"]
+            }
+        }));
+    }
+
     tools.extend(dax_cmd::dax_mcp_tools_schema(allow_write));
 
     Value::Array(tools)
@@ -582,11 +645,12 @@ async fn handle_mcp_tool(
     args: &Value,
     allow_write: bool,
     allow_view_deploy: bool,
+    allow_write_tool: bool,
 ) -> Result<String, String> {
     let get_str = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match name {
         "list_connections" => {
-            serde_json::to_string_pretty(&scrubbed_connections_json()).map_err(|e| e.to_string())
+            serde_json::to_string_pretty(&scrubbed_connections_json()?).map_err(|e| e.to_string())
         }
         "list_databases" => {
             let p = find_connection(&get_str("connection"))?;
@@ -597,6 +661,10 @@ async fn handle_mcp_tool(
             let p = find_connection(&get_str("connection"))?;
             let objs = dispatcher::list_objects(&p, &get_str("database")).await?;
             serde_json::to_string_pretty(&objs).map_err(|e| e.to_string())
+        }
+        "list_fabric_workspace_items" => {
+            let items = fabric_items(&get_str("connection"), args.get("database").and_then(Value::as_str)).await?;
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())
         }
         "list_columns" => {
             let p = find_connection(&get_str("connection"))?;
@@ -617,7 +685,9 @@ async fn handle_mcp_tool(
                 let k = get_str("kind");
                 if k.is_empty() { "VIEW".to_string() } else { k }
             };
-            dispatcher::script_object(&p, &get_str("database"), &schema, &get_str("name"), &kind).await
+            dispatcher::script_object_by_id(
+                &p, &get_str("database"), &schema, &get_str("name"), &kind, args.get("item_id").and_then(Value::as_str),
+            ).await
         }
         "explain_query" => {
             let p = find_connection(&get_str("connection"))?;
@@ -664,6 +734,26 @@ async fn handle_mcp_tool(
             let res = dispatcher::execute_query(&p, db, &sql, 100, false, false).await?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
+        "execute_write" => {
+            if !allow_write_tool && !allow_write {
+                return Err("execute_write is disabled. Start with `streamline mcp --allow-write-tool`.".to_string());
+            }
+            let p = find_connection(&get_str("connection"))?;
+            if p.engine == streamline_core::models::EngineKind::PowerBi {
+                return Err("execute_write does not support Power BI DAX connections.".to_string());
+            }
+            let db = args.get("database").and_then(|v| v.as_str());
+            let sql = get_str("sql");
+            if sql.trim().is_empty() {
+                return Err("execute_write requires a non-empty `sql` statement.".to_string());
+            }
+            let reason = get_str("reason");
+            if reason.trim().is_empty() {
+                return Err("execute_write requires a non-empty `reason` for the approval prompt.".to_string());
+            }
+            let res = dispatcher::execute_query(&p, db, &sql, 100, false, false).await?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
         "list_activity" => {
             let p = find_connection(&get_str("connection"))?;
             let db = args.get("database").and_then(|v| v.as_str());
@@ -700,7 +790,11 @@ async fn handle_mcp_tool(
     }
 }
 
-async fn run_mcp_server(allow_write: bool, allow_view_deploy: bool) -> Result<(), String> {
+async fn run_mcp_server(
+    allow_write: bool,
+    allow_view_deploy: bool,
+    allow_write_tool: bool,
+) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -754,12 +848,12 @@ async fn run_mcp_server(allow_write: bool, allow_view_deploy: bool) -> Result<()
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": mcp_tools_schema(allow_write, allow_view_deploy) }
+                "result": { "tools": mcp_tools_schema(allow_write, allow_view_deploy, allow_write_tool) }
             }),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match handle_mcp_tool(tool_name, &tool_args, allow_write, allow_view_deploy).await {
+                match handle_mcp_tool(tool_name, &tool_args, allow_write, allow_view_deploy, allow_write_tool).await {
                     Ok(text) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -791,52 +885,20 @@ async fn run_mcp_server(allow_write: bool, allow_view_deploy: bool) -> Result<()
     Ok(())
 }
 
-fn scrub_profile_secrets(mut p: ConnectionProfile) -> ConnectionProfile {
-    p.password.clear();
-    p.access_token.clear();
-    p.service_account_json.clear();
-    p.google_client_secret.clear();
-    p.ssh_password.clear();
-    p.ssh_passphrase.clear();
-    p
-}
-
 /// Resolve an authoritative saved ConnectionProfile by ID for runtime RPC calls.
 /// Never copies Keychain secrets onto a caller-altered host/port/endpoint.
 fn resolve_authoritative_profile(p: ConnectionProfile) -> Result<ConnectionProfile, String> {
     if p.id.trim().is_empty() {
+        if streamline_core::headless_azure::enabled() {
+            return Err("Headless Azure RPC requires a saved connection.".into());
+        }
         // Unsaved profile (e.g. test_connection before saving): no stored Keychain secrets are attached.
         return Ok(p);
     }
-    store::load_connections()
-        .into_iter()
-        .find(|c| c.id == p.id)
-        .ok_or_else(|| format!("Saved connection '{}' not found.", p.id))
-}
-
-/// For `save_connection`, only re-hydrate existing Keychain secrets when target endpoint identity
-/// is unchanged and `clear_secrets` is false — preventing credential redirection on host edit.
-fn hydrate_profile_for_save(mut p: ConnectionProfile, clear_secrets: bool) -> ConnectionProfile {
-    if !clear_secrets && !p.id.trim().is_empty() {
-        if let Some(saved) = store::load_connections().into_iter().find(|c| c.id == p.id) {
-            let same_target = saved.engine == p.engine
-                && saved.host.eq_ignore_ascii_case(&p.host)
-                && saved.port == p.port
-                && saved.account.eq_ignore_ascii_case(&p.account)
-                && saved.http_path == p.http_path
-                && saved.ssh_host.eq_ignore_ascii_case(&p.ssh_host)
-                && saved.ssh_port == p.ssh_port;
-            if same_target {
-                if p.password.is_empty() { p.password = saved.password; }
-                if p.access_token.is_empty() { p.access_token = saved.access_token; }
-                if p.service_account_json.is_empty() { p.service_account_json = saved.service_account_json; }
-                if p.google_client_secret.is_empty() { p.google_client_secret = saved.google_client_secret; }
-                if p.ssh_password.is_empty() { p.ssh_password = saved.ssh_password; }
-                if p.ssh_passphrase.is_empty() { p.ssh_passphrase = saved.ssh_passphrase; }
-            }
-        }
+    if p.id.contains(":model:") {
+        return fabric_targets::resolve(&p.id);
     }
-    p
+    store::try_load_connection_by_id(&p.id)
 }
 
 fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
@@ -847,13 +909,18 @@ fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
 }
 
 async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
+    if streamline_core::headless_azure::enabled() && !matches!(method,
+        "ping" | "get_connections" | "test_connection" | "list_databases" | "list_objects"
+        | "list_fabric_workspace_items" | "list_explorer_workspace_items" | "list_fabric_workspace_choices"
+        | "list_columns" | "script_object" | "er_lineage"
+        | "dax_e2e_lineage" | "dax_e2e_lineage_stop" | "dax_list_semantic_models")
+    {
+        return Err("Headless Azure RPC is limited to metadata and lineage.".into());
+    }
     match method {
         "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
         "get_connections" => {
-            let scrubbed: Vec<ConnectionProfile> = store::load_connections()
-                .into_iter()
-                .map(scrub_profile_secrets)
-                .collect();
+            let scrubbed = store::try_load_connection_metadata()?;
             serde_json::to_value(scrubbed).map_err(|e| e.to_string())
         }
         "save_connection" => {
@@ -864,17 +931,16 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .get("clearSecrets")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let p = hydrate_profile_for_save(raw_p, clear_secrets);
-            let conns = store::upsert_connection_with_options(p, clear_secrets)?;
+            let conns = store::upsert_connection_with_options(raw_p, clear_secrets)?;
             let scrubbed: Vec<ConnectionProfile> =
-                conns.into_iter().map(scrub_profile_secrets).collect();
+                conns.into_iter().map(store::scrub_profile).collect();
             serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
         }
         "delete_connection" => {
             let id = params.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
             let conns = store::remove_connection(id)?;
             let scrubbed: Vec<ConnectionProfile> =
-                conns.into_iter().map(scrub_profile_secrets).collect();
+                conns.into_iter().map(store::scrub_profile).collect();
             serde_json::to_value(&scrubbed).map_err(|e| e.to_string())
         }
         "test_connection" => {
@@ -890,7 +956,12 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let db = params.get("database").and_then(|v| v.as_str()).unwrap_or("");
             serde_json::to_value(dispatcher::list_objects(&p, db).await?).map_err(|e| e.to_string())
         }
-        "list_fabric_workspace_items" => {
+        "list_fabric_workspace_choices" => {
+            let p = hydrate_rpc_profile(params)?;
+            serde_json::to_value(streamline_core::fabric::workspace_choices(&p).await?)
+                .map_err(|e| e.to_string())
+        }
+        "list_fabric_workspace_items" | "list_explorer_workspace_items" => {
             let p = hydrate_rpc_profile(params)?;
             let dbs: Vec<String> = params
                 .get("databases")
@@ -901,8 +972,14 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                         .collect()
                 })
                 .unwrap_or_default();
-            serde_json::to_value(dispatcher::list_fabric_workspace_items(&p, &dbs).await)
-                .map_err(|e| e.to_string())
+            if method == "list_explorer_workspace_items" {
+                let connect = params.get("connectFabric").and_then(Value::as_bool).unwrap_or(false);
+                let inventory = streamline_core::fabric::explorer_workspace_items(&p, &dbs, connect).await?;
+                fabric_targets::remember(&p, &inventory);
+                serde_json::to_value(inventory)
+            } else {
+                serde_json::to_value(dispatcher::list_fabric_workspace_items(&p, &dbs).await?)
+            }.map_err(|e| e.to_string())
         }
         "list_columns" => {
             let p = hydrate_rpc_profile(params)?;
@@ -919,7 +996,8 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let kind = params.get("kind").and_then(|v| v.as_str()).unwrap_or("VIEW");
             Ok(Value::String(
-                dispatcher::script_object(&p, db, schema, name, kind).await?,
+                dispatcher::script_object_by_id(&p, db, schema, name, kind,
+                    params.get("itemId").and_then(Value::as_str)).await?,
             ))
         }
         "execute_query" => {
@@ -967,7 +1045,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             Ok(json!(count))
         }
         "get_ai_config" => {
-            let cfg = ai::load_config();
+            let cfg = ai::load_config()?;
             let has_api_key = !cfg.api_key.trim().is_empty();
             Ok(json!({
                 "provider": cfg.provider,
@@ -989,7 +1067,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if cfg.api_key.trim().is_empty() && keep_existing {
-                cfg.api_key = ai::load_config().api_key;
+                cfg.api_key = ai::load_config()?.api_key;
             }
             ai::save_config(&cfg)?;
             Ok(json!({
@@ -1001,7 +1079,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             let req: ai::AiSqlRequest =
                 serde_json::from_value(params.get("req").cloned().ok_or("missing req")?)
                     .map_err(|e| e.to_string())?;
-            let cfg = ai::load_config();
+            let cfg = ai::load_config()?;
             serde_json::to_value(ai::generate_sql(&cfg, &req).await?).map_err(|e| e.to_string())
         }
         "profile_table" => {
@@ -1044,22 +1122,32 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "get_explorer_order" => {
-            serde_json::to_value(store::load_explorer_order()).map_err(|e| e.to_string())
+            serde_json::to_value(store::try_load_explorer_order()?).map_err(|e| e.to_string())
         }
         "save_explorer_order" => {
             let order: streamline_core::models::ExplorerOrder = serde_json::from_value(
                 params.get("order").cloned().ok_or("missing order")?,
             )
             .map_err(|e| e.to_string())?;
-            store::save_explorer_order(&order)?;
-            Ok(json!({ "ok": true }))
+            let saved = store::save_explorer_order(&order)?;
+            Ok(json!({ "ok": true, "order": saved }))
+        }
+        "move_connection_with_order" => {
+            let conn_id = params.get("connId").and_then(|v| v.as_str()).ok_or("missing connId")?;
+            let target_group = params.get("targetGroup").and_then(|v| v.as_str()).unwrap_or("");
+            let before_conn_id = params.get("beforeConnId").and_then(|v| v.as_str());
+            let (conns, order) =
+                store::move_connection_with_order(conn_id, target_group, before_conn_id)?;
+            let scrubbed: Vec<ConnectionProfile> =
+                conns.into_iter().map(store::scrub_profile).collect();
+            Ok(json!({ "connections": scrubbed, "order": order }))
         }
         "rename_connection_group" => {
             let old_group = params.get("oldGroup").and_then(|v| v.as_str()).unwrap_or("");
             let new_group = params.get("newGroup").and_then(|v| v.as_str()).unwrap_or("");
             let (conns, order) = store::rename_connection_group(old_group, new_group)?;
             let scrubbed: Vec<ConnectionProfile> =
-                conns.into_iter().map(scrub_profile_secrets).collect();
+                conns.into_iter().map(store::scrub_profile).collect();
             Ok(json!({ "connections": scrubbed, "order": order }))
         }
         "reauthenticate_connection" => {
@@ -1124,8 +1212,10 @@ async fn run_rpc_server() -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let mut requests = tokio::task::JoinSet::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
+        while requests.try_join_next().is_some() {}
         let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -1154,7 +1244,7 @@ async fn run_rpc_server() -> Result<(), String> {
 
         // Spawn each JSON-RPC request concurrently so long-running traces (dax_all_queries)
         // never block queries, IntelliSense, or cancellation (`dax_all_queries_stop`).
-        tokio::spawn(async move {
+        requests.spawn(async move {
             let resp = match handle_rpc_method(&method, &params).await {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
@@ -1165,22 +1255,32 @@ async fn run_rpc_server() -> Result<(), String> {
             let _ = out.flush().await;
         });
     }
+    // A pipe closes stdin immediately after the last request. Finish pending
+    // metadata responses before dropping the runtime in unattended mode.
+    // Regular editor sessions can have open-ended capture tasks on disconnect.
+    if streamline_core::headless_azure::enabled() {
+        while requests.join_next().await.is_some() {}
+    }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if cli.headless_azure {
+        streamline_core::headless_azure::enable();
+    }
     let res: Result<(), String> = match cli.command {
         Commands::ListConnections { json: as_json } => {
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&scrubbed_connections_json()).unwrap());
+                scrubbed_connections_json().map(|list| println!("{}", serde_json::to_string_pretty(&list).unwrap()))
             } else {
-                for c in store::load_connections() {
-                    println!("[{}] {} (db: {}, id: {})", c.engine.as_str().to_uppercase(), c.name, c.database, c.id);
-                }
+                store::try_load_connection_metadata().map(|connections| {
+                    for c in connections {
+                        println!("[{}] {} (db: {}, id: {})", c.engine.as_str().to_uppercase(), c.name, c.database, c.id);
+                    }
+                })
             }
-            Ok(())
         }
         Commands::Test { conn } => find_connection(&conn).and_then(|p| {
             futures_block_free(dispatcher::test_connection(&p))
@@ -1217,6 +1317,17 @@ async fn main() {
             },
             Err(e) => Err(e),
         },
+        Commands::FabricItems { conn, db, json: as_json } => {
+            fabric_items(&conn, db.as_deref()).await.map(|items| {
+                if as_json {
+                    println!("{}", json!(items));
+                } else {
+                    for item in items {
+                        println!("{}\t{}\t{}", item.item_type, item.name, item.item_id);
+                    }
+                }
+            })
+        }
         Commands::Columns { conn, db, schema, table, json: as_json } => match find_connection(&conn) {
             Ok(p) => match dispatcher::list_columns(&p, &db, &schema, &table).await {
                 Ok(cols) => {
@@ -1239,8 +1350,8 @@ async fn main() {
             },
             Err(e) => Err(e),
         },
-        Commands::Ddl { conn, db, schema, name, kind } => match find_connection(&conn) {
-            Ok(p) => match dispatcher::script_object(&p, &db, &schema, &name, &kind).await {
+        Commands::Ddl { conn, db, schema, name, kind, item_id } => match find_connection(&conn) {
+            Ok(p) => match dispatcher::script_object_by_id(&p, &db, &schema, &name, &kind, item_id.as_deref()).await {
                 Ok(ddl) => {
                     println!("{}", ddl);
                     Ok(())
@@ -1422,8 +1533,8 @@ async fn main() {
             }
             Ok(())
         })(),
-        Commands::Mcp { allow_write, allow_view_deploy } => {
-            run_mcp_server(allow_write, allow_view_deploy).await
+        Commands::Mcp { allow_write, allow_view_deploy, allow_write_tool } => {
+            run_mcp_server(allow_write, allow_view_deploy, allow_write_tool).await
         }
         Commands::Update { download, json: as_json } => {
             match streamline_core::updater::check_for_update(env!("CARGO_PKG_VERSION")).await {
@@ -1517,13 +1628,22 @@ mod tests {
     }
 
     #[test]
-    fn mcp_schema_includes_deploy_view_only_when_enabled() {
-        let ro = mcp_tools_schema(false, false);
+    fn mcp_schema_includes_deploy_view_and_execute_write_only_when_enabled() {
+        let ro = mcp_tools_schema(false, false, false);
         let arr_ro = ro.as_array().unwrap();
         assert!(!arr_ro.iter().any(|t| t["name"] == "deploy_view"));
+        assert!(!arr_ro.iter().any(|t| t["name"] == "execute_write"));
 
-        let vd = mcp_tools_schema(false, true);
+        let vd = mcp_tools_schema(false, true, false);
         let arr_vd = vd.as_array().unwrap();
         assert!(arr_vd.iter().any(|t| t["name"] == "deploy_view"));
+        assert!(!arr_vd.iter().any(|t| t["name"] == "execute_write"));
+
+        let wt = mcp_tools_schema(false, true, true);
+        let arr_wt = wt.as_array().unwrap();
+        assert!(arr_wt.iter().any(|t| t["name"] == "deploy_view"));
+        assert!(arr_wt.iter().any(|t| t["name"] == "execute_write"));
+        let eq = arr_wt.iter().find(|t| t["name"] == "execute_query").unwrap();
+        assert!(eq["description"].as_str().unwrap().contains("read-only"));
     }
 }

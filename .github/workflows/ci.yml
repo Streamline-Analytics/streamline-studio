@@ -37,11 +37,11 @@ jobs:
         run: npm ci
 
       - name: TypeScript typecheck & Vite production bundle
-        run: npm run build
+        run: npm test && npm run build
 
-      - name: Build VS Code extension TypeScript
+      - name: Build VS Code extension and test shared explorer and lineage code
         working-directory: vscode-extension
-        run: npm install && npm run build
+        run: npm ci && npm test
 
       - name: Run Rust workspace unit & mock-HTTP tests (all 13 engines + CLI/MCP)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked

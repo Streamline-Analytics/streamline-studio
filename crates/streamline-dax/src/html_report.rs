@@ -666,7 +666,38 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     });
     let model_name = escape_html(&graph.model_name);
     let generated = escape_html(&chrono::Utc::now().to_rfc3339());
-    let json_blob = safe_json_for_html_script(graph);
+    let lane_script = include_str!("../../../vscode-extension/src/lineageLanes.js")
+        .replace("export function ", "function ");
+    // A portable report never needs a local connection ID or sign-in action.
+    let json_blob = if graph.nodes.iter().any(|n| n.sql_origin.is_some())
+        || !graph.auth_expired_connections.is_empty()
+    {
+        let mut portable = serde_json::to_value(graph).unwrap_or_default();
+        if let Some(fields) = portable.as_object_mut() {
+            fields.remove("auth_expired_connections");
+        }
+        if let Some(nodes) = portable["nodes"].as_array_mut() {
+            for node in nodes {
+                if let Some(fields) = node.as_object_mut() {
+                    fields.remove("sql_origin");
+                }
+            }
+        }
+        safe_json_for_html_script(&portable)
+    } else {
+        safe_json_for_html_script(graph)
+    };
+    let coverage_html = graph.fabric_coverage.as_ref().map(|coverage| {
+        format!("<p class=\"meta\">{} · Counts cover the full trace.</p>", escape_html(&coverage.summary()))
+    }).unwrap_or_default();
+    let warnings_html = if graph.warnings.is_empty() {
+        String::new()
+    } else {
+        let items: String = graph.warnings.iter()
+            .map(|warning| format!("<li>{}</li>", escape_html(warning)))
+            .collect();
+        format!("<details><summary>Trace warnings ({})</summary><ul>{items}</ul></details>", graph.warnings.len())
+    };
 
     let unused_m = graph
         .unused_audit
@@ -751,6 +782,8 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     <div class="brand">STREAMLINE STUDIO &middot; OFFLINE INTERACTIVE LINEAGE &amp; AUDIT PACK</div>
     <h1>{title}</h1>
     <div class="meta">Model: <strong>{model_name}</strong> &bull; Generated: {generated}</div>
+    {coverage_html}
+    {warnings_html}
   </div>
   <div class="kpis">
     <div class="kpi"><b>{total_nodes}</b><span>Total Objects</span></div>
@@ -780,7 +813,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
   const data = JSON.parse(document.getElementById('lineage-data').textContent || '{{}}');
   const STAGES = [
     ['source_system', 'Source Systems'],
-    ['upstream_code', 'Notebooks / Pipelines / Procs'],
+    ['upstream_code', 'Copy Jobs / Pipelines / Notebooks / Procs'],
     ['sql_table', 'Tables & Lakehouses'],
     ['sql_view', 'SQL Views'],
     ['upstream_model', 'Models / Dataflows / Sheets'],
@@ -794,7 +827,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
   const nodeById = new Map(nodes.map(n => [n.id, n]));
   const adjOut = new Map(), adjIn = new Map(), directVisSrc = new Map(), visParentPage = new Map();
   edges.forEach(e => {{
-    if (e.edge_type === 'sql_fk') return;
+    if (e.edge_type === 'sql_fk' || e.edge_type === 'code_maintains_table' || e.edge_type === 'sql_inferred') return;
     if (!adjOut.has(e.from_id)) adjOut.set(e.from_id, []);
     if (!adjIn.has(e.to_id)) adjIn.set(e.to_id, []);
     adjOut.get(e.from_id).push(e.to_id);
@@ -890,113 +923,30 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     return d;
   }}
 
+  function appendPages(container, rows, append, step) {{
+    let offset = 0;
+    function next() {{
+      rows.slice(offset, offset + step).forEach(append);
+      offset += step;
+      if (offset < rows.length) {{
+        const more = el('button', '', 'Show more (' + offset + ' of ' + rows.length + ')');
+        more.onclick = () => {{ more.remove(); next(); }};
+        container.appendChild(more);
+      }}
+    }}
+    next();
+  }}
+
+  {lane_script}
+  const ingestionLanes = lineageLanes(nodes, edges);
   function buildOrderedStageLanes(filteredNodes) {{
+    const visible = new Set(filteredNodes.map(n => n.id));
     const lanes = [];
     const srcNodes = filteredNodes.filter(n => n.stage === 'source_system');
     if (srcNodes.length) lanes.push(['source_system', 'Source Systems', srcNodes]);
-    const medNodes = filteredNodes.filter(n => n.stage === 'upstream_code' || n.stage === 'sql_table');
-    if (medNodes.length) {{
-      const medIds = new Set(medNodes.map(n => n.id));
-      const medPreds = new Map(), medSuccs = new Map(), medHasOut = new Set(), pairSet = new Set();
-      edges.forEach(e => {{
-        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) return;
-        if (e.edge_type === 'sql_fk' || e.edge_type === 'visual_binding') return;
-        pairSet.add(e.from_id + '->' + e.to_id);
-      }});
-      edges.forEach(e => {{
-        if (!medIds.has(e.from_id) || !medIds.has(e.to_id) || e.from_id === e.to_id) return;
-        if (e.edge_type === 'sql_fk' || e.edge_type === 'visual_binding') return;
-        if (pairSet.has(e.to_id + '->' + e.from_id)) return;
-        if (!medPreds.has(e.to_id)) medPreds.set(e.to_id, []);
-        medPreds.get(e.to_id).push(e.from_id);
-        if (!medSuccs.has(e.from_id)) medSuccs.set(e.from_id, []);
-        medSuccs.get(e.from_id).push(e.to_id);
-        medHasOut.add(e.from_id);
-      }});
-      const hop = new Map();
-      medNodes.forEach(n => hop.set(n.id, 0));
-      const maxP = Math.min(medNodes.length, 14);
-      for (let p = 0; p < maxP; p++) {{
-        let ch = false;
-        medNodes.forEach(n => {{
-          const ps = medPreds.get(n.id) || [];
-          let best = hop.get(n.id) || 0;
-          ps.forEach(pid => {{ const pr = hop.get(pid) || 0; if (pr + 1 > best) best = Math.min(13, pr + 1); }});
-          if (best !== (hop.get(n.id) || 0)) {{ hop.set(n.id, best); ch = true; }}
-        }});
-        if (!ch) break;
-      }}
-      let maxTblHop = 0, maxCodeHop = -1;
-      medNodes.forEach(n => {{ if (n.stage === 'sql_table') maxTblHop = Math.max(maxTblHop, hop.get(n.id) || 0); else if (n.stage === 'upstream_code') maxCodeHop = Math.max(maxCodeHop, hop.get(n.id) || 0); }});
-      const termTblHop = Math.max(maxTblHop, maxCodeHop + 1);
-      medNodes.forEach(n => {{
-        if (n.stage === 'sql_table' && !medHasOut.has(n.id)) hop.set(n.id, termTblHop);
-        else if (n.stage === 'upstream_code' && !medHasOut.has(n.id)) hop.set(n.id, Math.max(hop.get(n.id) || 0, termTblHop - 1));
-      }});
-      for (let p = 0; p < maxP; p++) {{
-        let ch = false;
-        medNodes.forEach(n => {{
-          const ss = medSuccs.get(n.id) || [];
-          if (!ss.length) return;
-          let minS = Infinity;
-          ss.forEach(sid => {{ const sr = hop.get(sid) || 0; if (sr < minS) minS = sr; }});
-          const tgt = minS - 1;
-          if (tgt > (hop.get(n.id) || 0) && Number.isFinite(tgt)) {{ hop.set(n.id, tgt); ch = true; }}
-        }});
-        if (!ch) break;
-      }}
-      const hops = Array.from(new Set(medNodes.map(n => hop.get(n.id) || 0))).sort((a, b) => a - b);
-      const rawLanes = [];
-      hops.forEach(h => {{
-        const cs = medNodes.filter(n => n.stage === 'upstream_code' && (hop.get(n.id) || 0) === h);
-        const ts = medNodes.filter(n => n.stage === 'sql_table' && (hop.get(n.id) || 0) === h);
-        if (cs.length) rawLanes.push(['upstream_code', cs]);
-        if (ts.length) rawLanes.push(['sql_table', ts]);
-      }});
-      const merged = [];
-      rawLanes.forEach(([st, list]) => {{
-        const prev = merged[merged.length - 1];
-        if (prev && prev[0] === st) {{
-          const pIds = new Set(prev[1].map(n => n.id));
-          const hasE = list.some(n => (medPreds.get(n.id) || []).some(pid => pIds.has(pid)));
-          if (!hasE) {{ prev[1].push(...list); return; }}
-        }}
-        merged.push([st, list.slice()]);
-      }});
-      const inferDb = (list) => {{
-        const counts = new Map();
-        list.forEach(n => {{
-          const m = (n.id || '').match(/^sql:([^:]+):/i);
-          let db = m ? m[1] : '';
-          if (!db && n.subtitle) {{
-            const parts = n.subtitle.split('·').map(s => s.trim());
-            if (parts.length >= 2) db = parts[1].split('.')[0];
-          }}
-          if (db) counts.set(db, (counts.get(db) || 0) + 1);
-        }});
-        let best = null, bestCnt = 0;
-        counts.forEach((c, k) => {{ if (c > bestCnt) {{ best = k; bestCnt = c; }} }});
-        if (best && bestCnt >= Math.max(1, Math.ceil(list.length * 0.9))) return best;
-        if (Array.from(counts.keys()).some(k => /bronze|raw|landing/i.test(k))) return 'Bronze / Source';
-        return null;
-      }};
-      const codeCnt = merged.filter(([st]) => st === 'upstream_code').length;
-      const tblCnt = merged.filter(([st]) => st === 'sql_table').length;
-      let cIdx = 0, tIdx = 0;
-      merged.forEach(([st, list]) => {{
-        if (st === 'upstream_code') {{
-          cIdx++;
-          lanes.push(['upstream_code:' + cIdx, codeCnt > 1 ? 'Notebooks / Procs · Hop ' + cIdx : 'Notebooks / Pipelines / Procs', list]);
-        }} else {{
-          tIdx++;
-          const dbLbl = inferDb(list);
-          const isLast = tIdx === tblCnt;
-          const lbl = tblCnt > 1
-            ? (dbLbl ? dbLbl + (isLast || dbLbl === 'Bronze / Source' ? ' · Tables' : ' · Inputs') : (isLast ? 'Output Tables' : 'Upstream Tables · Hop ' + tIdx))
-            : (dbLbl && codeCnt > 0 ? dbLbl + ' · Tables' : 'Tables & Lakehouses');
-          lanes.push(['sql_table:' + tIdx, lbl, list]);
-        }}
-      }});
+    for (const lane of ingestionLanes) {{
+      const list = lane.nodes.filter(n => visible.has(n.id));
+      if (list.length) lanes.push([lane.key, lane.label, list]);
     }}
     STAGES.forEach(([key, label]) => {{
       if (key === 'source_system' || key === 'upstream_code' || key === 'sql_table') return;
@@ -1036,6 +986,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
           card.appendChild(el('div', 'node-title', n.label));
           card.appendChild(el('div', 'node-sub', n.subtitle));
           const badges = el('div', 'badges');
+          if (n.sql_reference_only) badges.appendChild(el('span', 'badge hid', 'Reference only'));
           if (cspot && cspot.matchedCols.has(n.id)) {{
             Array.from(cspot.matchedCols.get(n.id)).slice(0, 3).forEach(cn => {{
               badges.appendChild(el('span', 'badge col-active', cn));
@@ -1079,12 +1030,15 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     }}
     ins.appendChild(el('h3', '', n.label));
     ins.appendChild(el('div', 'meta', n.subtitle));
+    if (n.sql_reference_only) ins.appendChild(el('div', 'meta', 'Reference only. No matching object was found in the SQL catalogs loaded for this trace.'));
+    const gap = data.fabric_coverage?.gaps?.[n.id];
+    if (gap) ins.appendChild(el('div', 'meta', 'Fabric coverage · ' + gap.replace(/_/g, ' ')));
     if (n.description) ins.appendChild(el('p', 'meta', n.description));
     if (cspot && cspot.matchedEdges.length) {{
       ins.appendChild(el('div', 'meta', 'Column Lineage Path (' + cspot.matchedEdges.length + '):'));
       const pathBox = el('pre', '', cspot.matchedEdges.map(ce =>
         (nodeById.get(ce.from_node_id)?.label || ce.from_node_id) + '[' + ce.from_column + '] -> ' +
-        (nodeById.get(ce.to_node_id)?.label || ce.to_node_id) + '[' + ce.to_column + '] (' + (ce.transform || 'direct') + ')'
+        (nodeById.get(ce.to_node_id)?.label || ce.to_node_id) + '[' + ce.to_column + '] (' + (ce.transform || 'direct') + (ce.confidence ? ' · ' + ce.confidence : '') + ')'
       ).join('\n'));
       ins.appendChild(pathBox);
     }}
@@ -1092,7 +1046,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
       const ul = el('div', 'badges');
       const isColStage = n.stage === 'sql_table' || n.stage === 'sql_view' || n.stage === 'pbi_table';
       const nonColPrefixes = ['mode:', 'external database:', 'source:', 'materialized', 'verified via', 'workspace:', 'catalog:', 'schema:', 'model:', 'table:', 'folder:', 'report:', 'visibility:', 'canvas:', 'page id:', 'visual type:', 'page:', 'position:', 'measures:', 'columns:', 'roles:'];
-      n.metadata.slice(0, 24).forEach(m => {{
+      appendPages(ul, n.metadata, m => {{
         const mLow = String(m || '').trim().toLowerCase();
         const isMetaHeader = nonColPrefixes.some(p => mLow.startsWith(p));
         const beforeDesc = String(m || '').replace(/^(PK|FK)\s+/, '').split(' — ')[0].trim();
@@ -1109,7 +1063,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
           }};
         }}
         ul.appendChild(b);
-      }});
+      }}, 60);
       ins.appendChild(ul);
     }}
     if (n.detail_code) {{
@@ -1127,7 +1081,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
       (spot && (spot.down.has(p.node_id) || spot.up.has(p.node_id))) ||
       p.visuals.some(v => hitVisualIds.has(v.node_id))
     );
-    relevantPages.slice(0, 3).forEach(pg => {{
+    appendPages(ins, relevantPages, pg => {{
       ins.appendChild(el('div', 'meta', 'Page Wireframe: ' + pg.page_name + ' (' + pg.visibility + ')'));
       const wf = el('div', 'wf-canvas');
       const pw = pg.width || 1280, ph = pg.height || 720;
@@ -1148,7 +1102,7 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
         wf.appendChild(box);
       }});
       ins.appendChild(wf);
-    }});
+    }}, 3);
   }}
 
   function renderAudit() {{
@@ -1158,18 +1112,18 @@ pub fn generate_e2e_lineage_html_pack(graph: &E2eLineageGraph) -> String {
     sec.style.display = 'block';
     sec.appendChild(el('h3', '', 'Unused Measures & Orphan Columns Audit'));
     sec.appendChild(el('div', 'meta', audit.note || ''));
-    const rows = (audit.unused_measures || []).concat((audit.unused_columns || []).slice(0, 60));
+    const rows = (audit.unused_measures || []).concat(audit.unused_columns || []);
     if (rows.length) {{
       const tbl = el('table');
       const trH = el('tr');
       ['Type', 'Model', 'Table', 'Name', 'Reason'].forEach(h => trH.appendChild(el('th', '', h)));
       tbl.appendChild(trH);
-      rows.forEach(item => {{
+      sec.appendChild(tbl);
+      appendPages(sec, rows, item => {{
         const tr = el('tr');
         [item.object_type, item.model_name, item.table_name, item.name, item.reason].forEach(val => tr.appendChild(el('td', '', val || '')));
         tbl.appendChild(tr);
-      }});
-      sec.appendChild(tbl);
+      }}, 120);
     }}
   }}
 

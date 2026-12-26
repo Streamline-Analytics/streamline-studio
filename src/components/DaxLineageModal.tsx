@@ -1,3 +1,4 @@
+import { shortcut } from "../utils/shortcuts";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -13,10 +14,11 @@ import {
   Minimize2,
 } from "lucide-react";
 import { ConnectionProfile, MeasureLineageGraph, MeasureLineageNode } from "../types";
-import { useResizableModal } from "../hooks/useResizableModal";
+import { useAnalysisView } from "../hooks/useAnalysisView";
 import { useCanvasPanZoom } from "../hooks/useCanvasPanZoom";
 
 interface Props {
+  tabId: string;
   profile?: ConnectionProfile | null;
   database?: string;
   initialFocusMeasure?: string | null;
@@ -35,6 +37,7 @@ interface PositionedNode {
 }
 
 export const DaxLineageModal: React.FC<Props> = ({
+  tabId,
   profile,
   database,
   initialFocusMeasure,
@@ -52,11 +55,7 @@ export const DaxLineageModal: React.FC<Props> = ({
   const [codeBoxMode, setCodeBoxMode] = useState<"normal" | "expanded" | "minimized">("normal");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { modalRef, maximized, toggleMaximize, onHeaderMouseDown, startResize, modalStyle, headerChromeStyle } =
-    useResizableModal({
-      defaultWidth: 1280,
-      defaultHeight: 860,
-    });
+  const { surfaceProps, maximized, toggleMaximize, onHeaderMouseDown } = useAnalysisView();
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
@@ -67,18 +66,6 @@ export const DaxLineageModal: React.FC<Props> = ({
       mountedRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (e.defaultPrevented) return;
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const loadGraph = async (targetMeasure: string, overrideTmdl: string | null = tmdlPath) => {
     const seq = ++reqSeqRef.current;
@@ -391,18 +378,7 @@ export const DaxLineageModal: React.FC<Props> = ({
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="modal dax-select-text"
-        style={modalStyle}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+      <div {...surfaceProps}>
         <div
           className="modal-header"
           onMouseDown={onHeaderMouseDown}
@@ -413,7 +389,6 @@ export const DaxLineageModal: React.FC<Props> = ({
             gap: 8,
             borderBottom: "1px solid var(--border)",
             flexWrap: "wrap",
-            ...headerChromeStyle,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -449,10 +424,10 @@ export const DaxLineageModal: React.FC<Props> = ({
             <button className="btn" onClick={() => void handleOpenTmdl()} title="Load lineage from local PBIP/TMDL folder">
               <FileCode2 size={12} /> Open TMDL
             </button>
-            <button className="btn" onClick={zoomOut} title="Zoom out (or scroll down)">
+            <button className="btn" onClick={zoomOut} title="Zoom out" aria-label="Zoom out">
               <ZoomOut size={12} />
             </button>
-            <button className="btn" onClick={zoomIn} title="Zoom in (or scroll up)">
+            <button className="btn" onClick={zoomIn} title="Zoom in" aria-label="Zoom in">
               <ZoomIn size={12} />
             </button>
             <button className="btn" onClick={() => void copyMermaid()} disabled={!graph}>
@@ -547,10 +522,10 @@ export const DaxLineageModal: React.FC<Props> = ({
                   }}
                 >
                   <defs>
-                    <marker id="arrow-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <marker id={`arrow-m-${tabId}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-sql)" />
                     </marker>
-                    <marker id="arrow-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                    <marker id={`arrow-c-${tabId}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)" />
                     </marker>
                   </defs>
@@ -588,7 +563,7 @@ export const DaxLineageModal: React.FC<Props> = ({
                         strokeWidth={spotlight.active && lit ? 2.1 : isCol ? 1.3 : 1.8}
                         strokeDasharray={isCol ? "4 3" : undefined}
                         strokeOpacity={dim ? 0.05 : spotlight.active ? 0.95 : 0.75}
-                        markerEnd={dim ? undefined : isCol ? "url(#arrow-c)" : "url(#arrow-m)"}
+                        markerEnd={dim ? undefined : isCol ? `url(#arrow-c-${tabId})` : `url(#arrow-m-${tabId})`}
                       />
                     );
                   })}
@@ -676,13 +651,13 @@ export const DaxLineageModal: React.FC<Props> = ({
                   fontSize: 11,
                 }}
               >
-                <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomOut} title="Zoom out">−</button>
+                <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomOut} title="Zoom out" aria-label="Zoom out">−</button>
                 <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 11, fontFamily: "var(--font-mono)", minWidth: 44 }} onClick={resetZoom} title="Reset zoom to 100%">{Math.round(zoom * 100)}%</button>
-                <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomIn} title="Zoom in">+</button>
+                <button type="button" className="btn btn-ghost" style={{ height: 22, width: 22, padding: 0, justifyContent: "center" }} onClick={zoomIn} title="Zoom in" aria-label="Zoom in">+</button>
                 <span style={{ width: 1, height: 14, background: "var(--border)", margin: "0 2px" }} />
                 <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 10.5 }} onClick={() => fitToView(1.15)} title="Fit full graph in view">Fit</button>
                 <button type="button" className="btn btn-ghost" style={{ height: 22, padding: "0 6px", fontSize: 10.5 }} onClick={resetZoom} title="Snap to 100% readable size">1:1</button>
-                <span style={{ color: "var(--text-muted)", fontSize: 10, padding: "0 4px", whiteSpace: "nowrap" }}>Drag to pan · Pinch or ⌘/Ctrl+Scroll to zoom</span>
+                <span style={{ color: "var(--text-muted)", fontSize: 10, padding: "0 4px", whiteSpace: "nowrap" }}>Drag to pan · Pinch or {shortcut("⌘Scroll")} to zoom</span>
               </div>
             )}
             </div>
@@ -921,42 +896,6 @@ export const DaxLineageModal: React.FC<Props> = ({
             </div>
           </div>
         </div>
-        {!maximized && (
-          <>
-            <div
-              onMouseDown={startResize("e")}
-              title="Drag to resize width"
-              style={{ position: "absolute", top: 10, right: 0, bottom: 16, width: 6, cursor: "ew-resize" }}
-            />
-            <div
-              onMouseDown={startResize("s")}
-              title="Drag to resize height"
-              style={{ position: "absolute", left: 10, right: 16, bottom: 0, height: 6, cursor: "ns-resize" }}
-            />
-            <div
-              onMouseDown={startResize("se")}
-              title="Drag to resize window"
-              style={{
-                position: "absolute",
-                right: 2,
-                bottom: 2,
-                width: 16,
-                height: 16,
-                cursor: "nwse-resize",
-                display: "flex",
-                alignItems: "flex-end",
-                justifyContent: "flex-end",
-                padding: 2,
-                opacity: 0.55,
-              }}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <path d="M9 1 L1 9 M9 5 L5 9" stroke="var(--text-muted)" strokeWidth="1.4" strokeLinecap="round" />
-              </svg>
-            </div>
-          </>
-        )}
       </div>
-    </div>
   );
 };

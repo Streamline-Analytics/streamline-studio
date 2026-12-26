@@ -1,3 +1,5 @@
+import { fabricModelProfiles, type FabricModels } from "./fabricModels";
+import { ExplorerInventory, fabricExplorerItems, workspaceAction, workspaceFolders } from "./fabricExplorer";
 import * as vscode from "vscode";
 import { ColumnItem, ConnectionProfile, ExplorerOrder, ObjectItem, StreamlineRpcClient } from "./rpcClient";
 
@@ -6,12 +8,17 @@ const EXPLORER_DND_MIME = "application/vnd.code.tree.streamline.explorer";
 export type ExplorerNode =
   | { kind: "connGroup"; group: string; conns: ConnectionProfile[] }
   | { kind: "connection"; conn: ConnectionProfile }
-  | { kind: "database"; conn: ConnectionProfile; db: string }
+  | { kind: "database"; conn: ConnectionProfile; db: string; fabricLabel?: string; detail?: string }
+  | { kind: "catalogEmpty"; total: number; filter: string }
+  | { kind: "workspaceNotice"; conn: ConnectionProfile; notice: string }
   | {
       kind: "folder";
       conn: ConnectionProfile;
       db: string;
-      folderKind: "TABLE" | "VIEW" | "ROUTINE" | "CALC_GROUP" | "NOTEBOOK" | "PIPELINE";
+      folderKind: "TABLE" | "VIEW" | "ROUTINE" | "CALC_GROUP" | "NOTEBOOK" | "PIPELINE" | "COPY_JOB" | "FABRIC_ITEM";
+      label?: string;
+      models?: string[];
+      modelTargets?: FabricModels;
       items: ObjectItem[];
       totalCount: number;
     }
@@ -32,6 +39,7 @@ export class StreamlineExplorerProvider
   private objectsCache = new Map<string, ObjectItem[]>();
   private columnsCache = new Map<string, ColumnItem[]>();
   private filterText = "";
+  private connectNext = new Set<string>();
 
   constructor(private readonly rpc: StreamlineRpcClient) {}
 
@@ -68,6 +76,7 @@ export class StreamlineExplorerProvider
     }
 
     const order: ExplorerOrder = {
+      revision: this.explorerOrder.revision ?? 0,
       folder_order: [...(this.explorerOrder.folder_order || [])],
       connection_order: { ...(this.explorerOrder.connection_order || {}) },
     };
@@ -98,8 +107,8 @@ export class StreamlineExplorerProvider
       }
       order.folder_order = list;
       try {
-        await this.rpc.call("save_explorer_order", { order });
-        this.explorerOrder = order;
+        const resp = await this.rpc.call<{ ok?: boolean; order?: ExplorerOrder }>("save_explorer_order", { order });
+        this.explorerOrder = resp?.order || order;
       } catch (err) {
         vscode.window.showWarningMessage(`Could not save folder order: ${String(err)}`);
       }
@@ -126,15 +135,19 @@ export class StreamlineExplorerProvider
       }
 
       if (oldGroup !== targetGroup) {
+        // M16: Commit membership + order atomically in ONE backend transaction so partial failure cannot split state
         try {
-          await this.rpc.call("save_connection", { profile: { ...dragged, group: targetGroup } });
+          const res = await this.rpc.call<{ connections: ConnectionProfile[]; order: ExplorerOrder }>(
+            "move_connection_with_order",
+            { connId: dragged.id, targetGroup, beforeConnId }
+          );
+          if (Array.isArray(res?.connections)) this.connectionsCache = res.connections;
+          if (res?.order) this.explorerOrder = res.order;
         } catch (err) {
-          vscode.window.showErrorMessage(`Could not move connection to folder: ${String(err)}`);
-          return;
+          vscode.window.showErrorMessage(`Could not move connection atomically: ${String(err)}`);
         }
-        order.connection_order[oldGroup] = (order.connection_order[oldGroup] || []).filter(
-          (id) => id !== dragged.id
-        );
+        this.refresh(false);
+        return;
       }
       const siblings = this.sortConnsInGroup(
         this.connectionsCache.filter(
@@ -150,8 +163,8 @@ export class StreamlineExplorerProvider
       }
       order.connection_order[targetGroup] = siblings;
       try {
-        await this.rpc.call("save_explorer_order", { order });
-        this.explorerOrder = order;
+        const resp = await this.rpc.call<{ ok?: boolean; order?: ExplorerOrder }>("save_explorer_order", { order });
+        this.explorerOrder = resp?.order || order;
       } catch (err) {
         vscode.window.showWarningMessage(`Could not save connection order: ${String(err)}`);
       }
@@ -169,6 +182,35 @@ export class StreamlineExplorerProvider
       const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER;
       return ra !== rb ? ra - rb : 0;
     });
+  }
+
+  async resolveWorkspace(conn: ConnectionProfile, notice: string): Promise<void> {
+    // Run sign-in or a workspace change only in response to an explicit click.
+    const action = workspaceAction(conn.engine, conn.auth_mode, notice);
+    if (action === "Choose workspace") {
+      const rows = await this.rpc.call<{ id: string; display_name: string }[]>(
+        "list_fabric_workspace_choices", { profile: conn }
+      );
+      if (!rows.length) {
+        void vscode.window.showInformationMessage("No Fabric workspaces are visible to this account.");
+        return;
+      }
+      const selection = await vscode.window.showQuickPick(
+        rows.map(row => ({ label: row.display_name, description: row.id })),
+        { placeHolder: `Set the Fabric workspace for ${conn.name}`, matchOnDescription: true },
+      );
+      if (!selection) return;
+      const latest = (await this.rpc.call<ConnectionProfile[]>("get_connections", {}))
+        .find(p => p.id === conn.id);
+      if (!latest || JSON.stringify(latest) !== JSON.stringify(conn)) {
+        this.refresh();
+        throw new Error("This connection changed. Choose a workspace again on the refreshed connection.");
+      }
+      await this.rpc.call("save_connection", { profile: { ...latest, warehouse: selection.description } });
+    } else if (action === "Connect Fabric") {
+      this.connectNext.add(conn.id);
+    }
+    this.refresh(action === "Choose workspace");
   }
 
   refresh(clearCaches = true): void {
@@ -260,6 +302,26 @@ export class StreamlineExplorerProvider
         item.iconPath = new vscode.ThemeIcon("database");
         return item;
       }
+      case "catalogEmpty": {
+        const filtered = !!node.filter && !!node.total;
+        const item = new vscode.TreeItem(filtered ? `No matches (0/${node.total})` : "No objects visible", vscode.TreeItemCollapsibleState.None);
+        item.iconPath = new vscode.ThemeIcon(filtered ? "filter" : "info");
+        if (filtered) {
+          item.description = "Clear filter";
+          item.tooltip = `No matches for “${node.filter}”. Click to clear the filter.`;
+          item.command = { command: "streamline.clearExplorerFilter", title: "Clear filter" };
+        }
+        return item;
+      }
+      case "workspaceNotice": {
+        const action = workspaceAction(node.conn.engine, node.conn.auth_mode, node.notice);
+        const item = new vscode.TreeItem(action, vscode.TreeItemCollapsibleState.None);
+        item.description = node.notice;
+        item.tooltip = node.notice;
+        item.iconPath = new vscode.ThemeIcon("info");
+        item.command = { command: "streamline.resolveWorkspace", title: action, arguments: [node] };
+        return item;
+      }
       case "database": {
         const item = new vscode.TreeItem(node.db, vscode.TreeItemCollapsibleState.Collapsed);
         item.contextValue =
@@ -268,11 +330,13 @@ export class StreamlineExplorerProvider
           node.conn.engine === "power_bi"
             ? `Semantic Model: ${node.db} on ${node.conn.name}`
             : `Database: ${node.db} on ${node.conn.name}`;
+        if (node.fabricLabel) item.description = node.fabricLabel;
+        if (node.detail) item.tooltip += " · " + node.detail;
         item.iconPath = new vscode.ThemeIcon("server");
         return item;
       }
       case "folder": {
-        const label =
+        const label = node.label ?? (
           node.folderKind === "TABLE"
             ? "Tables"
             : node.folderKind === "VIEW"
@@ -283,16 +347,21 @@ export class StreamlineExplorerProvider
             ? "Notebooks"
             : node.folderKind === "PIPELINE"
             ? "Data Pipelines"
+            : node.folderKind === "COPY_JOB"
+            ? "Copy Jobs"
+            : node.folderKind === "FABRIC_ITEM"
+            ? "Other Fabric Items"
             : node.conn.engine === "power_bi"
             ? "Measures"
-            : "Programmability";
+            : "Programmability");
+        const count = node.items.length + (node.models?.length ?? 0);
         const countLabel =
-          this.filterText && node.items.length !== node.totalCount
-            ? `${node.items.length}/${node.totalCount}`
-            : `${node.items.length}`;
+          this.filterText && count !== node.totalCount
+            ? `${count}/${node.totalCount}`
+            : `${count}`;
         const item = new vscode.TreeItem(
           `${label} (${countLabel})`,
-          this.filterText
+          this.filterText || node.models?.length
             ? vscode.TreeItemCollapsibleState.Expanded
             : vscode.TreeItemCollapsibleState.Collapsed
         );
@@ -305,7 +374,15 @@ export class StreamlineExplorerProvider
         const isCalcGroup = node.obj.kind === "CALC_GROUP";
         const isNotebook = node.obj.kind === "NOTEBOOK";
         const isPipeline = node.obj.kind === "PIPELINE";
-        const isFabricCode = isNotebook || isPipeline;
+        if (node.obj.kind === "FABRIC_ITEM") {
+          const item = new vscode.TreeItem(node.obj.name, vscode.TreeItemCollapsibleState.None);
+          item.description = node.obj.item_type;
+          item.iconPath = new vscode.ThemeIcon("layers");
+          item.contextValue = "fabricItem";
+          return item;
+        }
+        const isCopyJob = node.obj.kind === "COPY_JOB";
+        const isFabricCode = isNotebook || isPipeline || isCopyJob;
         const label = isFabricCode
           ? node.obj.name
           : isPowerBi
@@ -336,6 +413,8 @@ export class StreamlineExplorerProvider
             ? "eye"
             : isNotebook
             ? "notebook"
+            : isCopyJob
+            ? "copy"
             : isPipeline
             ? "symbol-event"
             : isCalcGroup
@@ -410,57 +489,42 @@ export class StreamlineExplorerProvider
         return node.conns.map((conn) => ({ kind: "connection", conn }));
       }
       if (node.kind === "connection") {
-        const dbs = await this.rpc.call<string[]>("list_databases", { profile: node.conn });
+        const { conn } = node;
+        const connectFabric = this.connectNext.delete(conn.id);
+        let denied = false;
+        const dbs = await this.rpc.call<string[]>("list_databases", { profile: conn }).catch((error) => {
+          if (conn.engine !== "power_bi") throw error;
+          denied = /keychain|sign.in was cancel+ed/i.test(String(error));
+          void vscode.window.showWarningMessage(`Semantic models unavailable for ${conn.name}. ${String(error)}`);
+          return [] as string[];
+        });
         const out: ExplorerNode[] = [];
-        if (node.conn.engine === "fabric" || node.conn.engine === "power_bi") {
+        let inventory: ExplorerInventory<ObjectItem> = { items: [] };
+        if (!denied && (conn.engine === "fabric" || conn.engine === "power_bi")) {
           try {
-            const wsItems = await this.rpc.call<ObjectItem[]>("list_fabric_workspace_items", {
-              profile: node.conn,
-              databases: dbs,
+            inventory = await this.rpc.call<ExplorerInventory<ObjectItem>>("list_explorer_workspace_items", {
+              profile: conn, databases: dbs, connectFabric,
             });
-            const matchesFilter = (o: ObjectItem) => {
-              if (!this.filterText) return true;
-              const fq = `${o.schema}.${o.name}`.toLowerCase();
-              return fq.includes(this.filterText) || o.name.toLowerCase().includes(this.filterText);
-            };
-            const primaryDb =
-              (node.conn.database &&
-              dbs.includes(node.conn.database) &&
-              !/^(master|tempdb|model|msdb)$/i.test(node.conn.database)
-                ? node.conn.database
-                : dbs.find((d) => !/^(master|tempdb|model|msdb)$/i.test(d))) ||
-              dbs[0] ||
-              "";
-            const allNotebooks = wsItems.filter((o) => o.kind === "NOTEBOOK");
-            const allPipelines = wsItems.filter((o) => o.kind === "PIPELINE");
-            const notebooks = allNotebooks.filter(matchesFilter);
-            const pipelines = allPipelines.filter(matchesFilter);
-            if (notebooks.length > 0) {
-              out.push({
-                kind: "folder",
-                conn: node.conn,
-                db: primaryDb,
-                folderKind: "NOTEBOOK",
-                items: notebooks,
-                totalCount: allNotebooks.length,
-              });
-            }
-            if (pipelines.length > 0) {
-              out.push({
-                kind: "folder",
-                conn: node.conn,
-                db: primaryDb,
-                folderKind: "PIPELINE",
-                items: pipelines,
-                totalCount: allPipelines.length,
-              });
-            }
-          } catch {
-            // best-effort Fabric workspace notebooks & pipelines
+          } catch (error) {
+            inventory.notice = String(error);
           }
+          if (inventory.notice) out.push({ kind: "workspaceNotice", conn, notice: inventory.notice });
         }
-        for (const db of dbs) {
-          out.push({ kind: "database", conn: node.conn, db });
+        const workspace = fabricExplorerItems(conn.engine, dbs, inventory.items);
+        const modelTargets = fabricModelProfiles(conn, inventory.workspace_id, workspace.items);
+        const userDb = (db: string) => !/^(master|tempdb|model|msdb)$/i.test(db);
+        const primaryDb = (dbs.includes(conn.database) && userDb(conn.database) ? conn.database : dbs.find(userDb)) || dbs[0] || "";
+        for (const folder of workspaceFolders(conn.engine, dbs, workspace.items, this.filterText, modelTargets)) {
+          out.push({
+            kind: "folder", conn, db: primaryDb, folderKind: folder.kind, label: folder.label,
+            items: folder.items, models: folder.models, modelTargets, totalCount: folder.totalCount,
+          });
+        }
+        if (conn.engine !== "power_bi") {
+          for (const db of dbs) {
+            const info = workspace.byDatabase.get(db);
+            out.push({ kind: "database", conn, db, fabricLabel: info?.label, detail: info?.detail });
+          }
         }
         return out;
       }
@@ -545,12 +609,21 @@ export class StreamlineExplorerProvider
             totalCount: allCalcGroups.length,
           });
         }
+        if (!folders.length) folders.push({ kind: "catalogEmpty", total: objs.length, filter: this.filterText });
         return folders;
       }
       if (node.kind === "folder") {
-        return node.items.map((obj) => ({ kind: "object", conn: node.conn, db: node.db, obj }));
+        return [
+          ...(node.models ?? []).map(db => ({ kind: "database" as const, conn: node.conn, db })),
+          ...node.items.map((obj): ExplorerNode => {
+            const target = obj.item_id && node.modelTargets?.get(obj.item_id);
+            return target ? { kind: "database", conn: target, db: obj.name }
+              : { kind: "object", conn: node.conn, db: node.db, obj };
+          }),
+        ];
       }
       if (node.kind === "object") {
+        if (node.obj.item_id) return [];
         const cols = await this.loadColumnsCached(node.conn, node.db, node.obj.schema, node.obj.name);
         return cols.map((col) => ({
           kind: "column",

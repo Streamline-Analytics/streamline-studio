@@ -1,14 +1,16 @@
 # Streamline Studio
 
-Native cross-platform **SQL & DAX Management Studio**, CLI/MCP server, and VS Code / Antigravity / Cursor extension covering **13 cloud & local SQL + DAX engines** — featuring **End-to-End Cross-Stack Data Lineage**, **Interactive ERD / ER Diagrams & SQL View Lineage**, **36-Rule Best Practice Analyzer (BPA)**, **DAX Measure Dependency Graphs**, and a pure-Rust **DAX Studio & VertiPaq Analyzer** — built in **pure Rust + Tauri v2 + offline Monaco Editor** with zero ODBC drivers, `.NET`, `AdomdClient`, JVM, or Electron bloat.
+Streamline Studio is a desktop SQL and DAX editor, a VS Code extension and a CLI with an MCP server. Explore 13 engines, trace a Power BI visual back to its sources and inspect SQL plans, DAX timings and VertiPaq model size.
 
 Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-studio) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=streamline-analytics.streamline-studio) · [Open VSX (Cursor / Antigravity / Windsurf)](https://open-vsx.org/extension/streamline-analytics/streamline-studio) · [Releases](https://github.com/Streamline-Analytics/streamline-studio/releases/latest) · [Roadmap](ROADMAP.md)
 
-> **v1.0.0 Status Note (Active WIP):** Core SQL/DAX IDE, VertiPaq, BPA, Measure Authoring Lite, and SQL View → Semantic Model → Report Wireframe lineage are production-ready. **Upstream Notebooks / Pipelines / Procs → Source Systems** static parsing and **Live Service Report** discovery are an active **Work in Progress (WIP)** — see [ROADMAP.md](ROADMAP.md) for upcoming `v1.1.0` Runtime Catalog Lineage (Databricks Unity Catalog, Snowflake `ACCESS_HISTORY`, dbt `manifest.json`, Fabric OpenLineage/Delta logs).
+**New in 1.2.0** · [Changelog](CHANGELOG.md) · [Download](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
+
+Open a Fabric semantic model from either connection type, trace Copy Jobs and combine Fabric with Athena using the Glue database picker. On desktop, keep ER diagrams, lineage and VertiPaq alongside your queries. Search **Tools** with **Ctrl+Shift+P** or **⌘⇧P**.
 
 ## Screenshots
 
-### End-to-End Cross-Stack Lineage: Source Systems → Notebooks → Lakehouses → DAX → Exact Chart Wireframe
+### From source systems to a report visual
 ![Streamline Studio v1.0 End-to-End Cross-Stack Lineage and Mini Report Page Wireframe](docs/screenshots/v10-e2e-lineage-wireframe.png)
 
 ### SQL Editor, Multi-Engine Object Explorer & Visual Execution Plan
@@ -19,6 +21,32 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 
 ### Focused ER Diagram & View Lineage
 ![Streamline Studio ER Diagram and View Lineage](docs/screenshots/er-diagram-lineage.png)
+
+## Trace a Fabric workspace
+
+Expand a saved Power BI or Fabric SQL connection in Object Explorer. It groups reports, semantic models, Copy Jobs, pipelines, notebooks, ML items and other inventory by type. Matching storage items and SQL endpoints share a database row. Hold the pointer over it to see its type. A workspace can contain code even when it has no semantic models.
+
+- If Fabric discovery is unavailable, you can still use the Power BI models and reports the account can read. **Connect Fabric** requests separate access when the active session cannot supply it. An HTTP 404 alone doesn't identify a workspace's licence.
+- When several Fabric workspaces have the same database name, Studio checks their SQL servers. If there’s no unique match, use **Choose workspace**. In the desktop app, use **Browse workspaces** in **Edit Connection**, select the ID and save.
+- Right-click a supported item and choose **Trace Fabric Item End-to-End**. Open **Fabric coverage** to review missing definitions, unresolved calls and destinations where only maintenance was detected.
+
+In the desktop **Trace** view, use **Add source** to add SQL or Athena connections. Pick the Glue database for each Athena source. If the list is empty, use **Retry** or sign in again. **Trace setup** folds away after the first successful trace. Reopen it to adjust the scope, include reports and upstream code, or attach local files.
+
+Choose **All** for the full visible SQL catalog or select a smaller sample. Swimlanes group tables by database at each processing step. A second Silver lane means a later step produces more Silver tables. Reads, writes and calls determine the order. Dotted name matches, foreign keys and maintenance activity don’t determine it. **Reference only** marks an object mentioned in a definition that wasn't matched in the loaded catalog. SQL previews require an actual catalog match.
+
+Search and focus operate on the loaded graph. A missing consumer means the trace found no evidence in the selected sources. Runtime parameters, other workspaces and access restrictions can affect what is visible.
+
+### Unattended checks with Azure CLI
+
+With an existing matching Azure CLI session, use a saved connection by name or ID.
+
+```bash
+streamline --headless-azure fabric-items --conn "<workspace>" --json
+streamline --headless-azure dax e2e-lineage --conn "<workspace>" --model __ALL__ \
+  --upstream-code --sql-max-objects 0 --json
+```
+
+The flag applies to the current command. It leaves saved profiles and Keychain permissions unchanged. See [account matching, coverage fields and MCP options](docs/AGENT-REFERENCE.md#unattended-fabric-checks).
 
 ## Supported Engines (13 Native Engines — SQL + DAX)
 
@@ -43,7 +71,7 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 1. **Desktop App (macOS, Windows, Linux + Windows Portable ZIP):**
    - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` (or Universal `.dmg` for Apple Silicon + Intel).
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
-   - **Standard Installers:** Signed Windows `.msi` / `.exe` (Azure Artifact Signing), Linux `.deb` / `.AppImage` (Sigstore / SLSA build provenance attestations + `SHA256SUMS`, verifiable via `gh attestation verify <file> --owner Streamline-Analytics`).
+   - **Standard installers** include Windows x64 MSI, Windows x64 and ARM64 EXE, Linux x64 and ARM64 DEB and Linux x64 AppImage (Sigstore / SLSA build provenance attestations + `SHA256SUMS`, verifiable via `gh attestation verify <file> --owner Streamline-Analytics`).
 2. **VS Code / Antigravity / Cursor Extension (`.vsix`):**
    - Unified Activity Bar Object Explorer across all 13 engines, `.sql` & `.dax` CodeLens (`Execute` / `Est. Plan` / `Act. Plan` / `Server Timings` / `Format DAX` / `Benchmark`), offline `.vpax` viewer, All Queries Live Trace, Define Measure + Dependencies, Calculation Groups, results grid with XLSX/CSV/Parquet export, and built-in **Language Model Tools (`streamline_*`)** so your editor's existing AI login works immediately.
 3. **`streamline` CLI & MCP Server (`streamline mcp`):**
@@ -70,10 +98,10 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 - **SSMS-style Object Explorer:** Hierarchical Databases/Datasets/Schemas with separate **Tables**, **Views**, **Stored Procedures**, and **Functions** folders, instant search, right-click `Select Top 1000`, `View Definition`, `Script as CREATE OR ALTER`, `Count Rows`, and column/PK inspection.
 - **Offline Monaco SQL Editor:** Bundled locally (zero CDN calls), alias-aware IntelliSense (toggleable in Settings), SQL Formatter (`⇧⌥F`), Open/Save `.sql` (`⌘O`/`⌘S`), searchable Query History (`⌘H`), multi-tab workspace (`⌘T`), `⌘↵`/`F5` run selection, multi-batch `GO` splitting, and cancellation.
 - **Estimated & Actual Execution Plan Viewer:** Unified visual operator tree across all 13 engines with Actual Rows & Elapsed Time, Missing Index recommendations, click-and-drag pan, zoom, and Raw XML/JSON/Text toggle.
-- **End-to-End Cross-Stack Lineage *(Upstream Notebooks/Pipelines & Live Reports: Active WIP)*:** Trace **Source Systems → Notebooks / Pipelines / Procs (all 13 engines + local Git repos) → Bronze / Silver / Gold Tables → SQL Views → M / DirectLake → Semantic Models → DAX Measures → Report Pages (Visible / Hidden / Drillthrough) → Exact Report Visuals** with ALAP medallion swimlanes, interactive **Mini Report Page Wireframe**, **Unused Measures & Orphan Columns Audit**, and **Offline Interactive HTML Lineage Pack** export.
+- **Cross-stack lineage** follows supported Fabric, SQL, local repository, Power BI and report definitions. Check coverage and warnings before using a trace to assess the impact of a change.
 - **Cross-Platform TMDL & Live XMLA Measure Authoring Lite (macOS / Windows / Linux):** Edit DAX measure expressions, descriptions, format strings, and display folders with side-by-side diff preview, automatic 36-rule BPA pre-check, atomic TMDL write, and TMSL `createOrReplace` deploy.
 - **PR Impact & Quality Gate (`streamline ci`) & Drift Snapshots:** Run automated CI checks combining E2E blast radius, 36-rule BPA, `.vpax` diff, and Markdown PR summaries alongside Model Memory & Schema Drift Snapshots.
-- **Full Pure-Rust DAX Studio Parity (Power BI / Fabric / Local PBI Desktop):** Offline `.vpax` archive viewer (with native OS `.vpax` file association & double-click open), **All Queries Live Multi-Session Trace** (`<Subscribe>` + Test Ping + opt-in Clear Cache on Start), **Export Data Wizard** (multi-table + column cherry-picking to CSV, CSV UTF-8 BOM, Excel `.xlsx`, Parquet, or direct SQL Server / Fabric Table), **Visual DAX Query Builder**, **Define Measure + All Dependencies**, **Calculation Groups**, collapsible/searchable Query Plans, Server Timings JSON/CSV export, and automatic Windows Power BI Desktop External Tools registration.
+- **DAX tools for Power BI and Fabric:** Offline `.vpax` archive viewer (with native OS `.vpax` file association & double-click open), **All Queries Live Multi-Session Trace** (`<Subscribe>` + Test Ping + opt-in Clear Cache on Start), **Export Data Wizard** (multi-table + column cherry-picking to CSV, CSV UTF-8 BOM, Excel `.xlsx`, Parquet, or direct SQL Server / Fabric Table), **Visual DAX Query Builder**, **Define Measure + All Dependencies**, **Calculation Groups**, collapsible/searchable Query Plans, Server Timings JSON/CSV export, and automatic Windows Power BI Desktop External Tools registration.
 - **Bring-Your-Own-AI SQL & DAX Copilot (`⌘K`):** Connect your own **OpenAI**, **Google Gemini**, **Azure OpenAI / Microsoft Foundry** (API Key or Entra ID Browser SSO), or **Local / OpenAI-Compatible** (Ollama, LM Studio, vLLM) model directly from Rust. Metadata-only (0 rows sent), automatic zero-scan `Est. Plan` dry-run validation & self-healing, **Explain Plan**, DAX measure rewriting, and strict read-only safety gate.
 - **Power-User Analytics Suite (All 13 Engines):**
   - **Instant Column Data Profiler:** 1-click Null %, Distincts, Min/Max/Avg, and Top-5 distribution bars on any result grid or table.
@@ -93,12 +121,15 @@ Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-st
 
 ## Build & Test from Source
 
-Prerequisites: [Rust](https://rustup.rs/) (stable) and Node.js 20+.
+Prerequisites: [Rust](https://rustup.rs/) (stable) and Node.js 22.13 or later.
 
 ```bash
-npm install
+npm ci
+npm test
 npm run build
-cargo test --workspace            # All 13 engines + CLI/MCP unit & mock-HTTP tests
+npm --prefix vscode-extension ci
+npm --prefix vscode-extension test
+cargo test --workspace --locked            # All 13 engines + CLI/MCP unit & mock-HTTP tests
 cargo build --release -p streamline-cli
 npx tauri build --bundles app     # Native macOS Streamline Studio.app
 ```

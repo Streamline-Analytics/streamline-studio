@@ -1,3 +1,4 @@
+import { useAnalysisView } from "../hooks/useAnalysisView";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -52,47 +53,16 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
   };
   const [search, setSearch] = useState("");
   const [withDataStats, setWithDataStats] = useState(false);
-  const [maximized, setMaximized] = useState(false);
-  const [modalSize, setModalSize] = useState<{ w: number; h: number } | null>(null);
-  const modalRef = useRef<HTMLDivElement | null>(null);
+  const { surfaceProps, maximized, toggleMaximize, onHeaderMouseDown } = useAnalysisView();
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      resizeCleanupRef.current?.();
-      resizeCleanupRef.current = null;
     };
   }, []);
-
-  const startResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const rect = modalRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    resizeCleanupRef.current?.();
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const startW = rect.width;
-    const startH = rect.height;
-    setMaximized(false);
-    const onMove = (ev: MouseEvent) => {
-      const nextW = Math.max(760, Math.min(window.innerWidth - 24, startW + (ev.clientX - startX) * 2));
-      const nextH = Math.max(480, Math.min(window.innerHeight - 24, startH + (ev.clientY - startY) * 2));
-      setModalSize({ w: nextW, h: nextH });
-    };
-    const cleanup = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", cleanup);
-      resizeCleanupRef.current = null;
-    };
-    resizeCleanupRef.current = cleanup;
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", cleanup);
-  };
 
   const loadReport = async (exportPath?: string, includeDataStats = withDataStats) => {
     if (!profile) return;
@@ -223,14 +193,6 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
       void loadReport();
     }
   }, [initialVpaxPath]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const q = search.trim().toLowerCase();
 
@@ -433,36 +395,10 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
   const isRestMode = report && !report.summary.dmv_only && report.summary.total_size_bytes === 0;
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="modal dax-select-text"
-        style={{
-          position: "relative",
-          width: maximized
-            ? "97vw"
-            : modalSize
-            ? `${modalSize.w}px`
-            : "min(1260px, 95vw)",
-          height: maximized
-            ? "94vh"
-            : modalSize
-            ? `${modalSize.h}px`
-            : "min(820px, 90vh)",
-          maxWidth: "98vw",
-          maxHeight: "96vh",
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-        }}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+      <div {...surfaceProps}>
         <div
+          className="modal-header"
+          onMouseDown={onHeaderMouseDown}
           style={{
             display: "flex",
             alignItems: "center",
@@ -574,12 +510,12 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
             )}
             <button
               className="btn btn-ghost"
-              onClick={() => setMaximized((m) => !m)}
+              onClick={toggleMaximize}
               title={maximized ? "Restore size" : "Maximize window"}
             >
               {maximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
             </button>
-            <button className="btn btn-ghost" onClick={onClose} title="Close (Esc)">
+            <button className="btn btn-ghost" onClick={onClose} title="Close VertiPaq tab">
               <X size={15} />
             </button>
           </div>
@@ -1298,12 +1234,6 @@ export const VertiPaqModal: React.FC<Props> = ({ profile, database, initialVpaxP
             </div>
           </>
         )}
-        <div
-          className="modal-resize-handle"
-          onMouseDown={startResize}
-          title="Drag to resize window"
-        />
       </div>
-    </div>
   );
 };

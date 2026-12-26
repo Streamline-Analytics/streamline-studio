@@ -111,35 +111,57 @@ fn myval_to_string(v: MyVal) -> Option<String> {
     }
 }
 
+/// Disconnects a temporary `mysql_async::Pool` after all checked-out connections have been dropped (N01).
+/// `mysql_async::Pool::disconnect` waits indefinitely if any `Conn` is still alive, so callers MUST
+/// drop `conn` first; we also bound shutdown with a 5s timeout as defense-in-depth.
+async fn disconnect_pool_safely(pool: Pool) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pool.disconnect()).await;
+}
+
+fn exceeds_row_byte_budget(buffered_bytes: usize, row_bytes: usize, max_bytes: usize) -> bool {
+    buffered_bytes.saturating_add(row_bytes) > max_bytes
+}
+
 pub async fn test_connection(profile: &ConnectionProfile) -> Result<String, String> {
     let pool = build_pool(profile, None)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let ver: Option<String> = conn
-        .query_first("SELECT VERSION()")
-        .await
-        .map_err(|e| format!("MySQL version failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    Ok(format!("Connected: MySQL {}", ver.unwrap_or_default()))
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let ver: Option<String> = conn
+            .query_first("SELECT VERSION()")
+            .await
+            .map_err(|e| format!("MySQL version failed: {}", e))?;
+        drop(conn);
+        Ok::<String, String>(format!("Connected: MySQL {}", ver.unwrap_or_default()))
+    }
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub async fn list_databases(profile: &ConnectionProfile) -> Result<Vec<String>, String> {
     let pool = build_pool(profile, None)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let dbs: Vec<String> = conn
-        .query("SHOW DATABASES")
-        .await
-        .map_err(|e| format!("MySQL SHOW DATABASES failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    Ok(dbs
-        .into_iter()
-        .filter(|d| !matches!(d.as_str(), "information_schema" | "performance_schema" | "mysql" | "sys"))
-        .collect())
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let dbs: Vec<String> = conn
+            .query("SHOW DATABASES")
+            .await
+            .map_err(|e| format!("MySQL SHOW DATABASES failed: {}", e))?;
+        drop(conn);
+        Ok::<Vec<String>, String>(
+            dbs.into_iter()
+                .filter(|d| !matches!(d.as_str(), "information_schema" | "performance_schema" | "mysql" | "sys"))
+                .collect(),
+        )
+    }
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub async fn list_objects(
@@ -147,54 +169,58 @@ pub async fn list_objects(
     database: &str,
 ) -> Result<Vec<ObjectItem>, String> {
     let pool = build_pool(profile, Some(database)).await_free_wrap(database, profile)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let mut out = Vec::new();
-    let q = format!(
-        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables \
-         WHERE TABLE_SCHEMA = '{}' ORDER BY TABLE_NAME",
-        escape_lit(database)
-    );
-    let rows: Vec<(String, String, String)> = conn
-        .query(q)
-        .await
-        .map_err(|e| format!("MySQL list_objects failed: {}", e))?;
-    for (schema, name, ttype) in rows {
-        let kind = if ttype.to_uppercase().contains("VIEW") {
-            "VIEW"
-        } else {
-            "TABLE"
-        };
-        out.push(ObjectItem {
-            schema,
-            name,
-            kind: kind.to_string(),
-        });
-    }
-
-    let rq = format!(
-        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.routines \
-         WHERE ROUTINE_SCHEMA = '{}' ORDER BY ROUTINE_NAME LIMIT 300",
-        escape_lit(database)
-    );
-    if let Ok(routines) = conn.query::<(String, String, String), _>(rq).await {
-        for (schema, name, rtype) in routines {
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let mut out = Vec::new();
+        let q = format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables \
+             WHERE TABLE_SCHEMA = '{}' ORDER BY TABLE_NAME",
+            escape_lit(database)
+        );
+        let rows: Vec<(String, String, String)> = conn
+            .query(q)
+            .await
+            .map_err(|e| format!("MySQL list_objects failed: {}", e))?;
+        for (schema, name, ttype) in rows {
+            let kind = if ttype.to_uppercase().contains("VIEW") {
+                "VIEW"
+            } else {
+                "TABLE"
+            };
             out.push(ObjectItem {
                 schema,
                 name,
-                kind: if rtype.eq_ignore_ascii_case("PROCEDURE") {
-                    "PROCEDURE".to_string()
-                } else {
-                    "FUNCTION".to_string()
-                },
+                kind: kind.to_string(),
             });
         }
-    }
 
-    let _ = pool.disconnect().await;
-    Ok(out)
+        let rq = format!(
+            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.routines \
+             WHERE ROUTINE_SCHEMA = '{}' ORDER BY ROUTINE_NAME LIMIT 300",
+            escape_lit(database)
+        );
+        if let Ok(routines) = conn.query::<(String, String, String), _>(rq).await {
+            for (schema, name, rtype) in routines {
+                out.push(ObjectItem {
+                    schema,
+                    name,
+                    kind: if rtype.eq_ignore_ascii_case("PROCEDURE") {
+                        "PROCEDURE".to_string()
+                    } else {
+                        "FUNCTION".to_string()
+                    },
+                });
+            }
+        }
+        drop(conn);
+        Ok::<Vec<ObjectItem>, String>(out)
+    }
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 trait PoolHelper {
@@ -213,32 +239,38 @@ pub async fn list_columns(
     table: &str,
 ) -> Result<Vec<ColumnItem>, String> {
     let pool = build_pool(profile, Some(database))?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let q = format!(
-        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
-         FROM information_schema.columns \
-         WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
-         ORDER BY ORDINAL_POSITION",
-        escape_lit(database),
-        escape_lit(table)
-    );
-    let rows: Vec<(String, String, String, String)> = conn
-        .query(q)
-        .await
-        .map_err(|e| format!("MySQL list_columns failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    Ok(rows
-        .into_iter()
-        .map(|(name, data_type, nullable, key)| ColumnItem {
-            name,
-            data_type,
-            nullable: nullable.eq_ignore_ascii_case("YES"),
-            is_primary_key: key.eq_ignore_ascii_case("PRI"),
-        })
-        .collect())
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let q = format!(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
+             FROM information_schema.columns \
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
+             ORDER BY ORDINAL_POSITION",
+            escape_lit(database),
+            escape_lit(table)
+        );
+        let rows: Vec<(String, String, String, String)> = conn
+            .query(q)
+            .await
+            .map_err(|e| format!("MySQL list_columns failed: {}", e))?;
+        drop(conn);
+        Ok::<Vec<ColumnItem>, String>(
+            rows.into_iter()
+                .map(|(name, data_type, nullable, key)| ColumnItem {
+                    name,
+                    data_type,
+                    nullable: nullable.eq_ignore_ascii_case("YES"),
+                    is_primary_key: key.eq_ignore_ascii_case("PRI"),
+                })
+                .collect(),
+        )
+    }
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub async fn script_object(
@@ -249,35 +281,39 @@ pub async fn script_object(
     kind: &str,
 ) -> Result<String, String> {
     let pool = build_pool(profile, Some(database))?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let fq = format!("{}.{}", escape_bt(database), escape_bt(name));
-    let q = match kind.to_uppercase().as_str() {
-        "VIEW" => format!("SHOW CREATE VIEW {}", fq),
-        "PROCEDURE" => format!("SHOW CREATE PROCEDURE {}", fq),
-        "FUNCTION" => format!("SHOW CREATE FUNCTION {}", fq),
-        _ => format!("SHOW CREATE TABLE {}", fq),
-    };
-    let rows: Vec<Row> = conn
-        .query(q)
-        .await
-        .map_err(|e| format!("MySQL SHOW CREATE failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    if let Some(row) = rows.into_iter().next() {
-        let vals = row.unwrap();
-        // SHOW CREATE TABLE/VIEW puts DDL in column index 1; PROCEDURE/FUNCTION in index 2
-        let ddl_idx = if matches!(kind.to_uppercase().as_str(), "PROCEDURE" | "FUNCTION") {
-            2
-        } else {
-            1
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let fq = format!("{}.{}", escape_bt(database), escape_bt(name));
+        let q = match kind.to_uppercase().as_str() {
+            "VIEW" => format!("SHOW CREATE VIEW {}", fq),
+            "PROCEDURE" => format!("SHOW CREATE PROCEDURE {}", fq),
+            "FUNCTION" => format!("SHOW CREATE FUNCTION {}", fq),
+            _ => format!("SHOW CREATE TABLE {}", fq),
         };
-        if let Some(v) = vals.into_iter().nth(ddl_idx).and_then(myval_to_string) {
-            return Ok(v);
+        let rows: Vec<Row> = conn
+            .query(q)
+            .await
+            .map_err(|e| format!("MySQL SHOW CREATE failed: {}", e))?;
+        drop(conn);
+        if let Some(row) = rows.into_iter().next() {
+            let vals = row.unwrap();
+            let ddl_idx = if matches!(kind.to_uppercase().as_str(), "PROCEDURE" | "FUNCTION") {
+                2
+            } else {
+                1
+            };
+            if let Some(v) = vals.into_iter().nth(ddl_idx).and_then(myval_to_string) {
+                return Ok(v);
+            }
         }
+        Err(format!("No DDL returned for {}", fq))
     }
-    Err(format!("No DDL returned for {}", fq))
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub fn parse_mysql_explain_json(raw: &str) -> Option<PlanOperator> {
@@ -367,179 +403,203 @@ pub async fn execute_query(
 ) -> Result<QueryResultPayload, String> {
     let start = Instant::now();
     let pool = build_pool(profile, database)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
 
-    if estimated_plan || actual_plan {
-        let trimmed = sql.trim().trim_end_matches(';');
-        let explain_sql = if actual_plan {
-            format!("EXPLAIN ANALYZE {}", trimmed)
-        } else {
-            format!("EXPLAIN FORMAT=JSON {}", trimmed)
-        };
-        let rows: Vec<Row> = conn
-            .query(explain_sql)
+    let res = async {
+        let mut conn = pool
+            .get_conn()
             .await
-            .map_err(|e| format!("MySQL EXPLAIN failed: {}", e))?;
-        let _ = pool.disconnect().await;
-        let raw = rows
-            .into_iter()
-            .filter_map(|r| r.unwrap().into_iter().next().and_then(myval_to_string))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tree = if !actual_plan {
-            parse_mysql_explain_json(&raw)
-        } else {
-            Some(PlanOperator {
-                id: "my-analyze".to_string(),
-                physical_op: "MySQL EXPLAIN ANALYZE".to_string(),
-                logical_op: "Actual Tree (see Raw Plan Text)".to_string(),
-                estimated_cost_pct: 100.0,
-                subtree_cost: 0.0,
-                estimated_rows: 0.0,
-                actual_rows: None,
-                actual_elapsed_ms: Some(start.elapsed().as_millis() as f64),
-                actual_cpu_ms: None,
-                object_name: None,
-                children: vec![],
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+
+        if estimated_plan || actual_plan {
+            let trimmed = sql.trim().trim_end_matches(';');
+            let explain_sql = if actual_plan {
+                format!("EXPLAIN ANALYZE {}", trimmed)
+            } else {
+                format!("EXPLAIN FORMAT=JSON {}", trimmed)
+            };
+            let rows: Vec<Row> = conn
+                .query(explain_sql)
+                .await
+                .map_err(|e| format!("MySQL EXPLAIN failed: {}", e))?;
+            drop(conn);
+            let raw = rows
+                .into_iter()
+                .filter_map(|r| r.unwrap().into_iter().next().and_then(myval_to_string))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tree = if !actual_plan {
+                parse_mysql_explain_json(&raw)
+            } else {
+                Some(PlanOperator {
+                    id: "my-analyze".to_string(),
+                    physical_op: "MySQL EXPLAIN ANALYZE".to_string(),
+                    logical_op: "Actual Tree (see Raw Plan Text)".to_string(),
+                    estimated_cost_pct: 100.0,
+                    subtree_cost: 0.0,
+                    estimated_rows: 0.0,
+                    actual_rows: None,
+                    actual_elapsed_ms: Some(start.elapsed().as_millis() as f64),
+                    actual_cpu_ms: None,
+                    object_name: None,
+                    children: vec![],
+                })
+            };
+            let elapsed = start.elapsed().as_millis() as u64;
+            return Ok(QueryResultPayload {
+                result_sets: vec![],
+                messages: vec![QueryMessage {
+                    level: "info".to_string(),
+                    text: format!(
+                        "MySQL {} execution plan generated in {} ms.",
+                        if actual_plan { "actual" } else { "estimated" },
+                        elapsed
+                    ),
+                    line: None,
+                }],
+                execution_ms: elapsed,
+                engine_ms: Some(elapsed as i64),
+                data_scanned_bytes: None,
+                plan_xml: Some(raw),
+                plan_tree: tree,
+                plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
+                missing_indexes: vec![],
+                server_timings: None,
+                dax_plan: None,
+            });
+        }
+
+        let mut result = conn
+            .query_iter(sql.trim())
+            .await
+            .map_err(|e| format!("MySQL query failed: {}", e))?;
+
+        let cols: Vec<ColumnDef> = result
+            .columns()
+            .map(|slice| {
+                slice
+                    .iter()
+                    .map(|c| ColumnDef {
+                        name: c.name_str().to_string(),
+                        data_type: format!("{:?}", c.column_type()),
+                    })
+                    .collect()
             })
-        };
+            .unwrap_or_default();
+
+        // H16: Stream rows and check proposed row bytes BEFORE retaining so a single huge row cannot exceed 32 MiB
+        const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+        let mut out_rows = Vec::new();
+        let mut total: usize = 0;
+        let mut truncated = false;
+        let mut buffered_bytes: usize = 0;
+        if let Some(mut stream) = result
+            .stream::<Row>()
+            .await
+            .map_err(|e| format!("MySQL row stream failed: {}", e))?
+        {
+            while let Some(row_res) = stream.next().await {
+                let row = row_res.map_err(|e| format!("MySQL row fetch failed: {}", e))?;
+                total += 1;
+                if out_rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let vals: Vec<Option<String>> = row.unwrap().into_iter().map(myval_to_string).collect();
+                let row_bytes: usize = vals.iter().map(|v| v.as_ref().map_or(0, |s| s.len())).sum();
+                if exceeds_row_byte_budget(buffered_bytes, row_bytes, MAX_RESULT_BYTES) {
+                    truncated = true;
+                    break;
+                }
+                buffered_bytes = buffered_bytes.saturating_add(row_bytes);
+                out_rows.push(vals);
+            }
+        }
+        drop(result);
+        let affected = conn.affected_rows();
+        drop(conn);
         let elapsed = start.elapsed().as_millis() as u64;
-        return Ok(QueryResultPayload {
-            result_sets: vec![],
+
+        let returned_rows = out_rows.len();
+        let result_sets = if cols.is_empty() {
+            vec![]
+        } else {
+            vec![ResultSetGrid {
+                columns: cols,
+                truncated: truncated || total > returned_rows,
+                total_rows_read: total,
+                rows: out_rows,
+            }]
+        };
+
+        Ok(QueryResultPayload {
+            result_sets,
             messages: vec![QueryMessage {
                 level: "info".to_string(),
-                text: format!(
-                    "MySQL {} execution plan generated in {} ms.",
-                    if actual_plan { "actual" } else { "estimated" },
-                    elapsed
-                ),
+                text: if total > 0 {
+                    format!(
+                        "MySQL returned {} row(s) in {} ms{}.",
+                        if truncated { returned_rows } else { total },
+                        elapsed,
+                        if truncated { " (truncated at row/memory cap)" } else { "" }
+                    )
+                } else {
+                    format!("MySQL command completed ({} rows affected) in {} ms.", affected, elapsed)
+                },
                 line: None,
             }],
             execution_ms: elapsed,
             engine_ms: Some(elapsed as i64),
             data_scanned_bytes: None,
-            plan_xml: Some(raw),
-            plan_tree: tree,
-            plan_mode: Some(if actual_plan { "actual" } else { "estimated" }.to_string()),
-            missing_indexes: vec![], server_timings: None, dax_plan: None,
-        });
-    }
-
-    let mut result = conn
-        .query_iter(sql.trim())
-        .await
-        .map_err(|e| format!("MySQL query failed: {}", e))?;
-
-    let cols: Vec<ColumnDef> = result
-        .columns()
-        .map(|slice| {
-            slice
-                .iter()
-                .map(|c| ColumnDef {
-                    name: c.name_str().to_string(),
-                    data_type: format!("{:?}", c.column_type()),
-                })
-                .collect()
+            plan_xml: None,
+            plan_tree: None,
+            plan_mode: None,
+            missing_indexes: vec![],
+            server_timings: None,
+            dax_plan: None,
         })
-        .unwrap_or_default();
-
-    // H16: Stream rows stopping immediately after `max_rows` (+ 1 probe row) or 32 MB instead of buffering all rows
-    const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
-    let mut out_rows = Vec::new();
-    let mut total: usize = 0;
-    let mut truncated = false;
-    let mut buffered_bytes: usize = 0;
-    if let Some(mut stream) = result
-        .stream::<Row>()
-        .await
-        .map_err(|e| format!("MySQL row stream failed: {}", e))?
-    {
-        while let Some(row_res) = stream.next().await {
-            let row = row_res.map_err(|e| format!("MySQL row fetch failed: {}", e))?;
-            total += 1;
-            if out_rows.len() >= max_rows || buffered_bytes >= MAX_RESULT_BYTES {
-                truncated = true;
-                break;
-            }
-            let vals: Vec<Option<String>> = row.unwrap().into_iter().map(myval_to_string).collect();
-            for v in &vals {
-                if let Some(ref s) = v {
-                    buffered_bytes = buffered_bytes.saturating_add(s.len());
-                }
-            }
-            out_rows.push(vals);
-        }
     }
-    drop(result);
-    let affected = conn.affected_rows();
-    let _ = pool.disconnect().await;
-    let elapsed = start.elapsed().as_millis() as u64;
+    .await;
 
-    let result_sets = if cols.is_empty() {
-        vec![]
-    } else {
-        vec![ResultSetGrid {
-            columns: cols,
-            truncated: truncated || total > out_rows.len(),
-            total_rows_read: total,
-            rows: out_rows,
-        }]
-    };
-
-    Ok(QueryResultPayload {
-        result_sets,
-        messages: vec![QueryMessage {
-            level: "info".to_string(),
-            text: if total > 0 {
-                format!("MySQL returned {} row(s) in {} ms.", total, elapsed)
-            } else {
-                format!("MySQL command completed ({} rows affected) in {} ms.", affected, elapsed)
-            },
-            line: None,
-        }],
-        execution_ms: elapsed,
-        engine_ms: Some(elapsed as i64),
-        data_scanned_bytes: None,
-        plan_xml: None,
-        plan_tree: None,
-        plan_mode: None,
-        missing_indexes: vec![], server_timings: None, dax_plan: None,
-    })
+    // N01: Checked-out `conn` is ALWAYS dropped before `pool.disconnect()` on every branch
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub async fn list_activity(profile: &ConnectionProfile) -> Result<Vec<ActiveSessionItem>, String> {
     let pool = build_pool(profile, None)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    let rows: Vec<Row> = conn
-        .query("SHOW FULL PROCESSLIST")
-        .await
-        .map_err(|e| format!("MySQL PROCESSLIST failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    let mut out = Vec::new();
-    for row in rows {
-        let vals: Vec<Option<String>> = row.unwrap().into_iter().map(myval_to_string).collect();
-        let get = |i: usize| vals.get(i).and_then(|x| x.clone()).unwrap_or_default();
-        let secs: i64 = get(5).parse().unwrap_or(0);
-        out.push(ActiveSessionItem {
-            session_id: get(0),
-            login_name: get(1),
-            database_name: get(3),
-            command: get(4),
-            elapsed_ms: secs * 1000,
-            status: get(6),
-            sql_text: get(7),
-            wait_type: String::new(),
-            blocking_session_id: String::new(),
-            cpu_ms: 0,
-        });
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        let rows: Vec<Row> = conn
+            .query("SHOW FULL PROCESSLIST")
+            .await
+            .map_err(|e| format!("MySQL PROCESSLIST failed: {}", e))?;
+        drop(conn);
+        let mut out = Vec::new();
+        for row in rows {
+            let vals: Vec<Option<String>> = row.unwrap().into_iter().map(myval_to_string).collect();
+            let get = |i: usize| vals.get(i).and_then(|x| x.clone()).unwrap_or_default();
+            let secs: i64 = get(5).parse().unwrap_or(0);
+            out.push(ActiveSessionItem {
+                session_id: get(0),
+                login_name: get(1),
+                database_name: get(3),
+                command: get(4),
+                elapsed_ms: secs * 1000,
+                status: get(6),
+                sql_text: get(7),
+                wait_type: String::new(),
+                blocking_session_id: String::new(),
+                cpu_ms: 0,
+            });
+        }
+        Ok::<Vec<ActiveSessionItem>, String>(out)
     }
-    Ok(out)
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 pub async fn kill_session(profile: &ConnectionProfile, session_id: &str) -> Result<String, String> {
@@ -548,15 +608,20 @@ pub async fn kill_session(profile: &ConnectionProfile, session_id: &str) -> Resu
         .parse()
         .map_err(|_| format!("Invalid MySQL process ID: {}", session_id))?;
     let pool = build_pool(profile, None)?;
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|e| format!("MySQL connect failed: {}", e))?;
-    conn.query_drop(format!("KILL {}", id))
-        .await
-        .map_err(|e| format!("MySQL KILL failed: {}", e))?;
-    let _ = pool.disconnect().await;
-    Ok(format!("Terminated MySQL process {}", id))
+    let res = async {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|e| format!("MySQL connect failed: {}", e))?;
+        conn.query_drop(format!("KILL {}", id))
+            .await
+            .map_err(|e| format!("MySQL KILL failed: {}", e))?;
+        drop(conn);
+        Ok::<String, String>(format!("Terminated MySQL process {}", id))
+    }
+    .await;
+    disconnect_pool_safely(pool).await;
+    res
 }
 
 #[cfg(test)]
@@ -586,5 +651,12 @@ mod tests {
         assert_eq!(tree.children.len(), 1);
         assert_eq!(tree.children[0].object_name.as_deref(), Some("orders"));
         assert!(tree.children[0].estimated_cost_pct > 50.0);
+    }
+
+    #[test]
+    fn h16_row_byte_budget_rejects_oversized_single_row() {
+        assert!(!exceeds_row_byte_budget(0, 1024, 32 * 1024 * 1024));
+        assert!(exceeds_row_byte_budget(0, 33 * 1024 * 1024, 32 * 1024 * 1024));
+        assert!(exceeds_row_byte_budget(31 * 1024 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024));
     }
 }

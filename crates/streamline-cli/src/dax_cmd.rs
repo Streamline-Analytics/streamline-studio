@@ -16,7 +16,8 @@ use streamline_dax::models::{
 
 static RPC_ALL_QUERIES_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static RPC_LOAD_TEST_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-static RPC_E2E_ABORT: Mutex<Option<(u64, tokio::task::AbortHandle)>> = Mutex::new(None);
+static RPC_E2E_JOBS: std::sync::LazyLock<streamline_core::tab_jobs::TabJobs> =
+    std::sync::LazyLock::new(Default::default);
 static RPC_E2E_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Subcommand)]
@@ -317,7 +318,7 @@ pub enum DaxCommands {
         /// Discover live Power BI / Fabric Service reports bound to traced models (Fabric getDefinition + in-memory .pbix fallback)
         #[arg(long)]
         live_reports: bool,
-        /// Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 engines
+        /// Discover upstream Copy Jobs, Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 engines
         #[arg(long)]
         upstream_code: bool,
         /// Bypass in-memory cache and re-fetch live reports & upstream code
@@ -338,7 +339,7 @@ pub enum DaxCommands {
         /// Repeatable multi-workspace SQL sources in `<conn>` or `<conn>:<database>` format (e.g. Bronze + Silver + Gold Lakehouses across different workspaces!)
         #[arg(long = "sql-source")]
         sql_sources: Vec<String>,
-        /// Max SQL objects to scan per SQL source (default 60)
+        /// Max SQL objects per SQL source. Use 0 for the complete catalog (default 60)
         #[arg(long, default_value_t = 60)]
         sql_max_objects: usize,
         /// Optional focus node (SQL table/view, model table, DAX measure, or report visual/page) for full blast radius
@@ -368,14 +369,17 @@ pub enum DaxCommands {
         new_name: Option<String>,
         #[arg(long)]
         expression: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long, default_value = "")]
-        format_string: String,
-        #[arg(long, default_value = "")]
-        display_folder: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        format_string: Option<String>,
+        #[arg(long)]
+        display_folder: Option<String>,
         #[arg(long)]
         hidden: Option<bool>,
+        /// Optimistic-concurrency revision token returned by dry-run preview (required when passing --apply)
+        #[arg(long)]
+        expected_revision: Option<String>,
         /// Apply edit atomically to TMDL or deploy via TMSL createOrReplace (omit for dry-run diff + BPA pre-check)
         #[arg(long)]
         apply: bool,
@@ -446,6 +450,9 @@ fn build_ephemeral_profile(
     local_port_opt: Option<u16>,
     find_conn: fn(&str) -> Result<ConnectionProfile, String>,
 ) -> Result<ConnectionProfile, String> {
+    if streamline_core::headless_azure::enabled() && (conn_opt.is_none() || local_port_opt.is_some()) {
+        return Err("Headless Azure requires a saved Power BI connection. Use --conn with a name or ID.".into());
+    }
     if let Some(port) = local_port_opt {
         return Ok(ConnectionProfile {
             id: String::new(),
@@ -1564,7 +1571,7 @@ pub async fn run_dax_cli(
                 );
                 for (stage, label) in [
                     ("source_system", "Source Systems"),
-                    ("upstream_code", "Notebooks/Procs"),
+                    ("upstream_code", "Jobs/Code"),
                     ("sql_table", "SQL Tables"),
                     ("sql_view", "SQL Views"),
                     ("upstream_model", "Upstream Models"),
@@ -1576,6 +1583,9 @@ pub async fn run_dax_cli(
                     if let Some(&cnt) = graph.stage_counts.get(stage) {
                         println!("  {:16} {}", label, cnt);
                     }
+                }
+                if let Some(coverage) = &graph.fabric_coverage {
+                    println!("  {}", coverage.summary());
                 }
                 if let Some(ref audit) = graph.unused_audit {
                     println!(
@@ -1621,6 +1631,7 @@ pub async fn run_dax_cli(
             format_string,
             display_folder,
             hidden,
+            expected_revision,
             apply,
             json: as_json,
         } => {
@@ -1646,7 +1657,7 @@ pub async fn run_dax_cli(
                 format_string,
                 display_folder,
                 is_hidden: hidden,
-                expected_revision: None,
+                expected_revision,
             };
             if apply {
                 let res = powerbi::apply_measure_edit(
@@ -1673,6 +1684,7 @@ pub async fn run_dax_cli(
                     println!("{}", serde_json::to_string_pretty(&prev).map_err(|e| e.to_string())?);
                 } else {
                     println!("DRY-RUN PREVIEW ({}): {}", prev.target_kind, prev.target_location);
+                    println!("Base Revision: {}", prev.base_revision);
                     println!(
                         "BPA Health: {}/100 -> {}/100 (+{} new, -{} resolved)",
                         prev.bpa_before_score,
@@ -1681,7 +1693,10 @@ pub async fn run_dax_cli(
                         prev.bpa_resolved_findings.len()
                     );
                     println!("{}", prev.unified_diff);
-                    println!("Pass --apply to write atomically to TMDL or deploy via XMLA TMSL.");
+                    println!(
+                        "Pass --apply --expected-revision {} to write atomically to TMDL or deploy via XMLA TMSL.",
+                        prev.base_revision
+                    );
                 }
             }
             Ok(())
@@ -2013,7 +2028,7 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                     "model": { "type": "string", "description": "Semantic model name, or '__ALL__' to scan every model in the workspace" },
                     "pbi_sources": {
                         "type": "array",
-                        "description": "Optional list of multiple Power BI workspaces (up to 24) to trace simultaneously; omit database or pass '__ALL__' to trace all models in each workspace",
+                        "description": "Optional list of multiple Power BI workspaces to trace simultaneously; omit database or pass '__ALL__' to trace all models in each workspace",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -2039,10 +2054,10 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                             "required": ["connection"]
                         }
                     },
-                    "sql_max_objects": { "type": "integer", "default": 60 },
+                    "sql_max_objects": { "type": "integer", "minimum": 0, "default": 60, "description": "SQL objects per source, 0 for all" },
                     "focus": { "type": "string", "description": "Optional focus node (SQL table/view, model table, measure, or report visual/page) for full blast radius" },
                     "include_live_reports": { "type": "boolean", "default": false, "description": "Discover live Power BI / Fabric Service reports bound to traced models" },
-                    "include_upstream_code": { "type": "boolean", "default": false, "description": "Discover upstream Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 Tier 1 & Tier 2 engines" },
+                    "include_upstream_code": { "type": "boolean", "default": false, "description": "Discover upstream Copy Jobs, Notebooks, Pipelines, Stored Procs, Tasks, MatViews & Source Systems across all 13 Tier 1 & Tier 2 engines" },
                     "force_refresh_cache": { "type": "boolean", "default": false },
                     "auto_attach_sql": { "type": "boolean", "default": false, "description": "Automatically resolve & attach saved SQL connections referenced by Semantic Model partitions" },
                     "repo_path": { "type": "string", "description": "Optional local Git repo folder (.ipynb, .py PySpark/DLT, .sql dbt/scripts) to stitch upstream code" },
@@ -2064,10 +2079,11 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                     "measure": { "type": "string" },
                     "new_name": { "type": "string" },
                     "expression": { "type": "string" },
-                    "description": { "type": "string" },
-                    "format_string": { "type": "string" },
-                    "display_folder": { "type": "string" },
+                    "description": { "type": "string", "description": "Optional description; omit to preserve existing value, pass empty string to clear" },
+                    "format_string": { "type": "string", "description": "Optional formatString; omit to preserve existing value, pass empty string to clear" },
+                    "display_folder": { "type": "string", "description": "Optional displayFolder; omit to preserve existing value, pass empty string to clear" },
                     "is_hidden": { "type": "boolean" },
+                    "expected_revision": { "type": "string", "description": "Required when apply=true: base_revision returned by the dry-run preview" },
                     "apply": { "type": "boolean", "default": false }
                 },
                 "required": ["table", "measure", "expression"]
@@ -2611,7 +2627,7 @@ pub async fn try_handle_dax_mcp_tool(
             let mut resolved_pbi_sources: Vec<streamline_core::models::SqlLineageSource> = Vec::new();
             if tmdl_p.is_none() {
                 if let Some(arr) = args.get("pbi_sources").and_then(|v| v.as_array()) {
-                    for item in arr.iter().take(24) {
+                    for item in arr {
                         if let Some(cname) = item.get("connection").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                             let pp = find_conn(cname)?;
                             if pp.engine != EngineKind::PowerBi {
@@ -2666,7 +2682,7 @@ pub async fn try_handle_dax_mcp_tool(
                 });
             }
             if let Some(arr) = args.get("sql_sources").and_then(|v| v.as_array()) {
-                for item in arr.iter().take(16) {
+                for item in arr {
                     if let Some(cname) = item.get("connection").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                         let sp = find_conn(cname)?;
                         let db = item
@@ -2685,8 +2701,7 @@ pub async fn try_handle_dax_mcp_tool(
             let sql_max = args
                 .get("sql_max_objects")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(60)
-                .clamp(10, 250) as usize;
+                .unwrap_or(60) as usize;
             let opts = streamline_core::models::E2eTraceOptions {
                 include_live_reports: args.get("include_live_reports").and_then(|v| v.as_bool()).unwrap_or(false),
                 include_upstream_code: args.get("include_upstream_code").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -2736,9 +2751,9 @@ pub async fn try_handle_dax_mcp_tool(
                 measure_name: args.get("measure").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 new_name: opt_str("new_name").map(String::from),
                 expression: args.get("expression").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                description: args.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                format_string: args.get("format_string").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                display_folder: args.get("display_folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                description: args.get("description").and_then(|v| v.as_str()).map(String::from),
+                format_string: args.get("format_string").and_then(|v| v.as_str()).map(String::from),
+                display_folder: args.get("display_folder").and_then(|v| v.as_str()).map(String::from),
                 is_hidden: args.get("is_hidden").and_then(|v| v.as_bool()),
                 expected_revision: args.get("expected_revision").and_then(|v| v.as_str()).map(String::from),
             };
@@ -3206,7 +3221,7 @@ pub async fn try_handle_dax_rpc(
             let mut resolved_pbi_sources: Vec<streamline_core::models::SqlLineageSource> = Vec::new();
             if tmdl_p.is_none() {
                 if let Some(arr) = params.get("pbiSources").and_then(|v| v.as_array()) {
-                    for item in arr.iter().take(24) {
+                    for item in arr {
                         if let Some(pp_val) = item.get("profile").filter(|v| !v.is_null()) {
                             let pp = hydrate_profile(&json!({ "profile": pp_val }))?;
                             if pp.engine != EngineKind::PowerBi {
@@ -3246,7 +3261,7 @@ pub async fn try_handle_dax_rpc(
             }
             let mut resolved_sql_sources: Vec<streamline_core::models::SqlLineageSource> = Vec::new();
             if let Some(arr) = params.get("sqlSources").and_then(|v| v.as_array()) {
-                for item in arr.iter().take(16) {
+                for item in arr {
                     if let Some(sp_val) = item.get("profile").filter(|v| !v.is_null()) {
                         let sp = hydrate_profile(&json!({ "profile": sp_val }))?;
                         let db = item
@@ -3280,8 +3295,7 @@ pub async fn try_handle_dax_rpc(
             let sql_max = params
                 .get("sqlMaxObjects")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(60)
-                .clamp(10, 250) as usize;
+                .unwrap_or(60) as usize;
             let focus = params
                 .get("focusNode")
                 .and_then(|v| v.as_str())
@@ -3312,18 +3326,11 @@ pub async fn try_handle_dax_rpc(
                 )
                 .await
             });
-            let seq = RPC_E2E_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
-                if let Some((_, prev)) = guard.replace((seq, handle.abort_handle())) {
-                    prev.abort();
-                }
-            }
+            let tab = params.get("tabId").and_then(Value::as_str).unwrap_or_default();
+            let seq = RPC_E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+            RPC_E2E_JOBS.start(tab, seq, handle.abort_handle());
             let joined = handle.await;
-            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
-                if guard.as_ref().map(|(s, _)| *s) == Some(seq) {
-                    *guard = None;
-                }
-            }
+            RPC_E2E_JOBS.finish(tab, seq);
             let graph = match joined {
                 Ok(res) => res?,
                 Err(e) if e.is_cancelled() => return Err("Trace cancelled.".to_string()),
@@ -3333,12 +3340,8 @@ pub async fn try_handle_dax_rpc(
         }
         .await),
         "dax_e2e_lineage_stop" => Some(async {
-            if let Ok(mut guard) = RPC_E2E_ABORT.lock() {
-                if let Some((_, handle)) = guard.take() {
-                    handle.abort();
-                }
-            }
-            Ok(json!({ "cancelled": true }))
+            let tab = params.get("tabId").and_then(Value::as_str).unwrap_or_default();
+            Ok(json!({ "cancelled": RPC_E2E_JOBS.cancel(tab) }))
         }
         .await),
         "dax_export_e2e_html_pack" => Some(async {

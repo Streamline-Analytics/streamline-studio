@@ -1,3 +1,4 @@
+import { shortcut } from "../utils/shortcuts";
 import React, { useMemo, useState } from "react";
 import { Clock, Globe, Play, Plus, Trash2, X } from "lucide-react";
 import { QueryHistoryEntry } from "../types";
@@ -53,7 +54,7 @@ export const HistoryModal: React.FC<Props> = ({
               <Clock size={16} /> Query History
             </h3>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-              Last {entries.length} executed queries (⌘H)
+              Last {entries.length} executed queries ({shortcut("⌘H")})
             </div>
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>

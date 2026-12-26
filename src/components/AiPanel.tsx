@@ -1,3 +1,4 @@
+import { shortcut } from "../utils/shortcuts";
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -369,7 +370,7 @@ export const AiPanel: React.FC<Props> = ({
           <button
             className="btn btn-ghost"
             style={{ height: 24, padding: "0 5px" }}
-            title="Close AI Panel (⌘K)"
+            title={shortcut("Close AI Panel (⌘K)")}
             onClick={onClose}
           >
             <X size={14} />
@@ -669,7 +670,7 @@ export const AiPanel: React.FC<Props> = ({
         <textarea
           className="ai-textarea"
           rows={3}
-          placeholder="Ask AI to write, fix, or optimize SQL… (⌘↵ to send)"
+          placeholder={shortcut("Ask AI to write, fix, or optimize SQL… (⌘↵ to send)")}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {

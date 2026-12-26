@@ -17,8 +17,10 @@ use std::path::{Path, PathBuf};
 
 const MAX_REPO_FILES: usize = 512;
 const MAX_REPO_DIRS: usize = 1024;
+const MAX_REPO_DEPTH: usize = 7;
 const MAX_REPO_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPO_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_PLATFORM_FILE_BYTES: u64 = 64 * 1024;
 
 /// One paired `(source -> target)` entry discovered inside a metadata-driven Python config dict
 /// (e.g. `TABLE_CONFIG = { "emp": { "bronze_table": "Bronze.dbo.raw_employees", "silver_table": "hr.dim_emp" } }`
@@ -36,6 +38,9 @@ pub struct ConfigTableMapping {
 pub struct ParsedCodeLineage {
     /// `(db, schema, table)` read from warehouse/lakehouse
     pub table_reads: Vec<(String, String, String)>,
+    /// Tables listed in OPTIMIZE/VACUUM configurations. These are operational
+    /// references, excluded from data dependency traversal.
+    pub maintenance_tables: Vec<(String, String, String)>,
     /// `(db, schema, table)` written/materialized to warehouse/lakehouse
     pub table_writes: Vec<(String, String, String)>,
     /// `(engine_kind, label, detail)` external upstream source systems (REST APIs, S3, ADLS, JDBC, Kafka, Linked Server, SaaS)
@@ -380,67 +385,7 @@ pub fn extract_ipynb_source(ipynb_json: &str) -> (String, Vec<String>) {
     (py_code, sql_cells)
 }
 
-/// Scan Python `def fn(...):` helpers whose body executes SQL/Delta writes (`INSERT INTO`,
-/// `INSERT OVERWRITE`, `CREATE TABLE`, `MERGE INTO`, `saveAsTable`, `toTable`, `.save(`)
-/// and return their names (e.g. `_sql_overwrite`, `_sql_create`, `_sql_merge`, `_sql_append`, `write_delta`).
-fn detect_python_write_helpers(code: &str) -> Vec<String> {
-    let mut helpers = Vec::new();
-    let lines: Vec<&str> = code.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let raw = lines[i];
-        let trimmed = raw.trim_start();
-        if let Some(after_def) = trimmed.strip_prefix("def ") {
-            let def_indent = raw.len() - trimmed.len();
-            if let Some(paren) = after_def.find('(') {
-                let fn_name = after_def[..paren].trim();
-                let params = after_def[paren + 1..]
-                    .split(')')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let has_table_param = params.contains("table")
-                    || params.contains("target")
-                    || params.contains("dest")
-                    || params.contains("output");
-                if !fn_name.is_empty()
-                    && has_table_param
-                    && fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    let mut body = String::new();
-                    let mut j = i + 1;
-                    while j < lines.len() {
-                        let b = lines[j];
-                        let bt = b.trim_start();
-                        if !bt.is_empty() && !bt.starts_with('#') {
-                            let bi = b.len() - bt.len();
-                            if bi <= def_indent {
-                                break;
-                            }
-                            body.push_str(bt);
-                            body.push('\n');
-                        }
-                        j += 1;
-                    }
-                    let bl = body.to_ascii_lowercase();
-                    if bl.contains("insert into")
-                        || bl.contains("insert overwrite")
-                        || bl.contains("merge into")
-                        || bl.contains("create table")
-                        || bl.contains("create or replace table")
-                        || bl.contains("saveastable")
-                        || bl.contains("totable(")
-                        || bl.contains(".save(")
-                    {
-                        helpers.push(fn_name.to_string());
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    helpers
-}
+mod python;
 
 /// Extract top-level Python target table constants (`SILVER_TABLE = "schema.tbl"`, `TARGET_TABLE = ...`, etc.)
 /// when the notebook actually performs SQL/Delta write operations.
@@ -731,7 +676,7 @@ fn extract_python_config_mappings(code: &str) -> Vec<ConfigTableMapping> {
 
 /// Resolve simple Python string constant assignments (`var = "literal"`) and substitute `{var}`
 /// inside f-strings or direct variable call arguments like `saveAsTable(target_table)`.
-fn expand_python_string_vars(code: &str) -> String {
+fn expand_python_string_vars(code: &str) -> (String, std::collections::BTreeMap<String, String>) {
     let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for line in code.lines() {
         let trimmed = line.trim();
@@ -784,7 +729,7 @@ fn expand_python_string_vars(code: &str) -> String {
         }
     }
     if vars.is_empty() {
-        return code.to_string();
+        return (code.to_string(), vars);
     }
     const MAX_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
     let mut out = code.to_string();
@@ -819,7 +764,7 @@ fn expand_python_string_vars(code: &str) -> String {
             out = out.replace(&arg_first, &format!("(\"{}\", ", v));
         }
     }
-    out
+    (out, vars)
 }
 
 /// Extract `(database, schema, table)` reads and writes from AWS Glue DynamicFrame / Sink APIs:
@@ -1037,10 +982,13 @@ fn collect_spark_temp_views(code: &str, sql_cells: &[String]) -> HashSet<String>
 
 /// Parse PySpark / Python / Spark SQL / Delta Live Tables / AWS Glue source code.
 pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> ParsedCodeLineage {
-    let expanded_owned = expand_python_string_vars(code);
+    let (expanded_owned, vars) = expand_python_string_vars(code);
     let code = expanded_owned.as_str();
     let temp_views = collect_spark_temp_views(code, extra_sql_cells);
-    let mut out = ParsedCodeLineage::default();
+    let mut out = ParsedCodeLineage {
+        maintenance_tables: fabric::configured_maintenance(code),
+        ..Default::default()
+    };
     let mut seen_reads: HashSet<(String, String, String)> = HashSet::new();
     let mut seen_writes: HashSet<(String, String, String)> = HashSet::new();
     let mut seen_sources: HashSet<(String, String)> = HashSet::new();
@@ -1097,30 +1045,14 @@ pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> 
     for (db, sch, tbl) in glue_writes {
         push_write(db, sch, tbl);
     }
-    let mut write_calls: Vec<String> = vec![
-        "saveAsTable(".to_string(),
-        "insertInto(".to_string(),
-        "toTable(".to_string(),
-        "DeltaTable.forName(".to_string(),
-        "dlt.table(".to_string(),
-    ];
-    for helper in detect_python_write_helpers(code) {
-        write_calls.push(format!("{}(", helper));
-    }
-    for call in &write_calls {
-        for arg in extract_call_string_args(code, call) {
-            if let Some((db, sch, tbl)) = split_table_identifier(&arg) {
-                push_write(db, sch, tbl);
-            }
+    let (table_reads, table_writes) = python::table_arguments(code, &vars);
+    for arg in table_writes {
+        if let Some((db, sch, tbl)) = split_table_identifier(arg) {
+            push_write(db, sch, tbl);
         }
     }
 
-    // 1b. Parse top-level target table constants (`SILVER_TABLE = "schema.tbl"`, `TARGET_TABLE = ...`)
-    for (db, sch, tbl) in extract_python_target_table_constants(code) {
-        push_write(db, sch, tbl);
-    }
-
-    // 1c. Parse multi-entry config-dict medallion mappings (`TABLE_CONFIG`, `OBJECT_CONFIG`)
+    // 1b. Parse multi-entry config-dict medallion mappings (`TABLE_CONFIG`, `OBJECT_CONFIG`)
     let cfg_maps = extract_python_config_mappings(code);
     if cfg_maps.len() >= 2 {
         out.config_entries = cfg_maps;
@@ -1134,20 +1066,10 @@ pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> 
         push_write(single.target_table.0, single.target_table.1, single.target_table.2);
     }
 
-    // 2. Parse explicit read calls: `spark.table("...")`, `.table("...")`, `dlt.read("...")`,
-    //    `dlt.read_stream("...")`, `create_dynamic_frame.from_catalog(...)`, plus OneLake `.load("...")`
-    for call in [
-        "spark.table(",
-        "spark.read.table(",
-        "spark.readStream.table(",
-        ").table(",
-        "dlt.read(",
-        "dlt.read_stream(",
-    ] {
-        for arg in extract_call_string_args(code, call) {
-            if let Some((db, sch, tbl)) = split_table_identifier(&arg) {
-                push_read(db, sch, tbl);
-            }
+    // 2. Only the table parameter of Spark/DLT reads denotes a table.
+    for arg in table_reads {
+        if let Some((db, sch, tbl)) = split_table_identifier(arg) {
+            push_read(db, sch, tbl);
         }
     }
 
@@ -1263,17 +1185,21 @@ pub fn parse_python_or_notebook_code(code: &str, extra_sql_cells: &[String]) -> 
         }
     }
 
-    // Drop self-reads on tables this notebook itself writes (incremental MERGE / Delta upsert)
-    // so notebooks flow cleanly left -> right into their target tables without 2-cycles!
-    if !out.table_writes.is_empty() && !out.table_reads.is_empty() {
-        let written_tbls: HashSet<String> = out
-            .table_writes
-            .iter()
-            .map(|(_, _, t)| t.to_ascii_lowercase())
-            .collect();
-        out.table_reads
-            .retain(|(_, _, t)| !written_tbls.contains(&t.to_ascii_lowercase()));
+    // A conventional constant is only a fallback. A notebook can declare
+    // BRONZE_TABLE as its input and dynamically construct a different output.
+    // Never allow the naming heuristic to reverse an observed read.
+    for (db, schema, table) in extract_python_target_table_constants(code) {
+        let key = (db.to_ascii_lowercase(), schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+        if !seen_reads.contains(&key) {
+            push_write(db, schema, table);
+        }
     }
+
+    // Incremental merges read their own output. A different lakehouse or schema
+    // with the same table name is still a real input.
+    out.table_reads.retain(|(db, schema, table)| {
+        !seen_writes.contains(&(db.to_ascii_lowercase(), schema.to_ascii_lowercase(), table.to_ascii_lowercase()))
+    });
 
     out
 }
@@ -1464,213 +1390,17 @@ pub fn parse_sql_script_lineage(sql: &str) -> ParsedCodeLineage {
     out
 }
 
-/// Parse a Microsoft Fabric Data Pipeline JSON definition (`pipeline-content.json`) into
-/// source systems, pipeline node, called notebooks/procs, and sink SQL tables!
+pub mod fabric;
+
+/// Parse a local Fabric pipeline without a live workspace catalog.
 pub fn parse_fabric_pipeline_json(
     pipeline_name: &str,
     json_text: &str,
 ) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>) {
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-    let Ok(root) = serde_json::from_str::<Value>(json_text) else {
-        return (nodes, edges);
-    };
-    let pipe_id = format!("code:fabric_pipeline:{}", slug_id(pipeline_name));
-    let mut activity_summaries = Vec::new();
-
-    let activities = root
-        .pointer("/properties/activities")
-        .and_then(|v| v.as_array())
-        .or_else(|| root.get("activities").and_then(|v| v.as_array()));
-
-    if let Some(acts) = activities {
-        for act in acts {
-            let aname = act.get("name").and_then(|v| v.as_str()).unwrap_or("Activity");
-            let atype = act.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            activity_summaries.push(format!("{} ({})", aname, atype));
-
-            match atype {
-                "Copy" => {
-                    let src_type = act
-                        .pointer("/typeProperties/source/type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("ExternalSource");
-                    let src_table = act
-                        .pointer("/typeProperties/source/datasetSettings/typeProperties/table")
-                        .or_else(|| act.pointer("/typeProperties/source/datasetSettings/typeProperties/tableName"))
-                        .or_else(|| act.pointer("/typeProperties/source/sqlReaderQuery"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let src_label = if !src_table.is_empty() && src_table.len() <= 64 {
-                        format!("{} · {}", src_type.trim_end_matches("Source"), src_table)
-                    } else {
-                        src_type.trim_end_matches("Source").to_string()
-                    };
-                    let src_id = format!("src:fabric_copy:{}", slug_id(&src_label));
-                    nodes.push(ExternalUpstreamNode {
-                        id: src_id.clone(),
-                        stage: "source_system".to_string(),
-                        label: src_label.clone(),
-                        subtitle: format!("PIPELINE SOURCE · {}", src_type),
-                        engine: "fabric".to_string(),
-                        detail_code: format!("-- Fabric Pipeline Copy Source\n-- Activity: {}\n-- Type: {}\n-- Source: {}", aname, src_type, src_table),
-                        description: String::new(),
-                        metadata: vec![format!("Activity: {}", aname), format!("Connector: {}", src_type)],
-                    });
-                    edges.push(ExternalUpstreamEdge {
-                        from_id: src_id,
-                        to_id: pipe_id.clone(),
-                        target_db: String::new(),
-                        target_schema: String::new(),
-                        target_table: String::new(),
-                        edge_type: "source_to_code".to_string(),
-                        label: "Copy source".to_string(),
-                    });
-
-                    let sink_tbl = act
-                        .pointer("/typeProperties/sink/datasetSettings/typeProperties/table")
-                        .or_else(|| act.pointer("/typeProperties/sink/datasetSettings/typeProperties/tableName"))
-                        .or_else(|| act.pointer("/typeProperties/sink/tableName"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let sink_sch = act
-                        .pointer("/typeProperties/sink/datasetSettings/typeProperties/schema")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if !sink_tbl.is_empty() {
-                        edges.push(ExternalUpstreamEdge {
-                            from_id: pipe_id.clone(),
-                            to_id: String::new(),
-                            target_db: String::new(),
-                            target_schema: sink_sch.to_string(),
-                            target_table: sink_tbl.to_string(),
-                            edge_type: "code_writes_table".to_string(),
-                            label: "Copy sink".to_string(),
-                        });
-                    }
-                }
-                "TridentNotebook" | "SynapseNotebook" => {
-                    let nb_name = act
-                        .pointer("/typeProperties/notebookId")
-                        .or_else(|| act.pointer("/typeProperties/notebook/referenceName"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(aname);
-                    let nb_id = format!("code:fabric_notebook:{}", slug_id(nb_name));
-                    edges.push(ExternalUpstreamEdge {
-                        from_id: pipe_id.clone(),
-                        to_id: nb_id,
-                        target_db: String::new(),
-                        target_schema: String::new(),
-                        target_table: String::new(),
-                        edge_type: "code_calls_code".to_string(),
-                        label: "runs notebook".to_string(),
-                    });
-                }
-                "WebActivity" | "WebHook" => {
-                    if let Some(url) = act.pointer("/typeProperties/url").and_then(|v| v.as_str()) {
-                        let safe = sanitize_endpoint_for_display(url);
-                        let host = extract_url_host(&safe);
-                        if !host.is_empty() {
-                            let src_id = format!("src:web:{}", slug_id(&host));
-                            nodes.push(ExternalUpstreamNode {
-                                id: src_id.clone(),
-                                stage: "source_system".to_string(),
-                                label: host.clone(),
-                                subtitle: "REST API · WebActivity".to_string(),
-                                engine: infer_saas_engine(&host).to_string(),
-                                detail_code: format!("-- Fabric WebActivity '{}'\n-- Endpoint: {}", aname, safe),
-                                description: String::new(),
-                                metadata: vec![format!("Activity: {}", aname)],
-                            });
-                            edges.push(ExternalUpstreamEdge {
-                                from_id: src_id,
-                                to_id: pipe_id.clone(),
-                                target_db: String::new(),
-                                target_schema: String::new(),
-                                target_table: String::new(),
-                                edge_type: "source_to_code".to_string(),
-                                label: "REST API".to_string(),
-                            });
-                        }
-                    }
-                }
-                "SqlServerStoredProcedure" => {
-                    if let Some(sp) = act
-                        .pointer("/typeProperties/storedProcedureName")
-                        .and_then(|v| v.as_str())
-                    {
-                        if let Some((db, sch, tbl)) = split_table_identifier(sp) {
-                            edges.push(ExternalUpstreamEdge {
-                                from_id: pipe_id.clone(),
-                                to_id: String::new(),
-                                target_db: db,
-                                target_schema: sch,
-                                target_table: tbl,
-                                edge_type: "code_writes_table".to_string(),
-                                label: "executes proc".to_string(),
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Redact sensitive keys (headers, passwords, tokens, secrets, auth) from pipeline JSON before preview
-    let redacted_preview: String = match serde_json::from_str::<serde_json::Value>(json_text) {
-        Ok(mut v) => {
-            fn redact_json_secrets(val: &mut serde_json::Value) {
-                match val {
-                    serde_json::Value::Object(map) => {
-                        for (k, v) in map.iter_mut() {
-                            let kl = k.to_ascii_lowercase();
-                            if kl.contains("secret")
-                                || kl.contains("password")
-                                || kl.contains("token")
-                                || kl.contains("apikey")
-                                || kl.contains("api_key")
-                                || kl.contains("authorization")
-                                || kl.contains("credential")
-                                || kl == "headers"
-                                || kl == "authentication"
-                            {
-                                *v = serde_json::Value::String("[REDACTED]".to_string());
-                            } else {
-                                redact_json_secrets(v);
-                            }
-                        }
-                    }
-                    serde_json::Value::Array(arr) => {
-                        for item in arr.iter_mut() {
-                            redact_json_secrets(item);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            redact_json_secrets(&mut v);
-            serde_json::to_string_pretty(&v)
-                .unwrap_or_default()
-                .chars()
-                .take(6000)
-                .collect()
-        }
-        Err(_) => String::new(),
-    };
-
-    nodes.push(ExternalUpstreamNode {
-        id: pipe_id,
-        stage: "upstream_code".to_string(),
-        label: pipeline_name.to_string(),
-        subtitle: format!("FABRIC DATA PIPELINE · {} activities", activity_summaries.len()),
-        engine: "fabric".to_string(),
-        detail_code: redacted_preview,
-        description: String::new(),
-        metadata: activity_summaries.into_iter().take(20).collect(),
-    });
-
-    (nodes, edges)
+    let id = fabric::code_id("PIPELINE", "", pipeline_name);
+    let graph = fabric::parse_pipeline(pipeline_name, &id, "", json_text, &Default::default())
+        .unwrap_or_default();
+    (graph.nodes, graph.edges)
 }
 
 /// Convert a `ParsedCodeLineage` artifact (Notebook, Python ETL, dbt Model, Stored Proc, Glue Job, Task)
@@ -1692,9 +1422,27 @@ pub fn materialize_code_lineage(
     // with the other 19 tables in the same config dictionary!
     if parsed.config_entries.len() >= 2 {
         let preview_snip: String = code_snippet.chars().take(12_000).collect();
+        let mut distinct = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for entry in &parsed.config_entries {
+            let key = slug_id(&entry.entry_key);
+            if !distinct.insert(key.clone()) {
+                duplicates.insert(key);
+            }
+        }
         for entry in parsed.config_entries {
-            let entry_nid = format!("{}:{}", code_node_id, slug_id(&entry.entry_key));
-            let entry_lbl = format!("{} [{}]", label, entry.target_table.2);
+            let key = slug_id(&entry.entry_key);
+            let (entry_nid, entry_lbl) = if duplicates.contains(&key) {
+                // The same table name can occur in multiple schemas. Preserve
+                // each coordinate separately, including non-ASCII identifiers.
+                let (db, schema, table) = &entry.target_table;
+                let parts = [db.as_str(), schema.as_str(), table.as_str()];
+                let id = parts.map(|s| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>()).join(":");
+                let name = parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(".");
+                (format!("{code_node_id}:mapping:{id}"), format!("{label} [{name}]"))
+            } else {
+                (format!("{code_node_id}:{key}"), format!("{} [{}]", label, entry.target_table.2))
+            };
             nodes.push(ExternalUpstreamNode {
                 id: entry_nid.clone(),
                 stage: "upstream_code".to_string(),
@@ -1801,6 +1549,18 @@ pub fn materialize_code_lineage(
             target_table: String::new(),
             edge_type: "source_to_code".to_string(),
             label: "ingests".to_string(),
+        });
+    }
+
+    for (db, sch, tbl) in parsed.maintenance_tables {
+        edges.push(ExternalUpstreamEdge {
+            from_id: String::new(),
+            to_id: code_node_id.clone(),
+            target_db: if db.is_empty() { default_db.to_string() } else { db },
+            target_schema: sch,
+            target_table: tbl,
+            edge_type: "code_maintains_table".into(),
+            label: "configured maintenance".into(),
         });
     }
 
@@ -2007,11 +1767,24 @@ pub fn parse_dbt_manifest_json(
     (nodes, edges, col_edges)
 }
 
-/// Parse OpenLineage `RunEvent` JSON (single event object, JSON array, or NDJSON lines written by
-/// Spark / Fabric OpenLineage listener) into exact runtime table & column lineage edges.
+/// Parse OpenLineage `RunEvent` JSON (single event object, JSON array, or NDJSON lines)
+/// into exact runtime table & column lineage edges.
 pub fn parse_openlineage_events_json(
     json_text: &str,
 ) -> (Vec<ExternalUpstreamNode>, Vec<ExternalUpstreamEdge>, Vec<ExternalColumnLineageEdge>) {
+    let (n, e, c, _) = parse_openlineage_events_json_with_warnings(json_text);
+    (n, e, c)
+}
+
+/// Same as `parse_openlineage_events_json`, plus omission diagnostics when the 500-event cap is hit (M08).
+pub fn parse_openlineage_events_json_with_warnings(
+    json_text: &str,
+) -> (
+    Vec<ExternalUpstreamNode>,
+    Vec<ExternalUpstreamEdge>,
+    Vec<ExternalColumnLineageEdge>,
+    Vec<String>,
+) {
     let mut nodes: Vec<ExternalUpstreamNode> = Vec::new();
     let mut edges: Vec<ExternalUpstreamEdge> = Vec::new();
     let mut col_edges: Vec<ExternalColumnLineageEdge> = Vec::new();
@@ -2020,38 +1793,78 @@ pub fn parse_openlineage_events_json(
     let mut seen_cols: HashSet<String> = HashSet::new();
 
     let mut events: Vec<serde_json::Value> = Vec::new();
+    let mut ol_warnings: Vec<String> = Vec::new();
+    let mut events_omitted: usize = 0;
     let trimmed = json_text.trim();
     if trimmed.is_empty() {
-        return (nodes, edges, col_edges);
+        return (nodes, edges, col_edges, ol_warnings);
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(arr) = v.as_array() {
+            if arr.len() > 500 {
+                events_omitted = arr.len() - 500;
+            }
             events.extend(arr.iter().take(500).cloned());
         } else if v.is_object() {
             events.push(v);
         }
     } else {
-        for line in trimmed.lines().take(500) {
+        for line in trimmed.lines() {
             let lt = line.trim();
             if lt.starts_with('{') {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(lt) {
-                    events.push(v);
+                    if events.len() < 500 {
+                        events.push(v);
+                    } else {
+                        events_omitted += 1;
+                    }
                 }
             }
         }
     }
+    if events_omitted > 0 {
+        ol_warnings.push(format!(
+            "OpenLineage event parser capped at 500 events ({} additional event(s) omitted).",
+            events_omitted
+        ));
+    }
 
-    let parse_ol_dataset = |ds: &serde_json::Value| -> Option<(String, String, String)> {
-        let raw_name = ds.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if raw_name.is_empty() {
+    // M06: Preserve dataset `(namespace, name)` tuple so identically named datasets in distinct
+    // namespaces never collapse into one table identity!
+    let parse_ol_ns_and_name = |ns_opt: Option<&str>, raw_name: &str| -> Option<(String, String, String)> {
+        let name = raw_name.trim();
+        if name.is_empty() {
             return None;
         }
-        // Handle OneLake / abfss paths inside OpenLineage dataset names first
-        if let Some(ol) = parse_onelake_table_path(raw_name) {
+        if let Some(ol) = parse_onelake_table_path(name) {
             return Some(ol);
         }
-        let cleaned = raw_name.trim_start_matches('/').replace('/', ".");
-        split_table_identifier(&cleaned)
+        let cleaned = name.trim_start_matches('/').replace('/', ".");
+        let (mut db, sch, tbl) = split_table_identifier(&cleaned)?;
+        let ns = ns_opt.unwrap_or("").trim();
+        if !ns.is_empty() {
+            let ns_clean = sanitize_endpoint_for_display(ns);
+            let ns_key = ns_clean
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or(&ns_clean)
+                .trim_matches('/')
+                .to_string();
+            if !ns_key.is_empty() {
+                if db.is_empty() {
+                    db = ns_key;
+                } else if !db.eq_ignore_ascii_case(&ns_key) && !ns_key.to_ascii_lowercase().ends_with(&format!("/{}", db.to_ascii_lowercase())) {
+                    db = format!("{}/{}", ns_key, db);
+                }
+            }
+        }
+        Some((db, sch, tbl))
+    };
+
+    let parse_ol_dataset = |ds: &serde_json::Value| -> Option<(String, String, String)> {
+        let raw_name = ds.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_ns = ds.get("namespace").and_then(|v| v.as_str());
+        parse_ol_ns_and_name(raw_ns, raw_name)
     };
 
     for ev in &events {
@@ -2135,14 +1948,14 @@ pub fn parse_openlineage_events_json(
                                 .to_string();
                             if let Some(in_fields) = fval.get("inputFields").and_then(|v| v.as_array()) {
                                 for inf in in_fields {
+                                    let src_ds_ns = inf.get("namespace").and_then(|v| v.as_str());
                                     let src_ds_name = inf.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                     let src_col = inf.get("field").and_then(|v| v.as_str()).unwrap_or("").trim();
                                     if src_col.is_empty() {
                                         continue;
                                     }
-                                    let cleaned = src_ds_name.trim_start_matches('/').replace('/', ".");
                                     if let Some((sdb, ssch, stbl)) =
-                                        parse_onelake_table_path(src_ds_name).or_else(|| split_table_identifier(&cleaned))
+                                        parse_ol_ns_and_name(src_ds_ns, src_ds_name)
                                     {
                                         let ck = format!(
                                             "{}.{}.{}.{}->{}.{}.{}.{}",
@@ -2172,7 +1985,7 @@ pub fn parse_openlineage_events_json(
         }
     }
 
-    (nodes, edges, col_edges)
+    (nodes, edges, col_edges, ol_warnings)
 }
 
 /// Universal Local Repo Folder Scanner: scans `.ipynb`, `.py`, `.sql` (dbt / PySpark / SQL scripts),
@@ -2196,22 +2009,177 @@ pub fn scan_local_repo_upstream_with_runtime(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dirs_visited = 0usize;
     let mut total_bytes = 0u64;
+    let mut stats = RepoScanStats::default();
 
     if repo_root.is_file() {
         files.push(repo_root.to_path_buf());
     } else {
-        collect_repo_files(repo_root, 0, &mut files, &mut dirs_visited, &mut total_bytes);
+        collect_repo_files(
+            repo_root,
+            0,
+            &mut files,
+            &mut dirs_visited,
+            &mut total_bytes,
+            &mut stats,
+        );
     }
     files.sort();
+
+    // Pass 1: Identify canonical local Fabric items (.DataPipeline, .CopyJob, .Notebook),
+    // read optional sibling `.platform` metadata via bounded non-symlink read, assign
+    // collision-free canonical IDs, and build a unique-only alias map for safe call linking.
+    let mut fabric_items_by_file: std::collections::HashMap<PathBuf, LocalFabricItem> =
+        std::collections::HashMap::new();
+    let mut skipped_secondary_nb_files: HashSet<PathBuf> = HashSet::new();
+    {
+        let mut notebook_dir_primary: std::collections::HashMap<PathBuf, (PathBuf, bool)> =
+            std::collections::HashMap::new();
+        let mut raw_items: Vec<(PathBuf, &'static str, PathBuf, String, String, FabricPlatformMeta)> =
+            Vec::new();
+
+        for file in &files {
+            let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let ext = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some((kind, item_dir, _)) =
+                detect_local_fabric_item(file, fname, &ext, repo_root)
+            else {
+                continue;
+            };
+            if kind == "NOTEBOOK" {
+                let is_canonical_py = fname.eq_ignore_ascii_case("notebook-content.py");
+                if let Some((prev_file, prev_is_py)) = notebook_dir_primary.get(&item_dir) {
+                    if *prev_is_py || !is_canonical_py {
+                        skipped_secondary_nb_files.insert(file.clone());
+                        continue;
+                    }
+                    skipped_secondary_nb_files.insert(prev_file.clone());
+                }
+                notebook_dir_primary.insert(item_dir.clone(), (file.clone(), is_canonical_py));
+            }
+        }
+
+        for file in &files {
+            if skipped_secondary_nb_files.contains(file) {
+                continue;
+            }
+            let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let ext = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some((kind, item_dir, dir_item_name)) =
+                detect_local_fabric_item(file, fname, &ext, repo_root)
+            else {
+                continue;
+            };
+            let platform = if !repo_root.is_file() && item_dir.starts_with(repo_root) {
+                read_fabric_platform_metadata(&item_dir, &mut stats).unwrap_or_default()
+            } else {
+                FabricPlatformMeta::default()
+            };
+            let rel_item_dir = item_dir
+                .strip_prefix(repo_root)
+                .unwrap_or(&item_dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            raw_items.push((file.clone(), kind, item_dir, dir_item_name, rel_item_dir, platform));
+        }
+
+        let mut alias_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (_, kind, _, dir_item_name, _, platform) in &raw_items {
+            let eff = platform.display_name.as_deref().unwrap_or(dir_item_name.as_str());
+            let mut item_keys: Vec<String> = Vec::new();
+            for cand in std::iter::once(eff)
+                .chain(std::iter::once(dir_item_name.as_str()))
+                .chain(platform.logical_ids.iter().map(String::as_str))
+            {
+                let key = fabric::code_id(kind, "", cand);
+                if !item_keys.contains(&key) {
+                    item_keys.push(key);
+                }
+            }
+            for key in item_keys {
+                *alias_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+
+        for (file, kind, _, dir_item_name, rel_item_dir, platform) in raw_items {
+            let display_name = platform
+                .display_name
+                .clone()
+                .unwrap_or_else(|| dir_item_name.clone());
+            let base_id = fabric::code_id(kind, "", &display_name);
+            let node_id = if alias_counts.get(&base_id).copied().unwrap_or(0) > 1 {
+                let disambig = if !rel_item_dir.is_empty() {
+                    slug_id(&rel_item_dir)
+                } else {
+                    slug_id(&file.to_string_lossy())
+                };
+                format!("{base_id}:{disambig}")
+            } else {
+                base_id
+            };
+            let mut alias_keys: Vec<String> = Vec::new();
+            let mut push_alias = |cand: &str| {
+                let key = fabric::code_id(kind, "", cand);
+                if !alias_keys.contains(&key) {
+                    alias_keys.push(key);
+                }
+            };
+            push_alias(&display_name);
+            push_alias(&dir_item_name);
+            for lid in &platform.logical_ids {
+                push_alias(lid);
+            }
+            fabric_items_by_file.insert(
+                file,
+                LocalFabricItem {
+                    kind,
+                    display_name,
+                    node_id,
+                    alias_keys,
+                },
+            );
+        }
+    }
 
     let mut all_nodes: Vec<ExternalUpstreamNode> = Vec::new();
     let mut all_edges: Vec<ExternalUpstreamEdge> = Vec::new();
     let mut all_col_edges: Vec<ExternalColumnLineageEdge> = Vec::new();
     let mut runtime_sources: Vec<String> = Vec::new();
+    // Map candidate literal `fabric::code_id(kind, "", ref)` -> Some(unique_node_id) or None (ambiguous)
+    let mut fabric_alias_targets: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut register_fabric_aliases = |item: &LocalFabricItem| {
+        for key in &item.alias_keys {
+            match fabric_alias_targets.get(key) {
+                None => {
+                    fabric_alias_targets.insert(key.clone(), Some(item.node_id.clone()));
+                }
+                Some(Some(existing)) if existing == &item.node_id => {}
+                Some(_) => {
+                    fabric_alias_targets.insert(key.clone(), None);
+                }
+            }
+        }
+    };
 
     for file in files {
-        let Ok(raw) = read_repo_file_bounded(&file) else {
+        if skipped_secondary_nb_files.contains(&file) {
             continue;
+        }
+        let raw = match read_repo_file_bounded(&file) {
+            Ok(s) => s,
+            Err(kind) => {
+                stats.record_read_error(kind);
+                continue;
+            }
         };
         let fname = file
             .file_name()
@@ -2247,29 +2215,132 @@ pub fn scan_local_repo_upstream_with_runtime(
             continue;
         }
 
-        if fname.eq_ignore_ascii_case("pipeline-content.json") {
-            let pname = file
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or(&stem)
-                .trim_end_matches(".DataPipeline")
-                .to_string();
-            let (ns, es) = parse_fabric_pipeline_json(&pname, &raw);
-            all_nodes.extend(ns);
-            all_edges.extend(es);
-            continue;
+        if let Some(fitem) = fabric_items_by_file.get(&file) {
+            match fitem.kind {
+                "COPY_JOB" | "PIPELINE" => {
+                    let parsed = if fitem.kind == "COPY_JOB" {
+                        fabric::parse_copy_job(
+                            &fitem.display_name,
+                            &fitem.node_id,
+                            &raw,
+                            &Default::default(),
+                        )
+                    } else {
+                        fabric::parse_pipeline(
+                            &fitem.display_name,
+                            &fitem.node_id,
+                            "",
+                            &raw,
+                            &Default::default(),
+                        )
+                    };
+                    match parsed {
+                        Ok(graph) => {
+                            register_fabric_aliases(fitem);
+                            all_nodes.extend(graph.nodes);
+                            all_edges.extend(graph.edges);
+                            all_col_edges.extend(graph.columns);
+                            runtime_sources
+                                .extend(graph.warnings.into_iter().map(|w| format!("Warning: {w}")));
+                        }
+                        Err(err) => {
+                            runtime_sources.push(format!("Warning: {rel} could not be parsed. {err}"))
+                        }
+                    }
+                    continue;
+                }
+                "NOTEBOOK" => {
+                    let (parsed, preview, default_lh) = if ext == "ipynb" {
+                        let default_lh = extract_ipynb_default_lakehouse(&raw);
+                        let (py_code, sql_cells) = extract_ipynb_source(&raw);
+                        let parsed = parse_python_or_notebook_code(&py_code, &sql_cells);
+                        let preview = if !py_code.trim().is_empty() {
+                            py_code
+                        } else if !sql_cells.is_empty() {
+                            sql_cells.join("\n-- cell --\n")
+                        } else {
+                            raw.clone()
+                        };
+                        (parsed, preview, default_lh)
+                    } else {
+                        let (default_lh, sql_cells) = extract_fabric_py_meta_and_sql(&raw);
+                        let parsed = parse_python_or_notebook_code(&raw, &sql_cells);
+                        (parsed, raw.clone(), default_lh)
+                    };
+                    let called_nbs = parsed.called_artifacts.clone();
+                    let default_db = default_lh.as_deref().unwrap_or("");
+                    let subtitle = format!("FABRIC NOTEBOOK · {}", rel);
+                    let (mut ns, mut es) = materialize_code_lineage(
+                        fitem.node_id.clone(),
+                        fitem.display_name.clone(),
+                        subtitle,
+                        "fabric".to_string(),
+                        preview.clone(),
+                        parsed,
+                        default_db,
+                    );
+                    // Keep the canonical parent Fabric notebook item even when config-driven
+                    // mappings split into multiple isolated virtual task nodes.
+                    if !ns.iter().any(|n| n.id == fitem.node_id) {
+                        let child_ids: Vec<String> = ns
+                            .iter()
+                            .filter(|n| n.stage == "upstream_code")
+                            .map(|n| n.id.clone())
+                            .collect();
+                        for cid in &child_ids {
+                            es.push(fabric::call(&fitem.node_id, cid, "runs task"));
+                        }
+                        ns.push(ExternalUpstreamNode {
+                            id: fitem.node_id.clone(),
+                            stage: "upstream_code".to_string(),
+                            label: fitem.display_name.clone(),
+                            subtitle: format!(
+                                "FABRIC NOTEBOOK · {} tasks · {}",
+                                child_ids.len(),
+                                rel
+                            ),
+                            engine: "fabric".to_string(),
+                            detail_code: preview.chars().take(12_000).collect(),
+                            description: String::new(),
+                            metadata: vec![format!("Config-driven tasks: {}", child_ids.len())],
+                        });
+                    }
+                    for callee in called_nbs {
+                        let clean = callee.trim();
+                        if !clean.is_empty()
+                            && !clean.starts_with('@')
+                            && !clean.contains(['{', '}', '$', '+', '(', ')'])
+                        {
+                            es.push(fabric::call(
+                                &fitem.node_id,
+                                &fabric::code_id("NOTEBOOK", "", clean),
+                                "runs notebook",
+                            ));
+                        }
+                    }
+                    register_fabric_aliases(fitem);
+                    all_nodes.extend(ns);
+                    all_edges.extend(es);
+                    continue;
+                }
+                _ => {}
+            }
         }
 
         if ext == "json" || ext == "jsonl" || ext == "ndjson" {
-            let (ns, es, cs) = parse_openlineage_events_json(&raw);
-            if !ns.is_empty() || !es.is_empty() {
-                if !runtime_sources.iter().any(|s| s == "OpenLineage") {
+            let (ns, es, cs, ol_warns) = parse_openlineage_events_json_with_warnings(&raw);
+            if !ns.is_empty() || !es.is_empty() || !ol_warns.is_empty() {
+                if (!ns.is_empty() || !es.is_empty())
+                    && !runtime_sources.iter().any(|s| s == "OpenLineage")
+                {
                     runtime_sources.push("OpenLineage".to_string());
                 }
                 all_nodes.extend(ns);
                 all_edges.extend(es);
                 all_col_edges.extend(cs);
+                for w in ol_warns {
+                    runtime_sources.push(format!("Warning: {}", w));
+                }
             }
             continue;
         }
@@ -2281,6 +2352,7 @@ pub fn scan_local_repo_upstream_with_runtime(
                 && parsed.table_writes.is_empty()
                 && parsed.source_systems.is_empty()
                 && parsed.config_entries.is_empty()
+                && parsed.maintenance_tables.is_empty()
             {
                 continue;
             }
@@ -2306,6 +2378,7 @@ pub fn scan_local_repo_upstream_with_runtime(
                 && parsed.table_writes.is_empty()
                 && parsed.source_systems.is_empty()
                 && parsed.config_entries.is_empty()
+                && parsed.maintenance_tables.is_empty()
             {
                 continue;
             }
@@ -2331,6 +2404,7 @@ pub fn scan_local_repo_upstream_with_runtime(
                 && parsed.table_writes.is_empty()
                 && parsed.source_systems.is_empty()
                 && parsed.config_entries.is_empty()
+                && parsed.maintenance_tables.is_empty()
             {
                 continue;
             }
@@ -2350,7 +2424,242 @@ pub fn scan_local_repo_upstream_with_runtime(
         }
     }
 
+    // Resolve literal Fabric call targets (name / folder / `.platform` logicalId) ONLY when unique
+    // and actually present in `all_nodes`; never guess on duplicate/ambiguous names.
+    let emitted_node_ids: HashSet<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
+    let mut ambiguous_targets_warned: HashSet<String> = HashSet::new();
+    for edge in &mut all_edges {
+        if edge.edge_type == "code_calls_code" {
+            match fabric_alias_targets.get(&edge.to_id) {
+                Some(Some(resolved_id)) if emitted_node_ids.contains(resolved_id) => {
+                    edge.to_id = resolved_id.clone();
+                }
+                Some(None) => {
+                    if ambiguous_targets_warned.insert(edge.to_id.clone()) {
+                        runtime_sources.push(format!(
+                            "Warning: Ambiguous local Fabric call target '{}' matched multiple items; left unlinked.",
+                            edge.to_id
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(scan_warn) = stats.summary_warning() {
+        runtime_sources.push(scan_warn);
+    }
+
     Ok((all_nodes, all_edges, all_col_edges, runtime_sources))
+}
+
+#[derive(Debug, Default)]
+struct RepoScanStats {
+    file_limit_hit: bool,
+    dir_limit_hit: bool,
+    depth_limit_skipped: usize,
+    total_bytes_limit_hit: bool,
+    oversized_files: usize,
+    symlinks_skipped: usize,
+    unreadable_entries: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RepoReadError {
+    Symlink,
+    TooLarge,
+    Unreadable,
+}
+
+impl RepoScanStats {
+    fn record_read_error(&mut self, err: RepoReadError) {
+        match err {
+            RepoReadError::Symlink => self.symlinks_skipped += 1,
+            RepoReadError::TooLarge => self.oversized_files += 1,
+            RepoReadError::Unreadable => self.unreadable_entries += 1,
+        }
+    }
+
+    fn summary_warning(&self) -> Option<String> {
+        let mut reasons: Vec<String> = Vec::new();
+        if self.file_limit_hit {
+            reasons.push(format!("file limit ({MAX_REPO_FILES}) reached"));
+        }
+        if self.dir_limit_hit {
+            reasons.push(format!("directory limit ({MAX_REPO_DIRS}) reached"));
+        }
+        if self.depth_limit_skipped > 0 {
+            reasons.push(format!(
+                "{} directory(s) beyond max depth ({MAX_REPO_DEPTH})",
+                self.depth_limit_skipped
+            ));
+        }
+        if self.total_bytes_limit_hit {
+            reasons.push(format!(
+                "total scan size limit ({} MB) reached",
+                MAX_REPO_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.oversized_files > 0 {
+            reasons.push(format!(
+                "{} file(s) exceeded {} MB",
+                self.oversized_files,
+                MAX_REPO_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.symlinks_skipped > 0 {
+            reasons.push(format!("{} symlink(s) skipped", self.symlinks_skipped));
+        }
+        if self.unreadable_entries > 0 {
+            reasons.push(format!(
+                "{} unreadable/non-UTF-8 entry(s)",
+                self.unreadable_entries
+            ));
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Warning: Local repo scan skipped some content ({}).",
+                reasons.join("; ")
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FabricPlatformMeta {
+    display_name: Option<String>,
+    logical_ids: Vec<String>,
+}
+
+struct LocalFabricItem {
+    kind: &'static str,
+    display_name: String,
+    node_id: String,
+    alias_keys: Vec<String>,
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() > suffix.len() {
+        let split = s.len() - suffix.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            let base = s[..split].trim();
+            if !base.is_empty() {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+fn detect_local_fabric_item(
+    file: &Path,
+    fname: &str,
+    ext: &str,
+    repo_root: &Path,
+) -> Option<(&'static str, PathBuf, String)> {
+    let parent = file.parent()?;
+    let parent_name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or(fname);
+
+    if fname.eq_ignore_ascii_case("copyjob-content.json") {
+        let name = strip_suffix_ci(parent_name, ".copyjob")
+            .or_else(|| {
+                (!parent_name.is_empty() && parent.starts_with(repo_root) && parent != repo_root)
+                    .then_some(parent_name)
+            })
+            .unwrap_or(stem)
+            .to_string();
+        return Some(("COPY_JOB", parent.to_path_buf(), name));
+    }
+    if fname.eq_ignore_ascii_case("pipeline-content.json") {
+        let name = strip_suffix_ci(parent_name, ".datapipeline")
+            .or_else(|| {
+                (!parent_name.is_empty() && parent.starts_with(repo_root) && parent != repo_root)
+                    .then_some(parent_name)
+            })
+            .unwrap_or(stem)
+            .to_string();
+        return Some(("PIPELINE", parent.to_path_buf(), name));
+    }
+    if fname.eq_ignore_ascii_case("notebook-content.py") || ext == "ipynb" {
+        if let Some(nb_name) = strip_suffix_ci(parent_name, ".notebook") {
+            return Some(("NOTEBOOK", parent.to_path_buf(), nb_name.to_string()));
+        }
+    }
+    None
+}
+
+fn read_fabric_platform_metadata(
+    item_dir: &Path,
+    stats: &mut RepoScanStats,
+) -> Option<FabricPlatformMeta> {
+    let platform_path = item_dir.join(".platform");
+    let meta = match std::fs::symlink_metadata(&platform_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            stats.unreadable_entries += 1;
+            return None;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        stats.symlinks_skipped += 1;
+        return None;
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_PLATFORM_FILE_BYTES {
+        stats.oversized_files += 1;
+        return None;
+    }
+    let Ok(f) = std::fs::File::open(&platform_path) else {
+        stats.unreadable_entries += 1;
+        return None;
+    };
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_PLATFORM_FILE_BYTES) as usize);
+    if f.take(MAX_PLATFORM_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
+        stats.unreadable_entries += 1;
+        return None;
+    }
+    if buf.len() as u64 > MAX_PLATFORM_FILE_BYTES {
+        stats.oversized_files += 1;
+        return None;
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        stats.unreadable_entries += 1;
+        return None;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        stats.unreadable_entries += 1;
+        return None;
+    };
+    let display_name = val
+        .pointer("/metadata/displayName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('@'))
+        .map(String::from);
+    let mut logical_ids: Vec<String> = Vec::new();
+    for ptr in ["/metadata/logicalId", "/config/logicalId"] {
+        if let Some(id) = val
+            .pointer(ptr)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('@'))
+        {
+            if !logical_ids.iter().any(|existing| existing.eq_ignore_ascii_case(id)) {
+                logical_ids.push(id.to_string());
+            }
+        }
+    }
+    Some(FabricPlatformMeta {
+        display_name,
+        logical_ids,
+    })
 }
 
 fn collect_repo_files(
@@ -2359,12 +2668,27 @@ fn collect_repo_files(
     out: &mut Vec<PathBuf>,
     dirs_visited: &mut usize,
     total_bytes: &mut u64,
+    stats: &mut RepoScanStats,
 ) {
-    if depth > 7 || *dirs_visited >= MAX_REPO_DIRS || out.len() >= MAX_REPO_FILES {
+    if depth > MAX_REPO_DEPTH {
+        stats.depth_limit_skipped += 1;
+        return;
+    }
+    if *dirs_visited >= MAX_REPO_DIRS {
+        stats.dir_limit_hit = true;
+        return;
+    }
+    if out.len() >= MAX_REPO_FILES {
+        stats.file_limit_hit = true;
+        return;
+    }
+    if *total_bytes >= MAX_REPO_TOTAL_BYTES {
+        stats.total_bytes_limit_hit = true;
         return;
     }
     *dirs_visited += 1;
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        stats.unreadable_entries += 1;
         return;
     };
     let in_openlineage_dir = dir
@@ -2372,83 +2696,157 @@ fn collect_repo_files(
         .and_then(|s| s.to_str())
         .map(|n| n.eq_ignore_ascii_case("openlineage"))
         .unwrap_or(false);
-    for entry in entries.flatten() {
-        if out.len() >= MAX_REPO_FILES || *total_bytes >= MAX_REPO_TOTAL_BYTES {
-            break;
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in read_dir {
+        match entry_res {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().to_string();
+                entries.push((name, entry.path()));
+            }
+            Err(_) => {
+                stats.unreadable_entries += 1;
+            }
         }
-        let p = entry.path();
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, p) in entries {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            stats.unreadable_entries += 1;
             continue;
         };
+        let ignored_name = name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules" | "venv" | "__pycache__" | "dist" | "build"
+            );
         if meta.file_type().is_symlink() {
+            if !ignored_name {
+                stats.symlinks_skipped += 1;
+            }
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
         if meta.is_dir() {
             if name == "target" {
                 // Allow compiled dbt `target/manifest.json` while skipping build artifacts!
                 let manifest = p.join("manifest.json");
-                if let Ok(mmeta) = std::fs::symlink_metadata(&manifest) {
-                    if !mmeta.file_type().is_symlink()
-                        && mmeta.is_file()
-                        && mmeta.len() <= MAX_REPO_FILE_BYTES
-                    {
-                        *total_bytes = total_bytes.saturating_add(mmeta.len());
-                        out.push(manifest);
+                match std::fs::symlink_metadata(&manifest) {
+                    Ok(mmeta) => {
+                        if mmeta.file_type().is_symlink() {
+                            stats.symlinks_skipped += 1;
+                        } else if mmeta.is_file() {
+                            if mmeta.len() > MAX_REPO_FILE_BYTES {
+                                stats.oversized_files += 1;
+                            } else if out.len() >= MAX_REPO_FILES {
+                                stats.file_limit_hit = true;
+                            } else if total_bytes.saturating_add(mmeta.len()) > MAX_REPO_TOTAL_BYTES
+                            {
+                                stats.total_bytes_limit_hit = true;
+                            } else {
+                                *total_bytes = total_bytes.saturating_add(mmeta.len());
+                                out.push(manifest);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        stats.unreadable_entries += 1;
                     }
                 }
                 continue;
             }
-            if name.starts_with('.')
-                || matches!(
-                    name.as_str(),
-                    "node_modules" | "venv" | "__pycache__" | "dist" | "build"
-                )
-            {
+            if ignored_name {
                 continue;
             }
-            collect_repo_files(&p, depth + 1, out, dirs_visited, total_bytes);
+            if out.len() >= MAX_REPO_FILES {
+                stats.file_limit_hit = true;
+                break;
+            }
+            if *total_bytes >= MAX_REPO_TOTAL_BYTES {
+                stats.total_bytes_limit_hit = true;
+                break;
+            }
+            if *dirs_visited >= MAX_REPO_DIRS {
+                stats.dir_limit_hit = true;
+                break;
+            }
+            collect_repo_files(&p, depth + 1, out, dirs_visited, total_bytes, stats);
         } else if meta.is_file() {
             let low = name.to_ascii_lowercase();
             let interesting = low.ends_with(".ipynb")
                 || low.ends_with(".py")
                 || low.ends_with(".sql")
                 || low == "pipeline-content.json"
+                || low == "copyjob-content.json"
                 || low == "manifest.json"
-                || low.contains("openlineage") && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
-                || (in_openlineage_dir && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson")));
-            if interesting && meta.len() <= MAX_REPO_FILE_BYTES {
-                *total_bytes = total_bytes.saturating_add(meta.len());
-                out.push(p);
+                || low.contains("openlineage")
+                    && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson"))
+                || (in_openlineage_dir
+                    && (low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson")));
+            if !interesting {
+                continue;
             }
+            if meta.len() > MAX_REPO_FILE_BYTES {
+                stats.oversized_files += 1;
+                continue;
+            }
+            if out.len() >= MAX_REPO_FILES {
+                stats.file_limit_hit = true;
+                break;
+            }
+            if total_bytes.saturating_add(meta.len()) > MAX_REPO_TOTAL_BYTES {
+                stats.total_bytes_limit_hit = true;
+                continue;
+            }
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            out.push(p);
         }
     }
 }
 
-fn read_repo_file_bounded(path: &Path) -> Result<String, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_REPO_FILE_BYTES {
-        return Err("Refused file".to_string());
+fn read_repo_file_bounded(path: &Path) -> Result<String, RepoReadError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| RepoReadError::Unreadable)?;
+    if meta.file_type().is_symlink() {
+        return Err(RepoReadError::Symlink);
     }
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(RepoReadError::Unreadable);
+    }
+    if meta.len() > MAX_REPO_FILE_BYTES {
+        return Err(RepoReadError::TooLarge);
+    }
+    let f = std::fs::File::open(path).map_err(|_| RepoReadError::Unreadable)?;
     let mut buf = Vec::with_capacity(meta.len().min(MAX_REPO_FILE_BYTES) as usize);
     f.take(MAX_REPO_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| RepoReadError::Unreadable)?;
     if buf.len() as u64 > MAX_REPO_FILE_BYTES {
-        return Err("File too large".to_string());
+        return Err(RepoReadError::TooLarge);
     }
-    String::from_utf8(buf).map_err(|e| e.to_string())
+    String::from_utf8(buf).map_err(|_| RepoReadError::Unreadable)
 }
 
 // ---------------- Lightweight Pure-Rust Token Helpers ----------------
 
+/// Collision-resistant slug helper (M06): preserves a readable prefix AND appends a deterministic
+/// 12-hex FNV-1a suffix whenever `s` exceeds 50 characters so long shared prefixes never collide.
 fn slug_id(s: &str) -> String {
-    let out: String = s
+    let clean: String = s
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
-    out.trim_matches('_').chars().take(64).collect()
+    let trimmed = clean.trim_matches('_');
+    if trimmed.len() <= 50 {
+        return trimmed.to_string();
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let prefix: String = trimmed.chars().take(48).collect();
+    format!("{}_{:012x}", prefix.trim_end_matches('_'), h & 0xffff_ffff_ffff)
 }
 
 fn is_plausible_ident(s: &str) -> bool {
@@ -2684,6 +3082,31 @@ fn infer_saas_engine(host: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_tasks_with_same_table_in_different_schemas_are_distinct() {
+        let parsed = ParsedCodeLineage {
+            config_entries: ["current", "archive"].into_iter().map(|schema| ConfigTableMapping {
+                entry_key: "Orders".to_owned(),
+                source_table: Some(("source".into(), schema.into(), "Input".into())),
+                target_table: ("dest".into(), schema.into(), "Orders".into()),
+                source_system: None,
+            }).collect(),
+            ..Default::default()
+        };
+        let (nodes, edges) = materialize_code_lineage(
+            "code:fabric_notebook:ws:id".into(), "Example".into(), "NOTEBOOK".into(),
+            "fabric".into(), String::new(), parsed, "",
+        );
+        assert_eq!(nodes.len(), 2);
+        assert_ne!(nodes[0].id, nodes[1].id);
+        for task in nodes {
+            let input = edges.iter().find(|e| e.to_id == task.id).unwrap();
+            let output = edges.iter().find(|e| e.from_id == task.id).unwrap();
+            assert_eq!(input.target_schema, output.target_schema);
+            assert!(task.label.contains(&output.target_schema));
+        }
+    }
 
     #[test]
     fn parses_pyspark_notebook_fabric_pipeline_and_dbt_sql_with_secret_stripping() {
@@ -2951,5 +3374,459 @@ sink.setCatalogInfo(catalogDatabase="contoso_gold", catalogTableName="sales_kpi"
             "Expected Glue setCatalogInfo gold write, got {:?}",
             parsed.table_writes
         );
+    }
+
+    #[test]
+    fn m06_and_m08_openlineage_preserves_dataset_namespaces_long_slugs_and_500_cap_warning() {
+        // M06: Two identically named datasets in distinct namespaces MUST stay separate, and long shared job prefixes must not collide
+        let prefix = "a".repeat(70);
+        let ndjson = format!(
+            "{{\"job\":{{\"namespace\":\"ns-a\",\"name\":\"{}_one\"}},\"inputs\":[{{\"namespace\":\"s3://lake-a\",\"name\":\"orders\"}}],\"outputs\":[{{\"namespace\":\"s3://lake-a\",\"name\":\"summary\"}}]}}\n\
+             {{\"job\":{{\"namespace\":\"ns-b\",\"name\":\"{}_two\"}},\"inputs\":[{{\"namespace\":\"s3://lake-b\",\"name\":\"orders\"}}],\"outputs\":[{{\"namespace\":\"s3://lake-b\",\"name\":\"summary\"}}]}}",
+            prefix, prefix
+        );
+        let (nodes, edges, _, warns) = parse_openlineage_events_json_with_warnings(&ndjson);
+        assert_eq!(nodes.len(), 2, "Long job names with shared prefix must not collide: {:?}", nodes);
+        assert!(warns.is_empty());
+        let read_dbs: Vec<&str> = edges
+            .iter()
+            .filter(|e| e.edge_type == "code_reads_table")
+            .map(|e| e.target_db.as_str())
+            .collect();
+        assert!(read_dbs.contains(&"lake-a") && read_dbs.contains(&"lake-b"), "Dataset namespaces must stay distinct: {:?}", read_dbs);
+
+        // M08: 501 NDJSON events must emit an explicit omission diagnostic
+        let mut many = String::new();
+        for idx in 0..501 {
+            many.push_str(&format!(
+                "{{\"job\":{{\"namespace\":\"ns\",\"name\":\"job_{}\"}},\"inputs\":[{{\"namespace\":\"db\",\"name\":\"in_{}\"}}],\"outputs\":[]}}\n",
+                idx, idx
+            ));
+        }
+        let (many_nodes, _, _, many_warns) = parse_openlineage_events_json_with_warnings(&many);
+        assert_eq!(many_nodes.len(), 500);
+        assert!(
+            many_warns.iter().any(|w| w.contains("500") && w.contains("1 additional")),
+            "Expected 500-event cap warning, got: {:?}",
+            many_warns
+        );
+    }
+
+    #[test]
+    fn offline_fabric_repo_links_canonical_notebooks_ipynb_empty_config_and_preserves_non_fabric() {
+        use crate::e2e_lineage::build_e2e_lineage_v2;
+        use std::collections::HashMap;
+
+        let root = std::env::temp_dir().join(format!(
+            "streamline_fabric_repo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Canonical pipeline -> Transform.Notebook/notebook-content.py + IpynbNb.Notebook + EmptyNb.Notebook + ConfigNb.Notebook
+        let pipe_dir = root.join("Coordinator.DataPipeline");
+        let nb_py_dir = root.join("Transform.Notebook");
+        let nb_ipynb_dir = root.join("IpynbJob.Notebook");
+        let nb_empty_dir = root.join("EmptyPing.Notebook");
+        let nb_cfg_dir = root.join("MultiConfig.Notebook");
+        let ordinary_dir = root.join("scripts");
+        for d in [&pipe_dir, &nb_py_dir, &nb_ipynb_dir, &nb_empty_dir, &nb_cfg_dir, &ordinary_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        std::fs::write(
+            pipe_dir.join("pipeline-content.json"),
+            serde_json::json!({
+                "properties": {
+                    "activities": [
+                        {
+                            "name": "RunTransform",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebook": { "referenceName": "Transform" } }
+                        },
+                        {
+                            "name": "RunIpynb",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebook": { "referenceName": "IpynbJob" } }
+                        },
+                        {
+                            "name": "RunEmpty",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebook": { "referenceName": "EmptyPing" } }
+                        },
+                        {
+                            "name": "RunConfig",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebook": { "referenceName": "MultiConfig" } }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            nb_py_dir.join("notebook-content.py"),
+            "data = spark.table(\"dw.landing.orders\")\ndata.write.saveAsTable(\"dw.curated.results\")\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            nb_ipynb_dir.join("notebook-content.ipynb"),
+            serde_json::json!({
+                "metadata": { "dependencies": { "lakehouse": { "default_lakehouse_name": "dw" } } },
+                "cells": [{
+                    "cell_type": "code",
+                    "source": [
+                        "df = spark.table(\"curated.results\")\n",
+                        "df.write.saveAsTable(\"gold.summary\")\n"
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            nb_empty_dir.join("notebook-content.py"),
+            "# Notification stub without any table reads or writes\nprint('ok')\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            nb_cfg_dir.join("notebook-content.py"),
+            r#"
+TABLE_CONFIG = {
+    "store": {
+        "bronze_table": "dw.landing.raw_store",
+        "silver_table": "dw.curated.dim_store",
+    },
+    "item": {
+        "bronze_table": "dw.landing.raw_item",
+        "silver_table": "dw.curated.dim_item",
+    },
+}
+"#,
+        )
+        .unwrap();
+
+        // Ordinary non-Fabric scripts must keep ordinary `code:repo_*` IDs and skip empty files
+        std::fs::write(
+            ordinary_dir.join("etl_helper.py"),
+            "x = spark.table('ext.raw.a')\nx.write.saveAsTable('ext.cur.b')\n",
+        )
+        .unwrap();
+        std::fs::write(ordinary_dir.join("empty_util.py"), "print('noop')\n").unwrap();
+
+        let (nodes, edges, cols, runtime_sources) =
+            scan_local_repo_upstream_with_runtime(&root).unwrap();
+
+        let node_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        let coord_id = fabric::code_id("PIPELINE", "", "Coordinator");
+        let transform_id = fabric::code_id("NOTEBOOK", "", "Transform");
+        let ipynb_id = fabric::code_id("NOTEBOOK", "", "IpynbJob");
+        let empty_id = fabric::code_id("NOTEBOOK", "", "EmptyPing");
+        let cfg_id = fabric::code_id("NOTEBOOK", "", "MultiConfig");
+
+        // Verify canonical labels & IDs (Transform, NOT notebook-content!)
+        assert!(
+            nodes.iter().any(|n| n.id == transform_id && n.label == "Transform"),
+            "Expected Fabric notebook 'Transform' with canonical ID, got: {:?}",
+            nodes.iter().map(|n| (&n.id, &n.label)).collect::<Vec<_>>()
+        );
+        assert!(!nodes.iter().any(|n| n.label == "notebook-content"));
+        assert!(nodes.iter().any(|n| n.id == ipynb_id && n.label == "IpynbJob"));
+        assert!(nodes.iter().any(|n| n.id == empty_id && n.label == "EmptyPing"));
+        assert!(nodes.iter().any(|n| n.id == cfg_id && n.label == "MultiConfig"));
+
+        // Verify EVERY pipeline call edge target actually exists in `nodes`
+        for target in [&transform_id, &ipynb_id, &empty_id, &cfg_id] {
+            assert!(node_ids.contains(target.as_str()), "Missing target node {target}");
+            assert!(
+                edges.iter().any(|e| {
+                    e.edge_type == "code_calls_code" && e.from_id == coord_id && e.to_id == *target
+                }),
+                "Expected call edge {coord_id} -> {target}, got: {:?}",
+                edges
+            );
+        }
+
+        // Verify MultiConfig parent calls its two config-driven task nodes and both targets exist
+        let cfg_task_edges: Vec<&ExternalUpstreamEdge> = edges
+            .iter()
+            .filter(|e| e.edge_type == "code_calls_code" && e.from_id == cfg_id)
+            .collect();
+        assert_eq!(cfg_task_edges.len(), 2);
+        for te in &cfg_task_edges {
+            assert!(node_ids.contains(te.to_id.as_str()), "Missing config task node {}", te.to_id);
+        }
+
+        // Verify ordinary non-Fabric behavior is preserved
+        assert!(nodes.iter().any(|n| n.id.starts_with("code:repo_py:") && n.label == "etl_helper"));
+        assert!(!nodes.iter().any(|n| n.label == "empty_util"));
+
+        // Verify full E2E graph assembly has zero unresolved Fabric calls and connects Transform's tables
+        let graph = build_e2e_lineage_v2(
+            &[],
+            None,
+            &HashMap::new(),
+            &[],
+            &[],
+            &[],
+            &nodes,
+            &edges,
+            &cols,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !graph.warnings.iter().any(|w| w.contains("could not be linked")),
+            "Expected zero unresolved Fabric calls, got: {:?}",
+            graph.warnings
+        );
+        assert!(graph.edges.iter().any(|e| e.from_id == coord_id && e.to_id == transform_id));
+        assert!(graph.edges.iter().any(|e| e.from_id == "sql:dw:landing.orders" && e.to_id == transform_id));
+        assert!(graph.edges.iter().any(|e| e.from_id == transform_id && e.to_id == "sql:dw:curated.results"));
+        assert!(
+            !runtime_sources.iter().any(|w| w.starts_with("Warning:")),
+            "Clean small repo should not emit scan warnings: {:?}",
+            runtime_sources
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_fabric_repo_uses_platform_logical_ids_and_avoids_duplicate_ambiguity() {
+        use crate::e2e_lineage::build_e2e_lineage_v2;
+        use std::collections::HashMap;
+
+        let root = std::env::temp_dir().join(format!(
+            "streamline_fabric_dup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let pipe_dir = root.join("Driver.DataPipeline");
+        let team_a = root.join("team_a").join("Transform.Notebook");
+        let team_b = root.join("team_b").join("Transform.Notebook");
+        let solo = root.join("Solo.Notebook");
+        for d in [&pipe_dir, &team_a, &team_b, &solo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        std::fs::write(
+            team_a.join(".platform"),
+            serde_json::json!({
+                "metadata": { "type": "Notebook", "displayName": "Transform" },
+                "config": { "logicalId": "11111111-2222-3333-4444-555555555555" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            team_a.join("notebook-content.py"),
+            "spark.table('dw.a.src').write.saveAsTable('dw.a.dst')\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            team_b.join(".platform"),
+            serde_json::json!({
+                "metadata": {
+                    "type": "Notebook",
+                    "displayName": "Transform",
+                    "logicalId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            team_b.join("notebook-content.py"),
+            "spark.table('dw.b.src').write.saveAsTable('dw.b.dst')\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            solo.join(".platform"),
+            serde_json::json!({
+                "metadata": { "type": "Notebook", "displayName": "Solo" },
+                "config": { "logicalId": "99999999-0000-0000-0000-000000000001" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(solo.join("notebook-content.py"), "print('solo')\n").unwrap();
+
+        std::fs::write(
+            pipe_dir.join("pipeline-content.json"),
+            serde_json::json!({
+                "properties": {
+                    "activities": [
+                        {
+                            "name": "CallTeamAByLogicalId",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebookId": "11111111-2222-3333-4444-555555555555" }
+                        },
+                        {
+                            "name": "CallSoloByLogicalId",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebookId": "99999999-0000-0000-0000-000000000001" }
+                        },
+                        {
+                            "name": "CallAmbiguousTransformByName",
+                            "type": "TridentNotebook",
+                            "typeProperties": { "notebook": { "referenceName": "Transform" } }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (nodes, edges, cols, runtime_sources) =
+            scan_local_repo_upstream_with_runtime(&root).unwrap();
+
+        let transforms: Vec<&ExternalUpstreamNode> =
+            nodes.iter().filter(|n| n.label == "Transform").collect();
+        assert_eq!(transforms.len(), 2, "Both duplicate Transform notebooks must stay distinct");
+        assert_ne!(transforms[0].id, transforms[1].id);
+        let team_a_id = transforms
+            .iter()
+            .find(|n| n.subtitle.contains("team_a"))
+            .unwrap()
+            .id
+            .clone();
+        let team_b_id = transforms
+            .iter()
+            .find(|n| n.subtitle.contains("team_b"))
+            .unwrap()
+            .id
+            .clone();
+        let solo_id = fabric::code_id("NOTEBOOK", "", "Solo");
+        let driver_id = fabric::code_id("PIPELINE", "", "Driver");
+
+        // Logical IDs resolve unambiguously to existing target nodes
+        assert!(nodes.iter().any(|n| n.id == team_a_id));
+        assert!(nodes.iter().any(|n| n.id == solo_id));
+        assert!(edges.iter().any(|e| e.edge_type == "code_calls_code" && e.from_id == driver_id && e.to_id == team_a_id));
+        assert!(edges.iter().any(|e| e.edge_type == "code_calls_code" && e.from_id == driver_id && e.to_id == solo_id));
+        // Duplicate bare name `Transform` MUST NOT falsely link to team_b (or duplicate-link team_a)
+        assert!(!edges.iter().any(|e| e.edge_type == "code_calls_code" && e.from_id == driver_id && e.to_id == team_b_id));
+        assert!(
+            runtime_sources.iter().any(|w| w.starts_with("Warning:") && w.contains("Ambiguous")),
+            "Expected ambiguity warning in runtime_sources, got: {:?}",
+            runtime_sources
+        );
+
+        let graph = build_e2e_lineage_v2(
+            &[],
+            None,
+            &HashMap::new(),
+            &[],
+            &[],
+            &[],
+            &nodes,
+            &edges,
+            &cols,
+            None,
+            None,
+            None,
+        );
+        assert!(graph.edges.iter().any(|e| e.from_id == driver_id && e.to_id == team_a_id));
+        assert!(graph.edges.iter().any(|e| e.from_id == driver_id && e.to_id == solo_id));
+        assert!(!graph.edges.iter().any(|e| e.from_id == driver_id && e.to_id == team_b_id));
+        assert!(
+            graph.warnings.iter().any(|w| w.contains("1 Fabric call") && w.contains("could not be linked")),
+            "Expected 1 unresolved call warning for ambiguous name, got: {:?}",
+            graph.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_repo_scanner_warns_on_depth_file_limit_unreadable_and_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "streamline_repo_limits_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Depth > 7 directory
+        let deep = root.join("d1/d2/d3/d4/d5/d6/d7/d8");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.py"), "spark.table('a').write.saveAsTable('b')\n").unwrap();
+
+        // Non-UTF-8 unreadable .py file
+        std::fs::write(root.join("bad_utf8.py"), [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+
+        // Symlinked file & symlinked .platform (Unix)
+        #[cfg(unix)]
+        {
+            let target_file = root.join("real.py");
+            std::fs::write(&target_file, "spark.table('x').write.saveAsTable('y')\n").unwrap();
+            std::os::unix::fs::symlink(&target_file, root.join("linked.py")).unwrap();
+
+            let sym_nb = root.join("SymMeta.Notebook");
+            std::fs::create_dir_all(&sym_nb).unwrap();
+            std::fs::write(sym_nb.join("notebook-content.py"), "print('hi')\n").unwrap();
+            let plat_target = root.join("real_platform.json");
+            std::fs::write(&plat_target, r#"{"config":{"logicalId":"should-not-read"}}"#).unwrap();
+            std::os::unix::fs::symlink(&plat_target, sym_nb.join(".platform")).unwrap();
+        }
+
+        let (_, _, _, warns) = scan_local_repo_upstream_with_runtime(&root).unwrap();
+        let agg = warns
+            .iter()
+            .find(|w| w.starts_with("Warning: Local repo scan skipped some content"))
+            .unwrap_or_else(|| panic!("Expected aggregate repo scan warning, got: {:?}", warns));
+        assert!(agg.contains("max depth (7)"), "Expected depth warning: {agg}");
+        assert!(agg.contains("unreadable/non-UTF-8"), "Expected unreadable warning: {agg}");
+        #[cfg(unix)]
+        assert!(agg.contains("symlink(s) skipped"), "Expected symlink warning: {agg}");
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        // File cap (513 files -> caps at 512 and emits file limit warning)
+        let cap_root = std::env::temp_dir().join(format!(
+            "streamline_repo_filecap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&cap_root);
+        std::fs::create_dir_all(&cap_root).unwrap();
+        for i in 0..513 {
+            std::fs::write(cap_root.join(format!("f_{i:04}.py")), "x = 1\n").unwrap();
+        }
+        let (_, _, _, cap_warns) = scan_local_repo_upstream_with_runtime(&cap_root).unwrap();
+        assert!(
+            cap_warns
+                .iter()
+                .any(|w| w.starts_with("Warning:") && w.contains("file limit (512) reached")),
+            "Expected file limit warning, got: {:?}",
+            cap_warns
+        );
+        let _ = std::fs::remove_dir_all(&cap_root);
     }
 }
