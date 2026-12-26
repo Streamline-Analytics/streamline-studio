@@ -1646,13 +1646,13 @@ export function openRefreshHistoryPanel(
       .btn:disabled { opacity: 0.6; cursor: default; }
       #historyNotice:not(:empty), #historyError:not(:empty) { margin: 10px 0; padding: 8px; border-left: 2px solid var(--vscode-focusBorder); white-space: pre-wrap; }
       #historyError:not(:empty), #historyNotice.failed:not(:empty) { border-color: var(--vscode-errorForeground); }
-      #entries td:last-child, #historyNotice, #historyError { white-space: normal; overflow-wrap: anywhere; }
+      #grid th:not(:last-child), #grid td:not(:last-child) { width: 1%; white-space: nowrap; }
+      #entries td:last-child { min-width: 18em; overflow-wrap: anywhere; }
       #entries details { margin-top: 4px; }
       #entries summary { cursor: pointer; color: var(--vscode-textLink-foreground); }
       #entries pre { margin: 6px 0 0; white-space: pre-wrap; color: var(--vscode-descriptionForeground); }
-      #entries p { margin: 6px 0; }
+      #entries p { margin: 6px 0; font-family: var(--vscode-font-family); line-height: 1.45; }
       tr.selected { background: var(--vscode-list-inactiveSelectionBackground); }
-      td:first-child, td:nth-child(3), td:nth-child(4) { white-space: nowrap; }
     `)}
   </head><body>
     <div class="hdr">
@@ -1735,6 +1735,7 @@ export function openRefreshHistoryPanel(
           byId("empty").hidden = !!count || !!state.error || state.loading;
           byId("grid").hidden = !count || !!state.error;
           const body = byId("entries");
+          const expanded = new Set(Array.from(body.querySelectorAll("details[open]"), el => el.dataset.requestId));
           body.replaceChildren();
           for (const item of state.entries) {
             const row = body.insertRow();
@@ -1753,6 +1754,10 @@ export function openRefreshHistoryPanel(
             cell.textContent = item.failure ? item.failure.summary : item.id;
             if (item.failure?.details || item.failure?.hint) {
               const details = document.createElement("details");
+              if (item.id && item.id !== "—") {
+                details.dataset.requestId = item.id;
+                details.open = expanded.has(item.id);
+              }
               const toggle = document.createElement("summary");
               toggle.textContent = "Details";
               details.append(toggle);
