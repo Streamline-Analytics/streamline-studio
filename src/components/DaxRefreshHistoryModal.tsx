@@ -32,7 +32,7 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
   onToast,
 }) => {
   const [entries, setEntries] = useState<RefreshHistoryEntry[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
   const [confirmTrigger, setConfirmTrigger] = useState(false);
@@ -74,6 +74,9 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
+    setEntries([]);
+    setExpandedIdx(null);
+    setConfirmTrigger(false);
     try {
       const list = await invoke<RefreshHistoryEntry[]>("dax_refresh_history", {
         profile,
@@ -92,7 +95,7 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
 
   useEffect(() => {
     void loadHistory();
-  }, [profile.id, database]);
+  }, [profile.id, profile.tenant_id, profile.username, profile.warehouse, profile.catalog, profile.database, database]);
 
   const triggerRefresh = async () => {
     setTriggering(true);
@@ -133,16 +136,22 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
     >
       <div
         className="modal dax-select-text"
-        style={{ width: "min(980px, 92vw)", height: "min(740px, 88vh)", padding: 0, display: "flex", flexDirection: "column" }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Semantic Model Refresh History"
+        style={{ width: "min(980px, 92vw)", maxHeight: "min(740px, 88vh)", padding: 0, display: "flex", flexDirection: "column" }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="modal-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 18px", borderBottom: "1px solid var(--border)" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div className="modal-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexShrink: 0, padding: "14px 18px", borderBottom: "1px solid var(--border)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, whiteSpace: "nowrap" }}>
             <History size={16} style={{ color: "var(--accent-sql)" }} />
             <span style={{ fontWeight: 700, fontSize: 13.5 }}>Semantic Model Refresh History</span>
-            <span className="badge badge-power_bi">{database || profile.database || profile.name}</span>
+            <span className="badge badge-power_bi" title={database || profile.database || profile.name}
+              style={{ minWidth: 0, display: "block", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {database || profile.database || profile.name}
+            </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <button
               className="btn"
               onClick={toggleTimeMode}
@@ -150,12 +159,12 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
             >
               <Globe size={12} /> {timeMode === "local" ? `Local (${localTzShort})` : "UTC"}
             </button>
-            <button className="btn" onClick={() => void loadHistory()} disabled={loading}>
+            <button className="btn" onClick={() => void loadHistory()} disabled={loading || triggering}>
               <RefreshCw size={12} className={loading ? "spin" : ""} /> Reload
             </button>
             <button
               className="btn btn-primary"
-              disabled={triggering}
+              disabled={triggering || loading || Boolean(error) || confirmTrigger}
               onClick={() => setConfirmTrigger(true)}
             >
               <Play size={12} /> Trigger Refresh
@@ -166,14 +175,14 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="modal-body" style={{ flex: 1, overflow: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="modal-body" aria-busy={loading} style={{ minHeight: 0, overflow: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
           {confirmTrigger && (
             <div
               style={{
                 padding: "10px 14px",
                 borderRadius: 8,
                 border: "1px solid var(--accent-warn)",
-                background: "rgba(251, 191, 36, 0.1)",
+                background: "color-mix(in srgb, var(--accent-warn) 10%, transparent)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
@@ -196,17 +205,19 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
             </div>
           )}
 
-          {error && (
-            <div style={{ padding: "10px 12px", borderRadius: 8, background: "rgba(248, 113, 113, 0.12)", border: "1px solid var(--accent-red)", color: "var(--accent-red)", fontSize: 12.5 }}>
-              {error}
-            </div>
-          )}
-
           {loading ? (
             <div style={{ padding: 32, textAlign: "center", color: "var(--text-secondary)" }}>
               Loading last 20 refreshes from Power BI REST API...
             </div>
-          ) : entries.length === 0 && !error ? (
+          ) : error ? (
+            <div role="alert" style={{ padding: "12px 14px", borderRadius: 8, background: "color-mix(in srgb, var(--accent-red) 8%, transparent)", border: "1px solid var(--accent-red)", color: "var(--text-primary)", fontSize: 12.5, lineHeight: 1.55, overflowWrap: "anywhere" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                <AlertCircle size={15} color="var(--accent-red)" />
+                <strong>Refresh history unavailable</strong>
+              </div>
+              {error}
+            </div>
+          ) : entries.length === 0 ? (
             <div style={{ padding: 32, textAlign: "center", color: "var(--text-secondary)" }}>
               No refresh history entries returned for this semantic model.
             </div>

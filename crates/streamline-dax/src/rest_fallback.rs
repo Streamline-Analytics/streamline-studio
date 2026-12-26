@@ -112,17 +112,26 @@ pub async fn resolve_workspace(token: &str, workspace_ref: &str) -> Result<Works
         return Err("Workspace name or GUID is required.".to_string());
     }
 
-    let workspaces = list_workspaces(token).await?;
-
-    // Prefer exact GUID match first
-    if let Some(ws) = workspaces
-        .iter()
-        .find(|w| w.id.eq_ignore_ascii_case(&cleaned))
-    {
-        return Ok(ws.clone());
+    if let Ok(id) = validate_guid(&cleaned, "Workspace") {
+        // A guest's workspace may be absent from the global listing. Ask
+        // for this ID directly and never match a different workspace by name.
+        let url = format!("{PBI_API_BASE}/groups/{id}");
+        validate_microsoft_https_url(&url)?;
+        let resp = build_http_client()?.get(&url).bearer_auth(token).send().await
+            .map_err(|e| format!("Power BI workspace request failed: {}", e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Power BI could not open this workspace (HTTP {}). Check the signed-in account, tenant and workspace access.",
+                status.as_u16()
+            ));
+        }
+        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+        return workspace_from_response(&id, &bytes);
     }
 
     // Exact case-insensitive display name match
+    let workspaces = list_workspaces(token).await?;
     let matches: Vec<&WorkspaceInfo> = workspaces
         .iter()
         .filter(|w| w.name.eq_ignore_ascii_case(&cleaned))
@@ -145,6 +154,23 @@ pub async fn resolve_workspace(token: &str, workspace_ref: &str) -> Result<Works
             ))
         }
     }
+}
+
+fn workspace_from_response(id: &str, bytes: &[u8]) -> Result<WorkspaceInfo, String> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| "Invalid Power BI workspace response.".to_string())?;
+    if !value["id"].as_str().is_some_and(|found| found.eq_ignore_ascii_case(id)) {
+        return Err("Power BI did not return the requested workspace.".into());
+    }
+    let name = value["name"].as_str().filter(|s| !s.trim().is_empty())
+        .ok_or("Power BI did not return a workspace name.")?;
+    Ok(WorkspaceInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        is_on_dedicated_capacity: value["isOnDedicatedCapacity"].as_bool().unwrap_or(false),
+        tenant_id: None,
+        user_principal_name: None,
+    })
 }
 
 /// Extract workspace name/GUID from `powerbi://api.powerbi.com/v1.0/myorg/<Workspace>` or plain string.
@@ -313,6 +339,19 @@ pub fn resolve_model_from_list(
     }
 }
 
+fn model_request_error(status: u16, history: bool) -> Option<String> {
+    let reason = match status {
+        401 => "Sign in to Power BI again with the account and tenant used to open the workspace.",
+        403 if history => "Power BI requires Write permission on this semantic model to view refresh history. Check your account and model permissions.",
+        403 => "Check that this account has Read and Build access to the model and that the tenant allows the Execute Queries API.",
+        404 => "Check the signed-in tenant and reload the workspace in Object Explorer. The semantic model may have moved or access may have changed.",
+        429 => "Power BI is throttling requests. Wait a moment and retry.",
+        _ => return None,
+    };
+    let operation = if history { "refresh history" } else { "model query" };
+    Some(format!("Power BI {operation} failed (HTTP {status}). {reason}"))
+}
+
 /// Execute a DAX `EVALUATE` query via Power BI REST `executeQueries` (works even on Pro workspaces
 /// where XMLA endpoints are disabled).
 pub async fn execute_dax_rest(
@@ -343,9 +382,12 @@ pub async fn execute_dax_rest(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Power BI executeQueries request failed: {}", e))?;
+        .map_err(|e| format!("Power BI executeQueries request failed: {}", e.without_url()))?;
 
     let status = resp.status();
+    if let Some(error) = model_request_error(status.as_u16(), false) {
+        return Err(error);
+    }
     let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
     let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Invalid executeQueries response JSON (HTTP {}): {}", status, e))?;
@@ -517,9 +559,12 @@ pub async fn get_refresh_history(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| format!("Power BI refresh history request failed: {}", e))?;
+        .map_err(|e| format!("Power BI refresh history request failed: {}", e.without_url()))?;
 
     let status = resp.status();
+    if let Some(error) = model_request_error(status.as_u16(), true) {
+        return Err(error);
+    }
     let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
     let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Invalid Power BI refresh history JSON (HTTP {}): {}", status, e))?;
@@ -528,6 +573,9 @@ pub async fn get_refresh_history(
         return Err(extract_pbi_error(&val, status.as_u16()));
     }
 
+    if !val["value"].is_array() {
+        return Err("Power BI did not return a refresh history list. Reload to retry.".into());
+    }
     Ok(parse_refresh_history_json(&val))
 }
 
@@ -1063,6 +1111,27 @@ pub fn decode_fabric_definition_parts(val: &Value) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_workspace_response_cannot_redirect_to_a_different_workspace() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let body = json!({"id": id, "name": "Demo", "isOnDedicatedCapacity": true}).to_string();
+        let ws = workspace_from_response(&id, body.as_bytes()).unwrap();
+        assert_eq!(ws.name, "Demo");
+        assert!(ws.is_on_dedicated_capacity);
+        assert!(workspace_from_response("other", body.as_bytes()).is_err());
+        assert!(workspace_from_response(&id, b"{}").is_err());
+    }
+
+    #[test]
+    fn history_errors_distinguish_access_from_discovery_and_throttling() {
+        assert!(model_request_error(401, true).unwrap().contains("Sign in"));
+        assert!(model_request_error(403, true).unwrap().contains("Write permission"));
+        assert!(model_request_error(403, false).unwrap().contains("Build"));
+        assert!(model_request_error(404, true).unwrap().contains("tenant"));
+        assert!(model_request_error(429, true).unwrap().contains("retry"));
+        assert!(model_request_error(200, true).is_none());
+    }
 
     #[test]
     fn parses_refresh_history_with_duration_and_exception_detail() {

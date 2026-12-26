@@ -152,6 +152,9 @@ impl DaxEngine {
                     dataset_id.as_deref(),
                 )
                 .await;
+                let rest_ids = rest_model_ids(
+                    ctx.as_ref(), endpoint, workspace_id.as_deref(), dataset_id.as_deref(),
+                );
 
                 // Power BI Pro workspaces do NOT have XMLA endpoints — route straight to REST cleanly!
                 if let Some(ref c) = ctx {
@@ -212,22 +215,15 @@ impl DaxEngine {
                             Err(xmla_err) => {
                                 client.end_session().await;
                                 if is_xmla_transport_error(&xmla_err) && !is_dmv {
-                                    if let Some(c) = ctx {
-                                        if let Some(did) = c.dataset_id {
-                                            let mut resp = rest_fallback::execute_dax_rest(
-                                                tok,
-                                                &c.workspace_id,
-                                                &did,
-                                                dax,
-                                                max_rows,
-                                            )
-                                            .await?;
-                                            resp.warnings.push(format!(
-                                                "Executed via Power BI REST executeQueries (XMLA fallback: {}).",
-                                                xmla_err
-                                            ));
-                                            return Ok(resp);
-                                        }
+                                    if let Some((wid, did)) = rest_ids {
+                                        let mut resp = rest_fallback::execute_dax_rest(
+                                            tok, &wid, &did, dax, max_rows,
+                                        ).await?;
+                                        resp.warnings.push(format!(
+                                            "Executed via Power BI REST executeQueries (XMLA fallback: {}).",
+                                            xmla_err
+                                        ));
+                                        return Ok(resp);
                                     }
                                 }
                                 Err(xmla_err)
@@ -236,22 +232,15 @@ impl DaxEngine {
                     }
                     Err(conn_err) => {
                         if !is_dmv {
-                            if let Some(c) = ctx {
-                                if let Some(did) = c.dataset_id {
-                                    let mut resp = rest_fallback::execute_dax_rest(
-                                        tok,
-                                        &c.workspace_id,
-                                        &did,
-                                        dax,
-                                        max_rows,
-                                    )
-                                    .await?;
-                                    resp.warnings.push(format!(
-                                        "Executed via Power BI REST executeQueries (XMLA unavailable: {}).",
-                                        conn_err
-                                    ));
-                                    return Ok(resp);
-                                }
+                            if let Some((wid, did)) = rest_ids {
+                                let mut resp = rest_fallback::execute_dax_rest(
+                                    tok, &wid, &did, dax, max_rows,
+                                ).await?;
+                                resp.warnings.push(format!(
+                                    "Executed via Power BI REST executeQueries (XMLA unavailable: {}).",
+                                    conn_err
+                                ));
+                                return Ok(resp);
                             }
                         }
                         Err(conn_err)
@@ -311,13 +300,13 @@ impl DaxEngine {
             }
         }
 
-        if let Some(c) = ctx {
-            if let Some(did) = c.dataset_id {
+        if !is_aas {
+            if let Some((wid, did)) = rest_model_ids(ctx.as_ref(), endpoint, workspace_id, dataset_id) {
                 return dmv::load_model_schema_rest(
                     token,
-                    &c.workspace_id,
+                    &wid,
                     &did,
-                    c.model_name.as_deref().unwrap_or(model),
+                    ctx.as_ref().and_then(|c| c.model_name.as_deref()).unwrap_or(model),
                 )
                 .await;
             }
@@ -654,21 +643,8 @@ impl DaxEngine {
         token: &str,
         top: usize,
     ) -> Result<Vec<crate::models::RefreshHistoryEntry>, String> {
-        let ctx = resolve_pbi_context(token, endpoint, workspace_id, model, dataset_id)
-            .await
-            .ok_or_else(|| {
-                format!(
-                    "Could not resolve Power BI workspace/dataset for refresh history of '{}'.",
-                    model
-                )
-            })?;
-        let did = ctx.dataset_id.ok_or_else(|| {
-            format!(
-                "Semantic model '{}' not found in workspace '{}' (or ambiguous — specify Dataset GUID).",
-                model, ctx.workspace_name
-            )
-        })?;
-        rest_fallback::get_refresh_history(token, &ctx.workspace_id, &did, top).await
+        let (wid, did) = refresh_history_target(token, endpoint, workspace_id, model, dataset_id).await?;
+        rest_fallback::get_refresh_history(token, &wid, &did, top).await
     }
 
     /// Generate a self-contained, print-to-PDF HTML Semantic Model Health Report.
@@ -1043,6 +1019,51 @@ async fn collect_vertipaq_rest_fallback(
     Ok(report)
 }
 
+/// A user can have access to a model even when workspace enumeration or
+/// XMLA discovery is restricted. Only read operations can use this fallback.
+fn rest_model_ids(
+    ctx: Option<&ResolvedPbiContext>,
+    endpoint: &str,
+    workspace_id: Option<&str>,
+    dataset_id: Option<&str>,
+) -> Option<(String, String)> {
+    if let Some(c) = ctx {
+        return Some((c.workspace_id.clone(), c.dataset_id.clone()?));
+    }
+    let workspace = workspace_id.filter(|id| !id.trim().is_empty()).unwrap_or(endpoint);
+    Some((
+        safety::validate_guid(workspace, "Workspace").ok()?,
+        safety::validate_guid(dataset_id?, "Dataset").ok()?,
+    ))
+}
+
+/// History needs only the two REST IDs. Avoid extra discovery permissions
+/// for pinned targets and preserve real discovery errors on name-based ones.
+async fn refresh_history_target(
+    token: &str,
+    endpoint: &str,
+    workspace_id: Option<&str>,
+    model: &str,
+    dataset_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let reference = workspace_id.filter(|s| !s.trim().is_empty()).unwrap_or(endpoint);
+    let workspace = rest_fallback::extract_workspace_segment(reference);
+    let (wid, name) = match safety::validate_guid(&workspace, "Workspace") {
+        Ok(id) => (id, workspace),
+        Err(_) => {
+            let ws = rest_fallback::resolve_workspace(token, reference).await?;
+            (ws.id, ws.name)
+        }
+    };
+    let did = if let Some(id) = dataset_id.filter(|s| !s.trim().is_empty()) {
+        safety::validate_guid(id, "Dataset")?
+    } else {
+        let models = rest_fallback::list_semantic_models(token, &wid, &name).await?;
+        rest_fallback::resolve_model_from_list(&models, model)?.id
+    };
+    Ok((wid, did))
+}
+
 pub async fn resolve_pbi_context(
     token: &str,
     endpoint: &str,
@@ -1104,6 +1125,34 @@ fn is_xmla_transport_error(err: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn history_uses_the_fabric_targets_without_workspace_or_dataset_discovery() {
+        let ws = uuid::Uuid::new_v4().to_string();
+        let ds = uuid::Uuid::new_v4().to_string();
+        for (endpoint, workspace) in [
+            ("Unrelated name", Some(ws.as_str())),
+            (ws.as_str(), None),
+        ] {
+            let ids = refresh_history_target("", endpoint, workspace, "Sales", Some(&ds)).await;
+            assert_eq!(ids.unwrap(), (ws.clone(), ds.clone()));
+        }
+        let bad = refresh_history_target("", &ws, None, "Sales", Some("bad-id")).await;
+        assert!(bad.unwrap_err().contains("Invalid Dataset GUID"));
+    }
+
+    #[test]
+    fn rest_reads_require_both_ids_if_discovery_failed() {
+        let ws = uuid::Uuid::new_v4().to_string();
+        let ds = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            rest_model_ids(None, "ignored", Some(&ws), Some(&ds)),
+            Some((ws.clone(), ds.clone()))
+        );
+        assert!(rest_model_ids(None, "Workspace", None, Some(&ds)).is_none());
+        assert!(rest_model_ids(None, &ws, None, None).is_none());
+        assert!(rest_model_ids(None, &ws, Some("invalid"), Some(&ds)).is_none());
+    }
 
     #[test]
     fn ignores_system_mentions_inside_dax_comments() {

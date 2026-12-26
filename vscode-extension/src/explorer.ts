@@ -511,7 +511,7 @@ export class StreamlineExplorerProvider
           if (inventory.notice) out.push({ kind: "workspaceNotice", conn, notice: inventory.notice });
         }
         const workspace = fabricExplorerItems(conn.engine, dbs, inventory.items);
-        const modelTargets = fabricModelProfiles(conn, inventory.workspace_id, workspace.items);
+        const modelTargets = fabricModelProfiles(conn, inventory.workspace_id, workspace.items, inventory.model_identity);
         const userDb = (db: string) => !/^(master|tempdb|model|msdb)$/i.test(db);
         const primaryDb = (dbs.includes(conn.database) && userDb(conn.database) ? conn.database : dbs.find(userDb)) || dbs[0] || "";
         for (const folder of workspaceFolders(conn.engine, dbs, workspace.items, this.filterText, modelTargets)) {

@@ -745,12 +745,12 @@ export const ObjectExplorer: React.FC<Props> = ({
     const current = () => connectionRequests.current.get(conn.id) === seq;
     setLoading((prev) => ({ ...prev, [key]: true }));
     try {
-      const { items, notice, workspace_id } = await invoke<ExplorerInventory<ObjectItem>>("list_explorer_workspace_items", {
+      const { items, notice, workspace_id, model_identity } = await invoke<ExplorerInventory<ObjectItem>>("list_explorer_workspace_items", {
         profile: conn, databases: dbs, connectFabric,
       });
       if (!current()) return;
       const workspace = fabricExplorerItems(conn.engine, dbs, items);
-      const models = fabricModelProfiles(conn, workspace_id, items);
+      const models = fabricModelProfiles(conn, workspace_id, items, model_identity);
       if (conn.engine === "fabric" && (!notice || models.size)) onFabricModels(conn.id, models);
       setWorkspaces((prev) => ({ ...prev, [conn.id]: { ...workspace, notice, models } }));
     } catch (err) {

@@ -66,6 +66,7 @@ export function fabricExplorerItems<T extends WorkspaceItem>(
 
 export interface ExplorerInventory<T> {
   workspace_id?: string | null;
+  model_identity?: { tenant_id: string; username: string };
   items: T[];
   notice?: string | null;
 }

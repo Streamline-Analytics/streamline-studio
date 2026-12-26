@@ -169,10 +169,31 @@ async fn inventory_with_token(
     }))
 }
 
+/// Routing hints from the Entra session that successfully read this workspace.
+/// They belong to the temporary model targets, never the saved SQL connection.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelIdentity {
+    pub tenant_id: String,
+    pub username: String,
+}
+
+fn model_identity(p: &ConnectionProfile, token: &str) -> Option<ModelIdentity> {
+    if p.engine != EngineKind::Fabric || p.auth_mode != AuthMode::EntraSso {
+        return None;
+    }
+    let (tenant, user) = crate::entra_sso::extract_jwt_identity(token);
+    Some(ModelIdentity {
+        tenant_id: uuid::Uuid::parse_str(&tenant?).ok()?.to_string(),
+        username: user?,
+    })
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ExplorerInventory {
     /// Resolved by the service, even for a SQL profile with no saved workspace ID.
     pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_identity: Option<ModelIdentity>,
     pub items: Vec<WorkspaceObject>,
     pub notice: Option<String>,
 }
@@ -199,6 +220,7 @@ pub async fn workspace_choices(
 async fn explorer_fallback(p: &ConnectionProfile, reason: &str) -> ExplorerInventory {
     let mut view = ExplorerInventory {
         workspace_id: None,
+        model_identity: None,
         items: vec![],
         notice: Some(reason.to_owned()),
     };
@@ -245,6 +267,7 @@ pub async fn explorer_workspace_items(
 ) -> Result<ExplorerInventory, String> {
     let empty = || ExplorerInventory {
         workspace_id: None,
+        model_identity: None,
         items: vec![],
         notice: None,
     };
@@ -290,6 +313,7 @@ async fn explorer_result(
 ) -> Result<ExplorerInventory, String> {
     match result {
         Ok(Some(inv)) => Ok(ExplorerInventory {
+            model_identity: model_identity(p, &inv.token),
             items: objects(&inv.id, &inv.label, inv.items),
             workspace_id: Some(inv.id),
             notice: None,
@@ -792,6 +816,33 @@ mod tests {
             display_name: name.into(),
             description: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn fabric_inventory_carries_the_actual_entra_tenant_without_a_bearer_token() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let claims = serde_json::json!({"tid": tenant, "preferred_username": "user@example.invalid"});
+        let token = format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let mut profile = ConnectionProfile {
+            engine: EngineKind::Fabric,
+            auth_mode: AuthMode::EntraSso,
+            ..Default::default()
+        };
+        let inventory = Inventory {
+            id: uuid::Uuid::new_v4().to_string(),
+            label: "Demo".into(),
+            items: vec![],
+            token: token.clone(),
+        };
+        let view = explorer_result(&profile, Ok(Some(inventory))).await.unwrap();
+        let result = serde_json::to_value(view).unwrap();
+        assert_eq!(result["model_identity"]["tenant_id"], tenant);
+        assert_eq!(result["model_identity"]["username"], "user@example.invalid");
+        assert!(!result.to_string().contains(&token));
+        assert!(model_identity(&profile, "opaque").is_none());
+        profile.auth_mode = AuthMode::AccessToken;
+        assert!(model_identity(&profile, &token).is_none());
     }
 
     #[tokio::test]

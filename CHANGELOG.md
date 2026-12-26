@@ -6,6 +6,7 @@
 
 - Explore Fabric Copy Jobs, notebooks, pipelines, semantic models, reports and ML items from Fabric SQL or Power BI. Matching SQL endpoints and storage items share a row. The explorer keeps Power BI content available when Fabric discovery is restricted.
 - Expand a semantic model under Fabric and use the same model actions as a Power BI connection. Choose a workspace when a database name matches several workspaces.
+- Model browsing and refresh history follow the tenant and account that opened the Fabric workspace. History uses the workspace and model IDs directly, and explains missing permissions if Power BI declines the request.
 - Add an Amazon Athena source alongside Fabric and choose databases from Glue. Retry discovery after signing in without losing the trace setup.
 - Trace Copy Jobs and review definition coverage. Locate duplicate chart titles by report and page. Follow dependencies across database-specific lanes, including Bronze and Silver in one workspace.
 - Review unresolved references separately from catalog objects. SQL previews use the original connection, database and identifier. Dynamic expressions and restricted metadata can still leave gaps.

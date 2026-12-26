@@ -512,6 +512,10 @@ async fn interactive_sign_in_locked(
     )
     .await?;
 
+    // Check the account chosen in the browser before replacing any saved token.
+    if !matches_model_login(profile_id, resource_tag, &tenant, login_hint, &access_token) {
+        return Err("Power BI signed in to a different account or tenant. Sign in again with the account you used to open Fabric.".into());
+    }
     let shared_key = shared_identity_key(profile_id, group, &tenant, login_hint);
     save_tokens_for_identity(
         profile_id,
@@ -593,6 +597,25 @@ fn same_session_account(primary: &str, secondary: &str) -> bool {
     let (Some(a), Some(x)) = extract_jwt_identity(primary) else { return false };
     let (Some(b), Some(y)) = extract_jwt_identity(secondary) else { return false };
     a.eq_ignore_ascii_case(&b) && x.eq_ignore_ascii_case(&y)
+}
+
+/// Model targets created from an Entra-authenticated Fabric inventory have
+/// an exact tenant and sign-in. A browser cookie or old per-folder session
+/// must not silently change either when switching to the Power BI audience.
+fn matches_model_login(
+    profile_id: &str,
+    tag: &str,
+    tenant: &str,
+    user: &str,
+    token: &str,
+) -> bool {
+    if tag != TAG_POWERBI || !profile_id.contains(":model:")
+        || uuid::Uuid::parse_str(tenant).is_err() || user.trim().is_empty()
+    {
+        return true;
+    }
+    let (Some(tid), Some(upn)) = extract_jwt_identity(token) else { return false };
+    tid.eq_ignore_ascii_case(tenant) && upn.eq_ignore_ascii_case(user.trim())
 }
 
 pub(crate) fn session_powerbi_token(profile: &crate::models::ConnectionProfile) -> Option<String> {
@@ -720,9 +743,14 @@ pub async fn get_access_token_for_group(
     }
     let tenant = normalize_tenant(tenant_id)?;
     let shared_key = shared_identity_key(profile_id, group, &tenant, login_hint);
+    let matches_login = |token: &str| {
+        matches_model_login(profile_id, resource_tag, &tenant, login_hint, token)
+    };
 
     // 1. Lock-free fast path
-    if let Some(tok) = lookup_cached_token(profile_id, &shared_key, resource_tag) {
+    if let Some(tok) = lookup_cached_token(profile_id, &shared_key, resource_tag)
+        .filter(|tok| matches_login(tok))
+    {
         return Ok(tok);
     }
 
@@ -730,8 +758,12 @@ pub async fn get_access_token_for_group(
     let _sso_guard = INTERACTIVE_SSO_LOCK.lock().await;
 
     // Re-check cache after acquiring lock (task #1 likely already populated it!)
+    let mut wrong_account = false;
     if let Some(tok) = lookup_cached_token(profile_id, &shared_key, resource_tag) {
-        return Ok(tok);
+        if matches_login(&tok) {
+            return Ok(tok);
+        }
+        wrong_account = true;
     }
 
     // 3. Attempt silent refresh from ONE shared OS Keychain entry (with legacy per-profile fallback)
@@ -741,7 +773,8 @@ pub async fn get_access_token_for_group(
         candidate_keys.push(&shared_key);
     }
     let pid_trimmed = profile_id.trim();
-    if !pid_trimmed.is_empty() && pid_trimmed != shared_key {
+    // Ephemeral Fabric models never owned a legacy per-profile credential.
+    if !pid_trimmed.is_empty() && pid_trimmed != shared_key && !pid_trimmed.contains(":model:") {
         candidate_keys.push(pid_trimmed);
     }
 
@@ -749,6 +782,10 @@ pub async fn get_access_token_for_group(
         if let Some(rt) = store::try_load_secret(key_id, resource_tag)? {
             if !rt.trim().is_empty() {
                 if let Ok((at, new_rt, exp)) = refresh_with_token(&tenant, client_id, scope, &rt).await {
+                    if !matches_login(&at) {
+                        wrong_account = true;
+                        continue;
+                    }
                     save_tokens_for_identity(
                         profile_id,
                         &shared_key,
@@ -766,7 +803,7 @@ pub async fn get_access_token_for_group(
     // 4. Interactive browser SSO (already holding _sso_guard!).
     // For ephemeral workspace discovery (`shared_key == "__ephemeral__"`), prompt account picker
     // so users discovering a second client tenant aren't silently logged into Client A's browser cookie.
-    let force_picker = shared_key == "__ephemeral__";
+    let force_picker = shared_key == "__ephemeral__" || wrong_account;
     interactive_sign_in_locked(
         profile_id,
         group,
@@ -844,6 +881,20 @@ mod tests {
         assert!(!same_session_account(&jwt, &format!("h.{other_user}.s")));
         assert!(!same_session_account(&jwt, &format!("h.{other_tenant}.s")));
         assert!(!same_session_account("opaque", "opaque"));
+    }
+
+    #[test]
+    fn fabric_model_login_refuses_wrong_account_or_tenant_before_caching() {
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let claims = serde_json::json!({"tid": tenant, "upn":"user@example.invalid"});
+        let token = format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let model = "parent:model:workspace:dataset";
+        let user = "USER@example.invalid";
+        assert!(matches_model_login(model, TAG_POWERBI, &tenant, user, &token));
+        assert!(!matches_model_login(model, TAG_POWERBI, &tenant, "other@example.invalid", &token));
+        assert!(!matches_model_login(model, TAG_POWERBI, &uuid::Uuid::new_v4().to_string(), user, &token));
+        assert!(!matches_model_login(model, TAG_POWERBI, &tenant, user, "opaque"));
+        assert!(matches_model_login("saved", TAG_POWERBI, &tenant, user, "opaque"));
     }
 
     #[test]

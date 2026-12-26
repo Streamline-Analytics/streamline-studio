@@ -75,6 +75,29 @@ test("Fabric models drop SQL credentials and unpin a dataset when changing model
   assert.equal(fabricModelProfiles(source, ws, [{ ...item, item_type: "Report" }]).size, 0);
 });
 
+test("Fabric models use the Entra tenant that returned the inventory without changing the SQL login", () => {
+  const ws = "00000000-0000-4000-8000-000000000001";
+  const id = "00000000-0000-4000-8000-000000000002";
+  const tenant = "00000000-0000-4000-8000-000000000003";
+  const source = { id: "sql", name: "Demo", engine: "fabric", auth_mode: "entra_sso",
+    username: "alias@example.invalid", tenant_id: "", ssh_enabled: true };
+  const items = [{ kind: "FABRIC_ITEM", item_type: "SemanticModel", name: "Sales", item_id: id }];
+  const identity = { tenant_id: tenant, username: "guest@example.invalid" };
+  const model = fabricModelProfiles(source, ws, items, identity).get(id);
+  assert.equal(model.tenant_id, tenant);
+  assert.equal(model.username, identity.username);
+  assert.equal(model.catalog, id);
+  assert.equal(model.warehouse, ws);
+  assert.equal(model.ssh_enabled, undefined);
+  assert.equal(source.tenant_id, "");
+  assert.equal(source.username, "alias@example.invalid");
+  for (const auth_mode of ["azure_cli", "access_token"]) {
+    const other = fabricModelProfiles({ ...source, auth_mode }, ws, items, identity).get(id);
+    assert.equal(other.tenant_id, "");
+    assert.notEqual(other.username, identity.username);
+  }
+});
+
 test("measure actions stay in the traced workspace even after another connection is selected", () => {
   const { measureTarget } = require("../dist/measureTarget");
   const one = { id: "1", name: "A", engine: "power_bi", database: "Model", catalog: "original" };

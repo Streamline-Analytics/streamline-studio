@@ -3,7 +3,7 @@
 //! profile. Never hydrate SQL secrets onto a profile supplied over JSON-RPC.
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use streamline_core::fabric::ExplorerInventory;
+use streamline_core::fabric::{ExplorerInventory, ModelIdentity};
 use streamline_core::models::{AuthMode, ConnectionProfile, EngineKind};
 use streamline_core::{headless_azure, store};
 
@@ -32,6 +32,7 @@ impl From<&ConnectionProfile> for Parent {
 
 struct Listing {
     parent: Parent,
+    identity: Option<ModelIdentity>,
     workspace: String,
     models: HashMap<String, String>,
 }
@@ -66,6 +67,7 @@ pub fn remember(p: &ConnectionProfile, inventory: &ExplorerInventory) {
         p.id.clone(),
         Listing {
             parent: Parent::from(p),
+            identity: inventory.model_identity.clone(),
             workspace: ws.clone(),
             models,
         },
@@ -93,6 +95,8 @@ fn resolve_from(id: &str, saved: &[ConnectionProfile]) -> Result<ConnectionProfi
         return Err(STALE.into());
     }
     let name = listing.models.get(model).ok_or(STALE)?;
+    // Use the inventory held by this process, never a tenant supplied over RPC.
+    let identity = listing.identity.as_ref().filter(|_| parent.auth_mode == AuthMode::EntraSso);
     Ok(ConnectionProfile {
         id: id.into(),
         name: parent.name.clone(),
@@ -102,9 +106,11 @@ fn resolve_from(id: &str, saved: &[ConnectionProfile]) -> Result<ConnectionProfi
         warehouse: ws.into(),
         database: name.clone(),
         catalog: model.into(),
-        tenant_id: parent.tenant_id.clone(),
+        tenant_id: identity.map_or(&parent.tenant_id, |i| &i.tenant_id).clone(),
         username: match parent.auth_mode {
-            AuthMode::AzureCli | AuthMode::EntraSso => parent.username.clone(),
+            AuthMode::AzureCli | AuthMode::EntraSso => {
+                identity.map_or(&parent.username, |i| &i.username).clone()
+            }
             _ => String::new(),
         },
         auth_mode: match parent.auth_mode {
@@ -138,6 +144,7 @@ mod tests {
         let id = format!("{}:model:{ws}:{item}", parent.id);
         let mut inventory = ExplorerInventory {
             workspace_id: Some(ws.clone()),
+            model_identity: None,
             notice: None,
             items: vec![WorkspaceObject {
                 item_id: item.clone(),
@@ -162,6 +169,17 @@ mod tests {
         assert!(resolve_from(&format!("{id}0"), &[parent.clone()]).is_err());
         parent.group = "Other".into();
         assert!(resolve(&parent).is_err());
+        parent.auth_mode = AuthMode::EntraSso;
+        let tenant = uuid::Uuid::new_v4().to_string();
+        inventory.model_identity = Some(ModelIdentity {
+            tenant_id: tenant.clone(),
+            username: "guest@example.invalid".into(),
+        });
+        remember(&parent, &inventory);
+        let model = resolve(&parent).unwrap();
+        assert_eq!(model.tenant_id, tenant);
+        assert_eq!(model.username, "guest@example.invalid");
+        assert!(parent.tenant_id.is_empty());
         inventory.items[0].item_type = "Report".into();
         remember(&parent, &inventory);
         assert!(resolve(&parent).is_err());

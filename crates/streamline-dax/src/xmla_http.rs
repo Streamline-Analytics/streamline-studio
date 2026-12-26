@@ -628,6 +628,22 @@ async fn resolve_aas_connection(
     })
 }
 
+fn xmla_workspace<'a>(workspaces: &'a [Value], reference: &str) -> Result<&'a Value, String> {
+    // A workspace ID from Fabric is authoritative, even if a different
+    // workspace happens to use that string as its display name.
+    let key = if uuid::Uuid::parse_str(reference).is_ok() { "id" } else { "name" };
+    let mut matches = workspaces.iter().filter(|w| {
+        w[key].as_str().is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(reference))
+    });
+    let workspace = matches.next().ok_or(
+        "Could not resolve Power BI XMLA workspace. Check the signed-in tenant, workspace access and XMLA availability on this capacity.",
+    )?;
+    if matches.next().is_some() {
+        return Err("Multiple XMLA workspaces match. Use the workspace ID to select the intended workspace.".into());
+    }
+    Ok(workspace)
+}
+
 /// Execute the 5-step Fabric / Power BI Premium XMLA discovery & token-exchange handshake.
 async fn resolve_powerbi_xmla_connection(
     http: &reqwest::Client,
@@ -695,19 +711,7 @@ async fn resolve_powerbi_xmla_connection(
         .ok_or_else(|| "Power BI XMLA workspace discovery returned non-array JSON.".to_string())?;
 
     let ws_ref_trimmed = ws_ref.trim();
-    let matched_ws = ws_arr
-        .iter()
-        .find(|w| {
-            let id = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let name = w.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            id.eq_ignore_ascii_case(ws_ref_trimmed) || name.eq_ignore_ascii_case(ws_ref_trimmed)
-        })
-        .ok_or_else(|| {
-            format!(
-                "Could not resolve Power BI XMLA workspace '{}' (not found or not on a Fabric/Premium capacity).",
-                ws_ref_trimmed
-            )
-        })?;
+    let matched_ws = xmla_workspace(ws_arr, ws_ref_trimmed)?;
 
     let ws_id = matched_ws
         .get("id")
@@ -944,6 +948,21 @@ fn truncate_snippet(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fabric_xmla_ids_do_not_fall_through_to_display_names() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let workspaces = [
+            serde_json::json!({"id": "unrelated", "name": id}),
+            serde_json::json!({"id": id, "name": "Sales"}),
+            serde_json::json!({"id": "other", "name": "sales"}),
+        ];
+        assert_eq!(xmla_workspace(&workspaces, &id).unwrap()["name"], "Sales");
+        assert!(xmla_workspace(&workspaces, "Sales").is_err());
+        assert_eq!(xmla_workspace(&workspaces[..2], "sales").unwrap()["id"], id);
+        let error = xmla_workspace(&workspaces[..1], &id).unwrap_err();
+        assert!(error.contains("tenant") && !error.contains(&id));
+    }
 
     #[test]
     fn detects_expired_session_faults_for_auto_recovery() {

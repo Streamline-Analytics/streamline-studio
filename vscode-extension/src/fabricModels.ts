@@ -40,17 +40,23 @@ export function fabricModelProfiles(
   parent: FabricParent,
   workspaceId: string | null | undefined,
   items: readonly { kind: string; item_id?: string; item_type?: string; name: string }[],
+  identity?: { tenant_id: string; username: string },
 ): FabricModels {
   const models = new Map<string, ReturnType<typeof modelTarget>>();
   const workspace = (workspaceId || parent.warehouse || "").trim();
   if (parent.engine !== "fabric" || !guid.test(workspace)) return models;
+  // A guest can open Fabric through an unscoped SQL connection. Request a
+  // separate Power BI token in the tenant that actually returned the items.
+  const source = parent.auth_mode === "entra_sso" && identity && guid.test(identity.tenant_id) && identity.username.trim()
+    ? { ...parent, tenant_id: identity.tenant_id, username: identity.username }
+    : parent;
   for (const item of items) {
     const id = item.item_id;
     if (item.kind !== "FABRIC_ITEM" || !/^(semanticmodel|dataset)$/i.test(item.item_type ?? "")
       || !id || !guid.test(id) || !item.name.trim()) continue;
     // Power BI must acquire its own scoped token. Never forward SQL credentials,
     // an SSH tunnel or a pasted Fabric access token.
-    models.set(id, modelTarget(parent, workspace, id, item.name));
+    models.set(id, modelTarget(source, workspace, id, item.name));
   }
   return models;
 }

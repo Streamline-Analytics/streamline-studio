@@ -7,6 +7,7 @@ All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity 
 ### Fabric and Power BI
 
 - Expand Fabric semantic models to browse their tables and measures. Right-click for the same model commands available through a Power BI connection. The extension binds each model to the workspace and item IDs returned by Fabric.
+- When you work across tenants, model tools use the account that opened the Fabric workspace. Refresh history uses the model IDs directly and explains any permission errors.
 - Browse Copy Jobs, data pipelines, notebooks, reports, ML items and other workspace objects in typed folders. Matching storage items and SQL endpoints share one database row. Ambiguous matches stay separate.
 - Keep Power BI models visible when Fabric discovery fails. Reconnect explicitly or choose a workspace when several have the same database names.
 - See when an explorer filter hides every object and clear it from the empty result.
