@@ -747,7 +747,7 @@ async fn dax_refresh(
     refresh_type: Option<String>,
     tables: Option<Vec<String>>,
     confirm_write: Option<bool>,
-) -> Result<String, String> {
+) -> Result<streamline_dax::models::RefreshReceipt, String> {
     let profile = store::resolve_profile_for_use(profile)?;
     if profile.engine != EngineKind::PowerBi {
         return Err("Model refresh is only supported on Power BI / Semantic Model connections.".to_string());
@@ -755,7 +755,7 @@ async fn dax_refresh(
     if !confirm_write.unwrap_or(false) {
         return Err("Model refresh requires explicit confirm_write: true.".to_string());
     }
-    powerbi::refresh_model(
+    powerbi::submit_refresh(
         &profile,
         database.as_deref(),
         refresh_type.as_deref().unwrap_or("automatic"),

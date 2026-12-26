@@ -19,7 +19,8 @@ The graph uses definitions and metadata your account can access. Dynamic SQL, ru
 
 - Open a SQL or DAX query from Object Explorer. Execute a selection or a file, review the result grid, inspect a plan and export CSV, Excel or Parquet.
 - Explore ER diagrams and view dependencies. Follow database-specific swimlanes through upstream code, tables, semantic models and report pages. Export an offline interactive HTML lineage pack.
-- Inspect Power BI model size with VertiPaq Analyzer, open a local `.vpax`, review refresh history and run Best Practice Analyzer. Server timings, live tracing and live measure editing require appropriate XMLA access.
+- Inspect Power BI model size with VertiPaq Analyzer, open a local `.vpax` and run Best Practice Analyzer. Server timings, live tracing and live measure editing require appropriate XMLA access.
+- Open **View Semantic Model Refresh History** to see past runs. **Reload** only reads history. **Trigger Refresh** asks for confirmation before it submits an on-demand request to Power BI. The panel tracks the request ID when available.
 - Review DAX changes with a diff before applying them to a local TMDL project or a writable semantic model.
 
 ## Engines and editors

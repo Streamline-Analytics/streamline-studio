@@ -1,4 +1,5 @@
 import { dependencyRanks, lineageLanes } from "./lineageLanes";
+import { initialHistory, isRefreshing, refreshKey, RefreshSession, type RefreshReceipt } from "./refreshHistory";
 import * as crypto from "crypto";
 import * as os from "os";
 import * as path from "path";
@@ -1571,8 +1572,9 @@ export function openMeasureLineagePanel(graph: MeasureLineageGraph): void {
 }
 
 export function openRefreshHistoryPanel(
+  rpc: StreamlineRpcClient,
+  profile: ConnectionProfile,
   modelName: string,
-  entries: RefreshHistoryEntry[],
   initialTimeMode: "local" | "utc" = "local",
   onTimeModeChange?: (mode: "local" | "utc") => void
 ): void {
@@ -1583,36 +1585,85 @@ export function openRefreshHistoryPanel(
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
   );
   const nonce = crypto.randomBytes(16).toString("hex");
-  const rows = entries
-    .map((r) => {
-      const st = r.status.toLowerCase();
-      const cls = st === "completed" ? "pill-ok" : st === "failed" ? "pill-err" : "pill-warn";
-      const rawStart = r.start_time || "";
-      return `<tr>
-        <td><span class="pill ${cls}">${escapeHtml(r.status === "Unknown" ? "In Progress" : r.status)}</span></td>
-        <td>${escapeHtml(r.refresh_type)}</td>
-        <td><code class="ts-cell" data-utc="${escapeHtml(rawStart)}" title="${escapeHtml(rawStart)}">${escapeHtml(rawStart || "—")}</code></td>
-        <td>${r.duration_secs != null ? `${r.duration_secs}s` : "—"}</td>
-        <td>${escapeHtml(r.error_message || r.request_id || "—")}</td>
-      </tr>`;
-    })
-    .join("");
+  const target = { profile, database: modelName };
+  let confirming = false;
+  let closed = false;
+  let state = initialHistory;
+  function render() {
+    // Only send display fields. The target and confirmation stay in the host.
+    const entries = state.entries.map(r => ({
+      status: isRefreshing(r) ? "In Progress" : r.status,
+      kind: r.refresh_type,
+      start: r.start_time,
+      duration: r.duration_secs,
+      details: r.error_message || r.request_id || "—",
+      selected: !!state.requestId && state.requestId.toLowerCase() === r.request_id.toLowerCase(),
+    }));
+    void panel.webview.postMessage({ type: "history", state: { ...state, entries, confirming } });
+  }
+  const session = new RefreshSession(
+    refreshKey(profile, modelName),
+    () => rpc.call<RefreshHistoryEntry[]>("dax_refresh_history", { ...target, top: 20 }),
+    () => rpc.call<RefreshReceipt>("dax_refresh", {
+      ...target, refreshType: "standard", tables: [], confirmWrite: true, returnReceipt: true,
+    }, 180_000),
+    (next) => { state = next; render(); },
+  );
+  panel.onDidDispose(() => { closed = true; session.dispose(); });
+  registerTimeModePanel(panel);
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (closed) return;
+    if (msg?.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
+      onTimeModeChange?.(msg.mode);
+      broadcastTimeMode(msg.mode, panel);
+    } else if (msg?.type === "loadHistory" && !confirming) {
+      await session.reload();
+    } else if (msg?.type === "requestRefresh" && panel.active && state.canTrigger && !confirming) {
+      confirming = true;
+      render();
+      try {
+        const choice = await vscode.window.showWarningMessage(
+          `Request an on-demand refresh of ${modelName} on ${profile.name}?`,
+          { modal: true, detail: "This uses Power BI capacity. The panel will check history for the request." },
+          "Confirm Refresh"
+        );
+        if (!closed && choice === "Confirm Refresh") await session.confirm();
+      } finally {
+        confirming = false;
+        if (!closed) render();
+      }
+    }
+  });
 
   panel.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
-    ${baseStyle(nonce, ".pill-ok { border-color: var(--vscode-charts-green, #15803d); color: var(--vscode-charts-green, #15803d); } .pill-err { border-color: var(--vscode-errorForeground); color: var(--vscode-errorForeground); } .pill-warn { border-color: var(--vscode-editorWarning-foreground, #b45309); color: var(--vscode-editorWarning-foreground, #b45309); }")}
+    ${baseStyle(nonce, `
+      .pill-ok { border-color: var(--vscode-charts-green); color: var(--vscode-charts-green); }
+      .pill-err, #historyError { color: var(--vscode-errorForeground); }
+      .pill-warn { color: var(--vscode-editorWarning-foreground); }
+      .pill-ok, .pill-err, .pill-warn { background: var(--vscode-editor-background); border: 1px solid currentColor; white-space: nowrap; }
+      .btn:disabled { opacity: 0.6; cursor: default; }
+      #historyNotice:not(:empty), #historyError:not(:empty) { margin: 10px 0; padding: 8px; border-left: 2px solid var(--vscode-focusBorder); white-space: pre-wrap; }
+      #historyError:not(:empty) { border-color: currentColor; }
+      tr.selected { background: var(--vscode-list-inactiveSelectionBackground); }
+      td:first-child, td:nth-child(3), td:nth-child(4) { white-space: nowrap; }
+    `)}
   </head><body>
     <div class="hdr">
       <h2>Refresh History: ${escapeHtml(modelName)}</h2>
-      <span class="pill">${entries.length} entries</span>
+      <span class="pill" id="count">Loading…</span>
       <span class="spacer"></span>
       <button class="btn" id="tzToggleBtn" title="Toggle between OS local timezone and UTC">Local</button>
+      <button class="btn" id="reload" disabled>Reload</button>
+      <button class="btn" id="trigger" disabled>Trigger Refresh</button>
     </div>
-    ${
-      entries.length === 0
-        ? `<div class="muted">No refresh history entries found.</div>`
-        : `<table><thead><tr><th>Status</th><th>Type</th><th id="tsHeader">Start Time</th><th>Duration</th><th>Request ID / Error</th></tr></thead><tbody>${rows}</tbody></table>`
-    }
+    <div id="historyNotice" role="status"></div>
+    <div id="historyError" role="alert"></div>
+    <div id="empty" class="muted" hidden>No refresh history entries found.</div>
+    <div class="table-scroll" id="grid" hidden><table>
+      <thead><tr><th>Status</th><th>Type</th><th id="tsHeader">Start Time</th><th>Duration</th><th>Request ID / Error</th></tr></thead>
+      <tbody id="entries"></tbody>
+    </table></div>
     <script nonce="${nonce}">
       (function () {
         const vscode = acquireVsCodeApi();
@@ -1662,23 +1713,53 @@ export function openRefreshHistoryPanel(
           vscode.postMessage({ type: "setTimeMode", mode });
           renderTs();
         });
+        const byId = id => document.getElementById(id);
+        function renderHistory(state) {
+          const count = state.entries.length;
+          byId("count").textContent = state.loading ? "Loading…" : count + (count === 1 ? " entry" : " entries");
+          byId("reload").disabled = state.loading || state.sending || state.confirming;
+          byId("trigger").disabled = !state.canTrigger || state.confirming;
+          byId("trigger").textContent = state.sending ? "Requesting…" : "Trigger Refresh";
+          byId("historyError").textContent = state.error;
+          byId("historyNotice").textContent = [
+            state.notice, state.checking && "History updates automatically.",
+            state.requestId && "Request ID " + state.requestId,
+          ].filter(Boolean).join("\\n");
+          byId("empty").hidden = !!count || !!state.error || state.loading;
+          byId("grid").hidden = !count || !!state.error;
+          const body = byId("entries");
+          body.replaceChildren();
+          for (const item of state.entries) {
+            const row = body.insertRow();
+            if (item.selected) row.className = "selected";
+            const badge = document.createElement("span");
+            badge.className = "pill " + (item.status === "Completed" ? "pill-ok" : item.status === "Failed" ? "pill-err" : "pill-warn");
+            badge.textContent = item.status;
+            row.insertCell().append(badge);
+            row.insertCell().textContent = item.kind;
+            const ts = document.createElement("code");
+            ts.className = "ts-cell";
+            ts.dataset.utc = item.start;
+            row.insertCell().append(ts);
+            row.insertCell().textContent = item.duration == null ? "—" : item.duration + "s";
+            row.insertCell().textContent = item.details;
+          }
+          renderTs();
+        }
+        byId("reload").onclick = () => vscode.postMessage({ type: "loadHistory" });
+        byId("trigger").onclick = () => vscode.postMessage({ type: "requestRefresh" });
         window.addEventListener("message", (ev) => {
-          if (ev.data && ev.data.type === "syncTimeMode" && (ev.data.mode === "local" || ev.data.mode === "utc")) {
+          if (ev.data?.type === "history") renderHistory(ev.data.state);
+          if (ev.data?.type === "syncTimeMode" && (ev.data.mode === "local" || ev.data.mode === "utc")) {
             mode = ev.data.mode;
             renderTs();
           }
         });
         renderTs();
+        vscode.postMessage({ type: "loadHistory" });
       })();
     </script>
   </body></html>`;
-  registerTimeModePanel(panel);
-  panel.webview.onDidReceiveMessage((msg) => {
-    if (msg && msg.type === "setTimeMode" && (msg.mode === "local" || msg.mode === "utc")) {
-      onTimeModeChange?.(msg.mode);
-      broadcastTimeMode(msg.mode, panel);
-    }
-  });
 }
 
 const E2E_STAGES = [

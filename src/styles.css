@@ -484,6 +484,19 @@ html, body, #root {
   border-radius: 3px;
   font-weight: 700;
 }
+.refresh-status {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--accent-sql) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-sql) 38%, var(--border));
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.refresh-status code { font: 11px/1.5 var(--font-mono); color: var(--text-secondary); }
 .dax-select-text {
   user-select: text;
   -webkit-user-select: text;

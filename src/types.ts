@@ -458,17 +458,7 @@ export interface MeasureLineageGraph {
   mermaid: string;
 }
 
-export interface RefreshHistoryEntry {
-  request_id: string;
-  id: string;
-  refresh_type: string;
-  status: string;
-  start_time: string;
-  end_time: string;
-  duration_secs: number | null;
-  error_message: string;
-  service_exception_json: string;
-}
+export type { RefreshHistoryEntry } from "../vscode-extension/src/refreshHistory";
 
 export interface AuditHtmlReportInput {
   title: string;

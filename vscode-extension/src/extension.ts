@@ -32,7 +32,6 @@ import {
   ModelDriftSnapshot,
   ObjectItem,
   QueryResultPayload,
-  RefreshHistoryEntry,
   resolveStreamlineBinary,
   SavedSnippet,
   StreamlineRpcClient,
@@ -2181,32 +2180,17 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showWarningMessage("Select a Power BI / Fabric Semantic Model connection first.");
         return;
       }
-      await vscode.window.withProgress(
-        {
-          location: vscode.ProgressLocation.Notification,
-          title: `Loading Refresh History for ${db || conn.database || conn.name}...`,
-        },
-        async () => {
-          try {
-            const items = await rpc.call<RefreshHistoryEntry[]>("dax_refresh_history", {
-              profile: conn,
-              database: db || conn!.database,
-              top: 20,
-            });
-            openRefreshHistoryPanel(
-              db || conn!.database || conn!.name,
-              items,
-              context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
-              (mode) => {
-                void context.globalState.update("streamline.timeDisplayMode", mode);
-              }
-            );
-          } catch (err) {
-            vscode.window.showErrorMessage(
-              `Refresh History failed: ${err instanceof Error ? err.message : String(err)}`
-            );
-          }
-        }
+      const model = db || conn.database;
+      if (!model) {
+        vscode.window.showWarningMessage("Select a semantic model in Object Explorer first.");
+        return;
+      }
+      openRefreshHistoryPanel(
+        rpc,
+        conn,
+        model,
+        context.globalState.get<"local" | "utc">("streamline.timeDisplayMode", "local"),
+        (mode) => { void context.globalState.update("streamline.timeDisplayMode", mode); }
       );
     }),
 

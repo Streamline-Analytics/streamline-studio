@@ -36,6 +36,12 @@ Choose **All** for the full visible SQL catalog or select a smaller sample. Swim
 
 Search and focus operate on the loaded graph. A missing consumer means the trace found no evidence in the selected sources. Runtime parameters, other workspaces and access restrictions can affect what is visible.
 
+### Check or request a model refresh
+
+Right-click a semantic model under Fabric or Power BI and open **Refresh History**. **Reload** only reads the latest runs. To request a standard on-demand refresh, select **Trigger Refresh**, check the model and connection, and confirm. Power BI capacity and permissions apply.
+
+Keep the panel open to follow the request. Studio checks history for the matching ID and highlights that row. If Power BI accepts the request but no matching run appears, check the Power BI service before submitting another request. Closing the panel stops the checks and leaves any server-side refresh running.
+
 ### Unattended checks with Azure CLI
 
 With an existing matching Azure CLI session, use a saved connection by name or ID.

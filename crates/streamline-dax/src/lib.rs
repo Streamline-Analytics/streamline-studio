@@ -527,8 +527,7 @@ impl DaxEngine {
         formatter::format_dax(input)
     }
 
-    /// Write-gated Semantic Model or table refresh (TMSL over XMLA on Fabric/Premium,
-    /// or Power BI REST `/refreshes` on Pro workspaces).
+    /// Backward-compatible text result for CLI and library callers.
     pub async fn refresh_model(
         endpoint: &str,
         model: &str,
@@ -537,32 +536,51 @@ impl DaxEngine {
         refresh_type: &str,
         tables: &[String],
     ) -> Result<String, String> {
-        let ctx = resolve_pbi_context(token, endpoint, None, model, dataset_id).await;
-        let try_xmla = endpoint.trim().to_ascii_lowercase().starts_with("asazure://")
-            || ctx
-                .as_ref()
-                .map(|c| c.is_on_dedicated_capacity)
-                .unwrap_or(false);
+        Self::submit_refresh(endpoint, None, model, dataset_id, token, refresh_type, tables)
+            .await
+            .map(|receipt| receipt.message)
+    }
 
-        if try_xmla {
-            let catalog = ctx
-                .as_ref()
-                .and_then(|c| c.model_name.as_deref())
-                .unwrap_or(model);
-            if let Ok(mut client) = xmla_http::XmlaHttpClient::connect(endpoint, catalog, token).await
-            {
-                let res = client.refresh_tmsl(catalog, refresh_type, tables).await;
-                client.end_session().await;
-                if res.is_ok() {
-                    return res;
+    /// Submit one confirmed write. The ordinary Power BI action always uses
+    /// the same workspace and dataset as history, independent of capacity.
+    pub async fn submit_refresh(
+        endpoint: &str,
+        workspace_id: Option<&str>,
+        model: &str,
+        dataset_id: Option<&str>,
+        token: &str,
+        refresh_type: &str,
+        tables: &[String],
+    ) -> Result<models::RefreshReceipt, String> {
+        let standard = refresh_type.trim().eq_ignore_ascii_case("standard");
+        let aas = endpoint.trim().to_ascii_lowercase().starts_with("asazure://");
+        if standard {
+            if aas || !tables.is_empty() {
+                return Err("Standard refresh requires a whole Power BI semantic model. Use a processing type for Azure Analysis Services or specific tables.".into());
+            }
+        } else {
+            safety::normalize_refresh_type(refresh_type)?;
+        }
+        if aas {
+            let mut client = xmla_http::XmlaHttpClient::connect(endpoint, model, token).await?;
+            let result = client.refresh_tmsl(model, refresh_type, tables).await;
+            client.end_session().await;
+            return result.map(|message| models::RefreshReceipt { request_id: None, message });
+        }
+
+        let (wid, did) = refresh_target(token, endpoint, workspace_id, model, dataset_id).await?;
+        if !standard {
+            // Explicit TMSL processing retains XMLA support. Fall back to
+            // REST only during discovery, never after attempting a write.
+            if let Some(catalog) = xmla_refresh_catalog(token, &wid, &did).await {
+                if let Ok(mut client) = xmla_http::XmlaHttpClient::connect(&wid, &catalog, token).await {
+                    let result = client.refresh_tmsl(&catalog, refresh_type, tables).await;
+                    client.end_session().await;
+                    return result.map(|message| models::RefreshReceipt { request_id: None, message });
                 }
             }
         }
-        let ws = rest_fallback::resolve_workspace(token, endpoint).await?;
-        let models = rest_fallback::list_semantic_models(token, &ws.id, &ws.name).await?;
-        let target_key = dataset_id.unwrap_or(model);
-        let ds = rest_fallback::resolve_model_from_list(&models, target_key)?;
-        rest_fallback::refresh_dataset_rest(token, &ws.id, &ds.id, refresh_type, tables).await
+        rest_fallback::submit_dataset_refresh(token, &wid, &did, refresh_type, tables).await
     }
 
     /// Import an existing `.vpax` ZIP archive (Streamline Studio, DAX Studio, or Bravo)
@@ -643,7 +661,7 @@ impl DaxEngine {
         token: &str,
         top: usize,
     ) -> Result<Vec<crate::models::RefreshHistoryEntry>, String> {
-        let (wid, did) = refresh_history_target(token, endpoint, workspace_id, model, dataset_id).await?;
+        let (wid, did) = refresh_target(token, endpoint, workspace_id, model, dataset_id).await?;
         rest_fallback::get_refresh_history(token, &wid, &did, top).await
     }
 
@@ -1037,9 +1055,22 @@ fn rest_model_ids(
     ))
 }
 
-/// History needs only the two REST IDs. Avoid extra discovery permissions
-/// for pinned targets and preserve real discovery errors on name-based ones.
-async fn refresh_history_target(
+/// The XMLA handshake takes a display name. Use the ID-addressed REST API
+/// when a model cannot be identified unambiguously by that name.
+async fn xmla_refresh_catalog(token: &str, wid: &str, did: &str) -> Option<String> {
+    let ws = rest_fallback::resolve_workspace(token, wid).await.ok()?;
+    if !ws.is_on_dedicated_capacity {
+        return None;
+    }
+    rest_fallback::list_semantic_models(token, wid, &ws.name).await.ok()?
+        .into_iter()
+        .find(|m| m.id.eq_ignore_ascii_case(did) && !m.duplicate_name)
+        .map(|m| m.name)
+}
+
+/// Use one target resolver for history and refresh submissions. A pinned
+/// model never falls back to another model with the same display name.
+async fn refresh_target(
     token: &str,
     endpoint: &str,
     workspace_id: Option<&str>,
@@ -1134,10 +1165,10 @@ mod tests {
             ("Unrelated name", Some(ws.as_str())),
             (ws.as_str(), None),
         ] {
-            let ids = refresh_history_target("", endpoint, workspace, "Sales", Some(&ds)).await;
+            let ids = refresh_target("", endpoint, workspace, "Sales", Some(&ds)).await;
             assert_eq!(ids.unwrap(), (ws.clone(), ds.clone()));
         }
-        let bad = refresh_history_target("", &ws, None, "Sales", Some("bad-id")).await;
+        let bad = refresh_target("", &ws, None, "Sales", Some("bad-id")).await;
         assert!(bad.unwrap_err().contains("Invalid Dataset GUID"));
     }
 

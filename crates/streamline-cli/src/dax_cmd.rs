@@ -168,6 +168,7 @@ pub enum DaxCommands {
         workspace: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Use standard for a Power BI on-demand model refresh. Automatic processes non-ready partitions only.
         #[arg(long, default_value = "automatic")]
         refresh_type: String,
         /// Optional table name(s) to refresh instead of full model
@@ -511,6 +512,9 @@ fn build_ephemeral_profile(
         }
         if let Some(m) = model_opt {
             if !m.trim().is_empty() {
+                if !p.database.trim().eq_ignore_ascii_case(m.trim()) && !p.catalog.trim().eq_ignore_ascii_case(m.trim()) {
+                    p.catalog.clear();
+                }
                 p.database = m.trim().to_string();
             }
         }
@@ -2212,7 +2216,7 @@ pub fn dax_mcp_tools_schema(allow_write: bool) -> Vec<Value> {
                     "connection": { "type": "string" },
                     "workspace": { "type": "string" },
                     "model": { "type": "string" },
-                    "refresh_type": { "type": "string", "default": "automatic" },
+                    "refresh_type": { "type": "string", "default": "automatic", "description": "Use standard for a regular Power BI on-demand refresh of the whole model. Automatic may skip ready partitions." },
                     "tables": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["model"]
@@ -3027,7 +3031,12 @@ pub async fn try_handle_dax_rpc(
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            Ok(Value::String(powerbi::refresh_model(&p, db, rtype, &tables).await?))
+            let receipt = powerbi::submit_refresh(&p, db, rtype, &tables).await?;
+            if params.get("returnReceipt").and_then(Value::as_bool) == Some(true) {
+                serde_json::to_value(receipt).map_err(|e| e.to_string())
+            } else {
+                Ok(Value::String(receipt.message))
+            }
         }
         .await),
         "dax_diff_vpax" => Some(async {

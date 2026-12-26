@@ -914,19 +914,52 @@ pub async fn refresh_model(
     refresh_type: &str,
     tables: &[String],
 ) -> Result<String, String> {
+    submit_refresh(profile, database, refresh_type, tables)
+        .await
+        .map(|receipt| receipt.message)
+}
+
+fn refresh_selection<'a>(
+    profile: &'a ConnectionProfile,
+    database: Option<&'a str>,
+) -> Result<(&'a str, Option<&'a str>, Option<&'a str>), String> {
+    let model = database.map(str::trim).filter(|s| !s.is_empty())
+        .unwrap_or(profile.database.trim());
+    let workspace = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
+    let mut dataset = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
+    if let Some(id) = dataset {
+        if !model.eq_ignore_ascii_case(profile.database.trim()) && !model.eq_ignore_ascii_case(id) {
+            if profile.id.contains(":model:") {
+                return Err("The selected Fabric model has changed. Reopen it in Object Explorer.".into());
+            }
+            // The RPC server hydrates the original saved connection, which
+            // may have a pinned ID for a different default model.
+            dataset = None;
+        }
+    }
+    if model.is_empty() && dataset.is_none() {
+        return Err("Select a semantic model to view or request a refresh.".into());
+    }
+    Ok((model, workspace, dataset))
+}
+
+pub async fn submit_refresh(
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+    refresh_type: &str,
+    tables: &[String],
+) -> Result<streamline_dax::models::RefreshReceipt, String> {
+    if profile.engine != crate::models::EngineKind::PowerBi || is_local_desktop(profile) {
+        return Err("Select a cloud semantic model to request a refresh.".into());
+    }
+    if crate::headless_azure::enabled() {
+        return Err("Headless Azure is read-only and cannot request a refresh.".into());
+    }
+    let (model, ws_id, ds_id) = refresh_selection(profile, database)?;
     let tok = resolve_token(profile)
         .await?
         .ok_or_else(|| "Power BI token required for model refresh.".to_string())?;
-    let model = database
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(profile.database.trim());
-    let ds_id = if !profile.catalog.trim().is_empty() {
-        Some(profile.catalog.trim())
-    } else {
-        None
-    };
-    DaxEngine::refresh_model(profile.host.trim(), model, ds_id, &tok, refresh_type, tables).await
+    DaxEngine::submit_refresh(profile.host.trim(), ws_id, model, ds_id, &tok, refresh_type, tables).await
 }
 
 pub fn format_dax(input: &str) -> String {
@@ -1454,15 +1487,10 @@ pub async fn get_refresh_history(
     if is_local_desktop(profile) {
         return Err("Refresh history is only available for Power BI / Microsoft Fabric cloud Semantic Models.".to_string());
     }
+    let (model, ws_id, ds_id) = refresh_selection(profile, database)?;
     let tok = resolve_token(profile)
         .await?
         .ok_or_else(|| "Power BI token required for refresh history.".to_string())?;
-    let model = database
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(profile.database.trim());
-    let ws_id = Some(profile.warehouse.trim()).filter(|s| !s.is_empty());
-    let ds_id = Some(profile.catalog.trim()).filter(|s| !s.is_empty());
     DaxEngine::get_refresh_history(profile.host.trim(), ws_id, model, ds_id, &tok, top).await
 }
 
@@ -3067,6 +3095,22 @@ async fn discover_live_service_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_history_and_write_target_the_same_selected_model() {
+        let mut profile = ConnectionProfile {
+            engine: crate::models::EngineKind::PowerBi,
+            warehouse: "workspace".to_string(),
+            database: "Sales".to_string(),
+            catalog: "sales-id".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(refresh_selection(&profile, None).unwrap(), ("Sales", Some("workspace"), Some("sales-id")));
+        assert_eq!(refresh_selection(&profile, Some("Orders")).unwrap(), ("Orders", Some("workspace"), None));
+        profile.id = "demo:model:workspace:sales-id".into();
+        assert!(refresh_selection(&profile, Some("Orders")).is_err());
+        assert_eq!(refresh_selection(&profile, Some("Sales")).unwrap().2, Some("sales-id"));
+    }
 
     fn make_sql_profile(id: &str, name: &str, host: &str, port: u16, db: &str, group: &str) -> ConnectionProfile {
         serde_json::from_value(serde_json::json!({

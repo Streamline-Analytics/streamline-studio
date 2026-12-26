@@ -470,7 +470,7 @@ pub async fn execute_dax_rest(
     })
 }
 
-/// Trigger a Semantic Model refresh via Power BI REST API (write-gated).
+/// Existing text interface used by external clients.
 pub async fn refresh_dataset_rest(
     token: &str,
     workspace_id: &str,
@@ -478,18 +478,23 @@ pub async fn refresh_dataset_rest(
     refresh_type: &str,
     tables: &[String],
 ) -> Result<String, String> {
-    let wid = validate_guid(workspace_id, "Workspace")?;
-    let did = validate_guid(dataset_id, "Dataset")?;
-    let canonical_type = normalize_refresh_type(refresh_type)?;
-    let url = format!(
-        "{}/groups/{}/datasets/{}/refreshes",
-        PBI_API_BASE, wid, did
-    );
-    validate_microsoft_https_url(&url)?;
-    let client = build_http_client()?;
+    submit_dataset_refresh(token, workspace_id, dataset_id, refresh_type, tables)
+        .await
+        .map(|receipt| receipt.message)
+}
 
+fn refresh_payload(refresh_type: &str, tables: &[String]) -> Result<Value, String> {
+    if refresh_type.trim().eq_ignore_ascii_case("standard") {
+        if !tables.is_empty() {
+            return Err("Standard refresh applies to the whole model. Choose an enhanced refresh type to target tables.".into());
+        }
+        // Power BI's regular on-demand refresh. Any field besides notifyOption
+        // switches to enhanced processing. In particular, TMSL 'automatic'
+        // may skip every partition that is already in the Ready state.
+        return Ok(json!({ "notifyOption": "NoNotification" }));
+    }
     let mut body = json!({
-        "type": canonical_type,
+        "type": normalize_refresh_type(refresh_type)?,
         "commitMode": "transactional"
     });
     if !tables.is_empty() {
@@ -500,41 +505,81 @@ pub async fn refresh_dataset_rest(
         }
         body["objects"] = Value::Array(objs);
     }
+    Ok(body)
+}
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Power BI refresh request failed: {}", e))?;
+fn refresh_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    // Location identifies the operation. Read only the GUID from the path.
+    // Never follow the returned URL, or expose its query string.
+    let header = |key: &str| headers.get(key).and_then(|v| v.to_str().ok());
+    let location = header("location")
+        .and_then(|v| v.split(['?', '#']).next())
+        .and_then(|v| v.trim_end_matches('/').rsplit_once('/'))
+        .filter(|(parent, _)| parent.to_ascii_lowercase().ends_with("/refreshes"))
+        .map(|(_, id)| id);
+    [location, header("x-ms-request-id"), header("requestid")]
+        .into_iter()
+        .flatten()
+        .find_map(|id| validate_guid(id, "Request").ok())
+}
 
+pub(crate) async fn submit_dataset_refresh(
+    token: &str,
+    workspace_id: &str,
+    dataset_id: &str,
+    refresh_type: &str,
+    tables: &[String],
+) -> Result<crate::models::RefreshReceipt, String> {
+    let wid = validate_guid(workspace_id, "Workspace")?;
+    let did = validate_guid(dataset_id, "Dataset")?;
+    let url = format!("{PBI_API_BASE}/groups/{wid}/datasets/{did}/refreshes");
+    validate_microsoft_https_url(&url)?;
+    let body = refresh_payload(refresh_type, tables)?;
+    let client = refresh_client()?;
+    send_refresh(client.post(url).bearer_auth(token).json(&body)).await
+}
+
+fn refresh_client() -> Result<reqwest::Client, String> {
+    // A refresh is a write. Do not replay it, or turn a redirect to a GET
+    // into a successful submission.
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
+async fn send_refresh(request: reqwest::RequestBuilder) -> Result<crate::models::RefreshReceipt, String> {
+    let resp = request.send().await.map_err(|e| {
+        format!("Could not confirm the refresh request. Check refresh history before retrying. {}", e.without_url())
+    })?;
     let status = resp.status();
-    let request_id = resp
-        .headers()
-        .get("x-ms-request-id")
-        .or_else(|| resp.headers().get("requestid"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    if status.is_success() {
-        Ok(format!(
-            "Refresh accepted (HTTP {}){}.",
-            status.as_u16(),
-            if request_id.is_empty() {
-                String::new()
-            } else {
-                format!(" — request_id: {}", request_id)
-            }
-        ))
-    } else {
-        let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES)
-            .await
-            .unwrap_or_default();
-        let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-        Err(extract_pbi_error(&val, status.as_u16()))
+    if status == reqwest::StatusCode::ACCEPTED {
+        let request_id = refresh_request_id(resp.headers());
+        let reference = request_id.as_deref().map(|id| format!(" Request ID {id}.")).unwrap_or_default();
+        return Ok(crate::models::RefreshReceipt {
+            request_id,
+            message: format!("Power BI accepted the refresh request (HTTP 202).{reference} Check refresh history for its status."),
+        });
     }
+    let code = status.as_u16();
+    let reason = match code {
+        401 => "Sign in again with the account that opened the workspace.",
+        403 => "Check that the account can refresh this model and the app has Dataset.ReadWrite.All access.",
+        404 => "Reload the workspace and check the selected tenant and model.",
+        409 => "A refresh may already be running. Check refresh history.",
+        429 => "Power BI is throttling requests or the refresh limit has been reached. Check the schedule before retrying.",
+        400..=499 => {
+            let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                return Err(extract_pbi_error(&val, code));
+            }
+            "Check for a running refresh and verify that the model supports on-demand refresh."
+        }
+        _ => return Err(format!("Power BI did not confirm a refresh request (HTTP {code}). Check refresh history before retrying.")),
+    };
+    Err(format!("Power BI declined the refresh request (HTTP {code}). {reason}"))
 }
 
 /// Fetch Semantic Model refresh history (`GET /groups/{wid}/datasets/{did}/refreshes?$top=N`).
@@ -1111,6 +1156,66 @@ pub fn decode_fabric_definition_parts(val: &Value) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_refresh_uses_only_notify_option_and_cannot_expand_a_table_request() {
+        assert_eq!(refresh_payload("standard", &[]).unwrap(), json!({"notifyOption":"NoNotification"}));
+        let tables = vec!["Orders".to_owned()];
+        assert!(refresh_payload("standard", &tables).is_err());
+        assert!(refresh_payload("other", &[]).is_err());
+        assert_eq!(refresh_payload("automatic", &[]).unwrap(),
+            json!({"type":"automatic", "commitMode":"transactional"}));
+        assert_eq!(refresh_payload("dataonly", &tables).unwrap(),
+            json!({"type":"dataOnly", "commitMode":"transactional", "objects":[{"table":"Orders"}]}));
+    }
+
+    #[test]
+    fn refresh_tracks_only_an_operation_guid_and_never_the_raw_location() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let correlation = uuid::Uuid::new_v4().to_string();
+        headers.insert("x-ms-request-id", correlation.parse().unwrap());
+        headers.insert("location", format!("/groups/example/datasets/demo/refreshes/{operation}?q=test").parse().unwrap());
+        assert_eq!(refresh_request_id(&headers), Some(operation));
+        headers.insert("location", "/abc/def".parse().unwrap());
+        assert_eq!(refresh_request_id(&headers), Some(correlation));
+        headers.insert("x-ms-request-id", "unexpected".parse().unwrap());
+        assert_eq!(refresh_request_id(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn only_202_confirms_submission_and_a_redirect_cannot_replay_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["202 Accepted", "200 OK", "307 Temporary Redirect", "403 Forbidden"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap();
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let reply = format!("HTTP/1.1 {status}\r\nLocation: http://{host}/refreshes/{request_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let server = tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"}") {
+                    assert!(buf.len() < 8192);
+                    assert!(conn.read_buf(&mut buf).await.unwrap() > 0);
+                }
+                let request = String::from_utf8(buf).unwrap();
+                assert!(request.starts_with("POST /refreshes HTTP/1.1"));
+                assert!(request.ends_with(r#"{"notifyOption":"NoNotification"}"#));
+                conn.write_all(reply.as_bytes()).await.unwrap();
+                drop(conn);
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept()).await.is_err());
+            });
+            let payload = refresh_payload("standard", &[]).unwrap();
+            let request = refresh_client().unwrap().post(format!("http://{host}/refreshes")).json(&payload);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), send_refresh(request)).await.unwrap();
+            server.await.unwrap();
+            if status.starts_with("202") {
+                assert_eq!(result.unwrap().request_id, Some(request_id));
+            } else {
+                assert!(result.unwrap_err().contains(&status[..3]));
+            }
+        }
+    }
 
     #[test]
     fn direct_workspace_response_cannot_redirect_to_a_different_workspace() {

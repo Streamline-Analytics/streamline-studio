@@ -2950,7 +2950,6 @@ export const App: React.FC = () => {
         <DaxRefreshHistoryModal
           profile={modelAction.profile}
           database={modelAction.database}
-          onToast={showToast}
           onClose={() => setModelAction(null)}
         />
       )}

@@ -3,6 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, CheckCircle2, Clock, Globe, History, Play, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, RefreshHistoryEntry } from "../types";
 import {
+  initialHistory, isRefreshing, refreshKey, RefreshSession, type RefreshReceipt,
+} from "../../vscode-extension/src/refreshHistory";
+import {
   formatTimestamp,
   getLocalTimeZoneShort,
   getStoredTimeDisplayMode,
@@ -14,7 +17,6 @@ interface Props {
   profile: ConnectionProfile;
   database: string;
   onClose: () => void;
-  onToast: (msg: string) => void;
 }
 
 function fmtDuration(secs: number | null): string {
@@ -29,14 +31,12 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
   profile,
   database,
   onClose,
-  onToast,
 }) => {
-  const [entries, setEntries] = useState<RefreshHistoryEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
+  const [history, setHistory] = useState(initialHistory);
+  const session = useRef<RefreshSession | null>(null);
+  const { entries, loading, sending, error, notice, requestId, checking, canTrigger } = history;
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmTrigger, setConfirmTrigger] = useState(false);
-  const [triggering, setTriggering] = useState(false);
   const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
   const localTzShort = getLocalTimeZoneShort();
   const toggleTimeMode = () => {
@@ -44,15 +44,26 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
     setTimeMode(next);
     setStoredTimeDisplayMode(next);
   };
-  const mountedRef = useRef(true);
-  const reqSeqRef = useRef(0);
-
   useEffect(() => {
-    mountedRef.current = true;
+    const model = database || profile.database;
+    const target = { profile, database: model };
+    const monitor = new RefreshSession(
+      refreshKey(profile, model),
+      () => invoke<RefreshHistoryEntry[]>("dax_refresh_history", { ...target, top: 20 }),
+      () => invoke<RefreshReceipt>("dax_refresh", {
+        ...target, refreshType: "standard", tables: [], confirmWrite: true,
+      }),
+      setHistory,
+    );
+    session.current = monitor;
+    setConfirmTrigger(false);
+    setExpandedId(null);
+    void monitor.reload();
     return () => {
-      mountedRef.current = false;
+      monitor.dispose();
+      session.current = null;
     };
-  }, []);
+  }, [profile, database]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -70,53 +81,17 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, confirmTrigger]);
 
-  const loadHistory = async () => {
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    setError(null);
-    setEntries([]);
-    setExpandedIdx(null);
+  const reload = () => {
     setConfirmTrigger(false);
-    try {
-      const list = await invoke<RefreshHistoryEntry[]>("dax_refresh_history", {
-        profile,
-        database: database || profile.database,
-        top: 20,
-      });
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setEntries(list);
-    } catch (e) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setError(String(e));
-    } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
-    }
+    setExpandedId(null);
+    void session.current?.reload();
   };
 
-  useEffect(() => {
-    void loadHistory();
-  }, [profile.id, profile.tenant_id, profile.username, profile.warehouse, profile.catalog, profile.database, database]);
-
-  const triggerRefresh = async () => {
-    setTriggering(true);
-    try {
-      const msg = await invoke<string>("dax_refresh", {
-        profile,
-        database: database || profile.database,
-        refreshType: "automatic",
-        tables: [],
-        confirmWrite: true,
-      });
-      if (!mountedRef.current) return;
-      onToast(msg);
-      setConfirmTrigger(false);
-      await loadHistory();
-    } catch (e) {
-      if (!mountedRef.current) return;
-      onToast(`Refresh failed: ${String(e)}`);
-    } finally {
-      if (mountedRef.current) setTriggering(false);
-    }
+  const confirmRefresh = () => {
+    if (!confirmTrigger || !canTrigger) return;
+    setConfirmTrigger(false);
+    setExpandedId(null);
+    void session.current?.confirm();
   };
 
   const statusColor = (status: string) => {
@@ -159,15 +134,16 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
             >
               <Globe size={12} /> {timeMode === "local" ? `Local (${localTzShort})` : "UTC"}
             </button>
-            <button className="btn" onClick={() => void loadHistory()} disabled={loading || triggering}>
+            <button className="btn" onClick={reload} disabled={loading || sending} title="Check history without requesting a refresh">
               <RefreshCw size={12} className={loading ? "spin" : ""} /> Reload
             </button>
             <button
               className="btn btn-primary"
-              disabled={triggering || loading || Boolean(error) || confirmTrigger}
+              disabled={!canTrigger || confirmTrigger}
+              title={canTrigger ? "Request a standard Power BI refresh" : "Check the current refresh status before submitting another request"}
               onClick={() => setConfirmTrigger(true)}
             >
-              <Play size={12} /> Trigger Refresh
+              <Play size={12} /> {sending ? "Requesting…" : "Trigger Refresh"}
             </button>
             <button className="btn btn-ghost" onClick={onClose} style={{ padding: "0 6px" }} aria-label="Close">
               <X size={15} />
@@ -175,7 +151,13 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="modal-body" aria-busy={loading} style={{ minHeight: 0, overflow: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="modal-body" aria-busy={loading || sending} style={{ minHeight: 0, overflow: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
+          {notice && (
+            <div role="status" className="refresh-status">
+              <span>{notice} {checking && "History updates automatically."}</span>
+              {requestId && <code>Request ID {requestId}</code>}
+            </div>
+          )}
           {confirmTrigger && (
             <div
               style={{
@@ -190,16 +172,16 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                 fontSize: 12.5,
               }}
             >
-              <span>
-                Trigger an <strong>automatic</strong> dataset refresh on{" "}
-                <strong>{database || profile.database}</strong>? This consumes capacity resources.
+              <span style={{ overflowWrap: "anywhere" }}>
+                Request an on-demand refresh of <strong>{database || profile.database}</strong> on{" "}
+                <strong>{profile.name}</strong>? This uses Power BI capacity.
               </span>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button className="btn" onClick={() => setConfirmTrigger(false)} disabled={triggering}>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <button className="btn" onClick={() => setConfirmTrigger(false)}>
                   Cancel
                 </button>
-                <button className="btn btn-primary" onClick={() => void triggerRefresh()} disabled={triggering}>
-                  {triggering ? "Starting..." : "Confirm Refresh"}
+                <button className="btn btn-primary" onClick={confirmRefresh} disabled={!canTrigger}>
+                  Confirm Refresh
                 </button>
               </div>
             </div>
@@ -213,7 +195,7 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
             <div role="alert" style={{ padding: "12px 14px", borderRadius: 8, background: "color-mix(in srgb, var(--accent-red) 8%, transparent)", border: "1px solid var(--accent-red)", color: "var(--text-primary)", fontSize: 12.5, lineHeight: 1.55, overflowWrap: "anywhere" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
                 <AlertCircle size={15} color="var(--accent-red)" />
-                <strong>Refresh history unavailable</strong>
+                <strong>{history.submissionError ? "Refresh request unconfirmed" : "Refresh history unavailable"}</strong>
               </div>
               {error}
             </div>
@@ -239,15 +221,18 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                   {entries.map((item, idx) => {
                     const color = statusColor(item.status);
                     const hasDetail = Boolean(item.service_exception_json);
-                    const expanded = expandedIdx === idx;
+                    const rowId = item.request_id || item.id || item.start_time || String(idx);
+                    const expanded = expandedId === rowId;
+                    const selected = requestId && item.request_id.toLowerCase() === requestId.toLowerCase();
                     return (
                       <React.Fragment key={`${item.request_id}-${idx}`}>
                         <tr
                           style={{
                             borderBottom: "1px solid var(--grid-border)",
+                            background: selected ? "color-mix(in srgb, var(--accent-sql) 9%, transparent)" : undefined,
                             cursor: hasDetail ? "pointer" : "default",
                           }}
-                          onClick={() => hasDetail && setExpandedIdx(expanded ? null : idx)}
+                          onClick={() => hasDetail && setExpandedId(expanded ? null : rowId)}
                         >
                           <td style={{ padding: "8px 10px", whiteSpace: "nowrap", wordBreak: "normal" }}>
                             <span
@@ -272,7 +257,7 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                               ) : (
                                 <Clock size={11} />
                               )}
-                              {item.status === "Unknown" ? "In Progress" : item.status}
+                              {isRefreshing(item) ? "In Progress" : item.status}
                             </span>
                           </td>
                           <td style={{ padding: "8px 10px", color: "var(--text-secondary)", whiteSpace: "nowrap", wordBreak: "normal" }}>

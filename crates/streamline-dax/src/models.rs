@@ -793,6 +793,14 @@ pub struct MeasureLineageGraph {
 
 // ---------------- v0.8.0: Semantic Model Refresh History ----------------
 
+/// A submission receipt is separate from a history entry. HTTP 202 says
+/// nothing about whether Power BI has started or completed the refresh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshReceipt {
+    pub request_id: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshHistoryEntry {
     pub request_id: String,
