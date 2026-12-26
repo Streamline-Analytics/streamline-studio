@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analysisTab, emptyWorkspace, workspaceReducer } from "../src/utils/workspaceTabs.ts";
+import { analysisTab, createTab, queryTargetPatch, emptyWorkspace, workspaceReducer } from "../src/utils/workspaceTabs.ts";
 import { shortcut } from "../src/utils/shortcuts.ts";
 
 const open = (state, tab) => workspaceReducer(state, { type: "open", tab });
@@ -47,4 +47,47 @@ test("late query results cannot overwrite an analysis or resurrect closed tabs",
 test("keyboard hints follow native Windows, Linux and macOS conventions", () => {
   assert.equal(shortcut("⌘⇧P, ⇧⌘S, ⇧⌥F, ⌘↵", false), "Ctrl+Shift+P, Ctrl+Shift+S, Shift+Alt+F, Ctrl+Enter");
   assert.equal(shortcut("⌘⇧P, ⇧⌘S, ⇧⌥F, ⌘↵", true), "⌘⇧P, ⇧⌘S, ⇧⌥F, ⌘↵");
+});
+
+test("starter queries match the engine and run on a fresh SQLite connection", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sqlite = createTab({ engine: "sqlite", id: "local" });
+    assert.match(db.prepare(sqlite.sql).get().sqlite_version, /^3[.]/);
+    assert.match(createTab({ engine: "power_bi" }).sql, /EVALUATE/);
+    assert.match(createTab({ engine: "athena" }).sql, /CURRENT_DATE/);
+    for (const engine of ["fabric", "sql_server"]) {
+      assert.match(createTab({ engine }).sql, /SELECT TOP/);
+    }
+    for (const engine of ["snowflake", "databricks", "postgres", "bigquery", "duckdb", "mysql", "clickhouse", "trino"]) {
+      assert.equal(createTab({ engine }).sql, "SELECT 1 AS ok;");
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("only untouched starters follow the explorer and change SQL or DAX examples", () => {
+  const local = { id: "local", engine: "sqlite", database: "main" };
+  const model = { id: "model", engine: "power_bi", database: "Sales" };
+  const fresh = createTab(local);
+  const dax = { ...fresh, ...queryTargetPatch(fresh, model, "Sales", "explorer") };
+  assert.match(dax.title, /[.]dax$/);
+  assert.match(dax.sql, /EVALUATE/);
+  assert.equal(dax.connectionId, model.id);
+  assert.equal(queryTargetPatch(dax, local, "main").sql, fresh.sql);
+
+  const empty = createTab(local, "Empty.sql", "");
+  assert.equal(empty.sql, "");
+  for (const tab of [empty, { ...fresh, filePath: "Saved.sql" }, { ...fresh, dirty: true },
+    { ...fresh, result: {} }, { ...fresh, error: "Failed" }, createTab(local, "Report.sql", "SELECT 42")]) {
+    assert.deepEqual(queryTargetPatch(tab, model, "Sales", "explorer"), {});
+  }
+  const explicit = queryTargetPatch({ ...empty, result: {} }, model, "Sales");
+  assert.equal(explicit.connectionId, model.id);
+  assert.equal(explicit.result, null);
+  assert.equal("sql" in explicit, false);
+  assert.deepEqual(queryTargetPatch({ ...fresh, running: true }, model, "Sales"), {});
+  assert.deepEqual(queryTargetPatch(createTab(local, "Copy.json", "{}"), model, "Sales"), {});
 });

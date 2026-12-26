@@ -676,6 +676,7 @@ export interface ImportPreview {
 
 export interface QueryTab {
   id: string;
+  starter?: boolean;
   title: string;
   definitionPreview?: "py" | "json";
   filePath?: string | null;

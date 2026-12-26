@@ -64,7 +64,7 @@ import {
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { WorkspaceTabs } from "./components/WorkspaceTabs";
 import { ToolMenu, type Tool } from "./components/ToolMenu";
-import { analysisTab, emptyWorkspace, isAnalysis, workspaceReducer, type AnalysisTarget, type WorkspaceTab } from "./utils/workspaceTabs";
+import { analysisTab, createTab, queryTargetPatch, emptyWorkspace, isAnalysis, workspaceReducer, type AnalysisTarget, type WorkspaceTab } from "./utils/workspaceTabs";
 import { modelForDatabase, type FabricModels } from "../vscode-extension/src/fabricModels";
 import { ObjectExplorer } from "./components/ObjectExplorer";
 import { PlanView, summarizePlanForAi } from "./components/PlanView";
@@ -93,31 +93,7 @@ const MeasureAuthoringModal = lazy(() => import("./components/MeasureAuthoringMo
 import { extractTableAliases, formatSql, SQL_KEYWORDS } from "./utils/sqlTools";
 import studioIcon from "../src-tauri/icons/icon.png";
 
-let tabCounter = 1;
 let monacoProvidersRegistered = false;
-
-function createTab(conn: ConnectionProfile | null, title?: string, sql = "", db = ""): QueryTab {
-  const idx = tabCounter++;
-  const definitionPreview = title?.endsWith(".py") ? "py" : title?.endsWith(".json") ? "json" : undefined;
-  return {
-    id: `tab-${Date.now()}-${idx}`,
-    definitionPreview,
-    title: title || `Query ${idx}.${conn?.engine === "power_bi" ? "dax" : "sql"}`,
-    connectionId: conn?.id ?? null,
-    database: db || conn?.database || "",
-    sql: definitionPreview ? sql : sql ||
-      (conn?.engine === "power_bi"
-        ? '-- DAX (Power BI / Fabric Semantic Model)\nEVALUATE\nROW("Status", "Connected")'
-        : conn?.engine === "athena"
-        ? "-- Amazon Athena (Trino SQL)\nSELECT 1 AS ok, CURRENT_DATE AS today;"
-        : "-- T-SQL (SQL Server / Microsoft Fabric)\nSELECT TOP 20 * FROM INFORMATION_SCHEMA.TABLES;"),
-    running: false,
-    result: null,
-    error: null,
-    activeOutputTab: "results",
-    activeResultSetIdx: 0,
-  };
-}
 
 export const App: React.FC = () => {
   const [connections, setConnections] = useState<ConnectionProfile[]>([]);
@@ -438,7 +414,7 @@ export const App: React.FC = () => {
               );
               setSelectedConnId(localConn.id);
               setSelectedDb(dbName);
-              const nt = createTab(localConn, "PowerBI_Desktop.dax", "", dbName);
+              const nt = createTab(localConn, "PowerBI_Desktop.dax", undefined, dbName);
               openQuery(nt);
               showToast(`Connected to Power BI Desktop on localhost:${parsedPort}`);
             }
@@ -477,7 +453,7 @@ export const App: React.FC = () => {
   const activeConn = useMemo(() => currentProfile ? modelForDatabase(currentProfile, activeDb) : null,
     [currentProfile, activeDb]);
   const activeModel = activeConn ? models.get(activeConn.id) : undefined;
-  const newQuery = () => openQuery(createTab(activeConn, undefined, "", activeDb));
+  const newQuery = () => openQuery(createTab(activeConn, undefined, undefined, activeDb));
   const openFromAnalysis = useCallback((profile: ConnectionProfile | null, db: string, code: string, title: string, run?: boolean) => {
     const target = profile ? modelForDatabase(profile, db) : null;
     const query = createTab(target, title, code, db);
@@ -571,7 +547,7 @@ export const App: React.FC = () => {
     setSavedConnection({ id: profile.id });
     const saved = updated.find((c) => c.id === profile.id);
     if (saved && activeTab && !activeTab.connectionId) {
-      updateTab(activeTab.id, { connectionId: saved.id, database: saved.database });
+      updateTab(activeTab.id, queryTargetPatch(activeTab, saved, saved.database));
     }
     showToast(`Saved connection "${profile.name}"`);
   };
@@ -857,7 +833,7 @@ export const App: React.FC = () => {
   const duplicateQuery = (tab: WorkspaceTab, copyText: boolean) => {
     if (isAnalysis(tab)) return;
     openQuery(createTab(connectionById(tab.connectionId), copyText ? "Copy_" + tab.title : undefined,
-      copyText ? tab.sql : "", tab.database));
+      copyText ? tab.sql : undefined, tab.database));
     setTabCtxMenu(null);
   };
 
@@ -940,7 +916,7 @@ export const App: React.FC = () => {
   };
 
   const handleNewQueryInDb = (conn: ConnectionProfile, db: string) => {
-    const nt = createTab(conn, undefined, "", db);
+    const nt = createTab(conn, undefined, undefined, db);
     openQuery(nt);
   };
 
@@ -1605,6 +1581,7 @@ export const App: React.FC = () => {
         </> : <>
         <select
           className="select-input topbar-conn-select"
+          disabled={!!activeTab?.running || !!activeTab?.definitionPreview}
           aria-label="Active connection"
           title={activeConn?.name || "Select a connection"}
           value={activeConn?.id || ""}
@@ -1620,7 +1597,7 @@ export const App: React.FC = () => {
               setSelectedConnId(c.id);
               setSelectedDb(nextDb);
               if (activeTab) {
-                updateTab(activeTab.id, { connectionId: c.id, database: nextDb });
+                updateTab(activeTab.id, queryTargetPatch(activeTab, c, nextDb));
               }
             }
           }}
@@ -1638,12 +1615,13 @@ export const App: React.FC = () => {
           if (activeModel) return (
             <select className="select-input topbar-db-input" aria-label="Active semantic model" value={activeConn.id}
               title={activeModel.profile.database}
+              disabled={!!activeTab?.running || !!activeTab?.definitionPreview}
               onChange={(e) => {
                 const next = models.get(e.target.value)?.profile;
                 if (!next) return;
                 setSelectedConnId(next.id);
                 setSelectedDb(next.database);
-                if (activeTab) updateTab(activeTab.id, { connectionId: next.id, database: next.database });
+                if (activeTab) updateTab(activeTab.id, queryTargetPatch(activeTab, next, next.database));
               }}>
               {activeModel.siblings.map((model) => (
                 <option key={model.id} value={model.id}>{model.database}</option>
@@ -1660,13 +1638,14 @@ export const App: React.FC = () => {
             return (
               <select
                 className="select-input topbar-db-input"
+                disabled={!!activeTab?.running || !!activeTab?.definitionPreview}
                 onFocus={() => loadDatabaseOptions(activeConn)}
                 title={activeConn.engine === "power_bi" ? "Active Semantic Model (synced with Object Explorer)" : "Active Database / Schema (synced with Object Explorer)"}
                 value={currentDbVal}
                 onChange={(e) => {
                   setSelectedDb(e.target.value);
                   if (activeTab) {
-                    updateTab(activeTab.id, { database: e.target.value });
+                    updateTab(activeTab.id, queryTargetPatch(activeTab, activeConn, e.target.value));
                   }
                 }}
               >
@@ -1686,13 +1665,14 @@ export const App: React.FC = () => {
           return (
             <input
               className="text-input topbar-db-input"
+              disabled={!!activeTab?.running || !!activeTab?.definitionPreview}
               onFocus={() => loadDatabaseOptions(activeConn)}
               placeholder={activeConn.engine === "power_bi" ? "Semantic Model" : "Database / Schema"}
               value={currentDbVal}
               onChange={(e) => {
                 setSelectedDb(e.target.value);
                 if (activeTab) {
-                  updateTab(activeTab.id, { database: e.target.value });
+                  updateTab(activeTab.id, queryTargetPatch(activeTab, activeConn, e.target.value));
                 }
               }}
             />
@@ -2004,8 +1984,8 @@ export const App: React.FC = () => {
           onSelectConnection={(c) => {
             setSelectedConnId(c.id);
             setSelectedDb(c.database);
-            if (activeTab && !activeTab.definitionPreview && !activeTab.dirty && !activeTab.running) {
-              updateTab(activeTab.id, { connectionId: c.id, database: c.database });
+            if (activeTab) {
+              updateTab(activeTab.id, queryTargetPatch(activeTab, c, c.database, "explorer"));
             }
           }}
           onNewConnection={() => {
@@ -2049,8 +2029,8 @@ export const App: React.FC = () => {
           onSelectDatabase={(conn, db) => {
             setSelectedConnId(conn.id);
             setSelectedDb(db);
-            if (activeTab && !activeTab.definitionPreview && !activeTab.dirty && !activeTab.running) {
-              updateTab(activeTab.id, { connectionId: conn.id, database: db });
+            if (activeTab) {
+              updateTab(activeTab.id, queryTargetPatch(activeTab, conn, db, "explorer"));
             }
           }}
           onCopyText={(text, label) => {

@@ -1,4 +1,58 @@
-import type { ConnectionProfile, QueryTab } from "../types";
+import type { ConnectionProfile, EngineKind, QueryTab } from "../types";
+
+function starterQuery(engine?: EngineKind): string {
+  switch (engine) {
+    case "power_bi":
+      return '-- DAX (Power BI / Fabric Semantic Model)\nEVALUATE\nROW("Status", "Connected")';
+    case "athena":
+      return "-- Amazon Athena (Trino SQL)\nSELECT 1 AS ok, CURRENT_DATE AS today;";
+    case "fabric":
+    case "sql_server":
+      return "-- T-SQL (SQL Server / Microsoft Fabric)\nSELECT TOP 20 * FROM INFORMATION_SCHEMA.TABLES;";
+    case "sqlite":
+      return "SELECT sqlite_version() AS sqlite_version;";
+    default:
+      return "SELECT 1 AS ok;";
+  }
+}
+
+let tabCounter = 1;
+export function createTab(conn: ConnectionProfile | null, title?: string, sql?: string, db = ""): QueryTab {
+  const idx = tabCounter++;
+  const definitionPreview = title?.endsWith(".py") ? "py" : title?.endsWith(".json") ? "json" : undefined;
+  return {
+    id: `tab-${Date.now()}-${idx}`,
+    definitionPreview,
+    title: title || `Query ${idx}.${conn?.engine === "power_bi" ? "dax" : "sql"}`,
+    connectionId: conn?.id ?? null,
+    database: db || conn?.database || "",
+    starter: sql === undefined && !definitionPreview,
+    sql: sql ?? (definitionPreview ? "" : starterQuery(conn?.engine)),
+    running: false,
+    result: null,
+    error: null,
+    activeOutputTab: "results",
+    activeResultSetIdx: 0,
+  };
+}
+
+// Browsing the tree may rebind a fresh starter. Existing queries, saved files
+// and their results keep their original context until the user changes it.
+export function queryTargetPatch(tab: QueryTab, conn: ConnectionProfile, database: string,
+  source: "toolbar" | "explorer" = "toolbar"): Partial<QueryTab> {
+  if (tab.running || tab.definitionPreview || (tab.connectionId === conn.id && tab.database === database)) return {};
+  const starter = tab.starter && !tab.dirty && !tab.filePath;
+  if (source === "explorer" && (!starter || tab.result || tab.error)) return {};
+  const patch: Partial<QueryTab> = {
+    connectionId: conn.id, database, result: null, error: null, failedRequest: null,
+    activeResultSetIdx: 0, activeOutputTab: "results",
+  };
+  if (starter) {
+    patch.sql = starterQuery(conn.engine);
+    patch.title = tab.title.replace(/\.(dax|sql)$/i, conn.engine === "power_bi" ? ".dax" : ".sql");
+  }
+  return patch;
+}
 
 export type AnalysisTarget =
   | { kind: "trace"; profile: ConnectionProfile | null; database: string; focus?: string; autoRun?: boolean; autoAttachSql?: boolean }

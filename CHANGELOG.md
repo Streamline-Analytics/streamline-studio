@@ -12,6 +12,7 @@
 
 ### Desktop
 
+- Start a query with an example for the selected engine. Browsing another connection leaves existing files, edits and results attached to their original source.
 - Keep cross-stack traces, measure lineage, ER diagrams and VertiPaq alongside query tabs. Switching tabs preserves the graph, zoom, selection and editor undo history for the session.
 - Find commands with **Tools** or **Ctrl+Shift+P** (**⌘⇧P** on macOS). Trace setup folds away after the first successful run. Use **Add source** or **Trace setup** to adjust it.
 - Clear a filter directly from an empty catalog. Tree icons keep their size as the explorer narrows. The welcome screen, toolbar and favicon use the app icon, with a short animation that respects reduced motion.
