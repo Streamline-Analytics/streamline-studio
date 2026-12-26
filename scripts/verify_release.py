@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import subprocess
 import tarfile
 import tomllib
 from xml.etree import ElementTree
@@ -122,6 +123,27 @@ def linux_payloads(version, arch):
     return names
 
 
+def check_windows_installers(directory, version):
+    """Require each installer to contain the same desktop EXE as its portable ZIP."""
+    seven_zip = shutil.which("7z") or shutil.which("7zz")
+    require(seven_zip, "Install 7-Zip to verify the Windows installer payloads")
+    for arch in ARCHES:
+        with ZipFile(directory / f"Streamline-Studio-windows-{arch}-portable.zip") as portable:
+            with portable.open("Streamline Studio.exe") as exe:
+                expected = hashlib.file_digest(exe, "sha256").digest()
+        installers = {f"Streamline.Studio_{version}_{arch}-setup.exe": "streamline-studio.exe"}
+        if arch == "x64":
+            # WiX stores the main executable under its File table identifier in the cabinet.
+            installers[f"Streamline.Studio_{version}_x64_en-US.msi"] = "Path"
+        for name, member in installers.items():
+            with subprocess.Popen([seven_zip, "x", "-bd", "-so", str(directory / name), member],
+                                  stdout=subprocess.PIPE) as extraction:
+                actual = hashlib.file_digest(extraction.stdout, "sha256").digest()
+                require(extraction.wait() == 0 and actual == expected,
+                        f"Desktop executable in {name} differs from the portable build")
+            print(f"Verified embedded desktop in {name}")
+
+
 def check_packages(incoming, output, version):
     expected = {f"Streamline.Studio_{version}_universal.dmg", f"Streamline.Studio_{version}_x64_en-US.msi"}
     linux = set()
@@ -166,8 +188,14 @@ def check_packages(incoming, output, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--packages", type=Path, help="Assemble and verify downloaded packages in release-dist/")
+    parser.add_argument("--check-windows-installers", action="store_true",
+                        help="Use 7-Zip to compare Windows installer contents with the portable desktops")
     args = parser.parse_args()
+    if args.check_windows_installers and not args.packages:
+        parser.error("--check-windows-installers requires --packages")
     release_version, release_notes = check_sources()
     if args.packages:
         check_packages(args.packages, Path("release-dist"), release_version)
+        if args.check_windows_installers:
+            check_windows_installers(Path("release-dist"), release_version)
         Path("release-notes.md").write_text(release_notes + "\n", encoding="utf-8")

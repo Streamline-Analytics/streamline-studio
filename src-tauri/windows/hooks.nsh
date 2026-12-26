@@ -15,13 +15,13 @@
   ClearErrors
 
   ; Skip machine-wide registration for per-user installs under %LOCALAPPDATA%
-  StrLen $R4 "$PROGRAMFILES64"
+  StrLen $R4 "$PROGRAMFILES64\"
   StrCpy $R5 "$INSTDIR" $R4
-  StrCmp $R5 "$PROGRAMFILES64" pbi_machine_ok_${_PBI_ID} pbi_check_pf32_${_PBI_ID}
+  StrCmp $R5 "$PROGRAMFILES64\" pbi_machine_ok_${_PBI_ID} pbi_check_pf32_${_PBI_ID}
   pbi_check_pf32_${_PBI_ID}:
-    StrLen $R4 "$PROGRAMFILES"
+    StrLen $R4 "$PROGRAMFILES\"
     StrCpy $R5 "$INSTDIR" $R4
-    StrCmp $R5 "$PROGRAMFILES" pbi_machine_ok_${_PBI_ID} skip_pbi_write_${_PBI_ID}
+    StrCmp $R5 "$PROGRAMFILES\" pbi_machine_ok_${_PBI_ID} skip_pbi_write_${_PBI_ID}
 
   pbi_machine_ok_${_PBI_ID}:
   ; Resolve CommonProgramFiles (64-bit preferred, fallback to 32-bit)
@@ -32,7 +32,8 @@
   StrCmp $R0 "" skip_pbi_write_${_PBI_ID}
 
   ; Escape backslashes in $INSTDIR so the JSON "path" value is strictly valid JSON
-  StrCpy $R2 "$INSTDIR\Streamline Studio.exe"
+  StrCpy $R2 "$INSTDIR\streamline-studio.exe"
+  IfFileExists "$R2" 0 skip_pbi_write_${_PBI_ID}
   StrCpy $R3 ""
   StrLen $R4 $R2
   StrCpy $R5 0

@@ -15,18 +15,19 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-  $pf = Join-Path $env:ProgramFiles "Streamline Studio\Streamline Studio.exe"
-  $local = Join-Path $env:LOCALAPPDATA "Streamline Studio\Streamline Studio.exe"
-  if (Test-Path $pf) {
+  # Installers retain Tauri's binary name. Only the portable ZIP renames it.
+  $pf = Join-Path $env:ProgramFiles "Streamline Studio\streamline-studio.exe"
+  $local = Join-Path $env:LOCALAPPDATA "Streamline Studio\streamline-studio.exe"
+  if (Test-Path -LiteralPath $pf -PathType Leaf) {
     $ExePath = $pf
-  } elseif (Test-Path $local) {
+  } elseif (Test-Path -LiteralPath $local -PathType Leaf) {
     if (-not $AllowUserPath) {
       Write-Error "Found per-user install at '$local'. On multi-user Windows hosts, registering a user-writable binary in machine-wide CommonProgramFiles is unsafe. Re-run with -AllowUserPath on a single-user PC, or install Streamline Studio under Program Files."
       exit 1
     }
     $ExePath = $local
   } else {
-    Write-Error "Could not locate 'Streamline Studio.exe'. Pass -ExePath <full-path-to-exe>."
+    Write-Error "Could not locate 'streamline-studio.exe'. Pass -ExePath <full-path-to-exe>."
     exit 1
   }
 }

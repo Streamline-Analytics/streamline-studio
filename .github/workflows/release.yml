@@ -106,9 +106,10 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Windows x64 MSI, NSIS Installer & CLI/MCP
+      - name: Build Windows x64 desktop and CLI/MCP
         run: |
-          npx tauri build --bundles msi,nsis
+          $PSNativeCommandUseErrorActionPreference = $true
+          npx tauri build --no-bundle
           cargo build --release --locked -p streamline-cli
 
       - name: Sign Windows x64 Binaries (Azure Artifact Signing)
@@ -128,6 +129,11 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      # Package the signed desktop verbatim. Studio uses its own release picker,
+      # so it doesn't need Tauri to rewrite the EXE for each installer type.
+      - name: Bundle Windows x64 MSI and NSIS with the original desktop signature
+        run: npx tauri bundle --bundles msi,nsis --no-binary-patching
+
       - name: Sign Windows x64 Installers (Azure Artifact Signing)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
@@ -145,6 +151,10 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Verify Windows x64 signatures and timestamps
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: ./scripts/verify-windows-signatures.ps1 -ReleaseDir target/release -IncludeMsi
+
       - name: Package Windows x64 Portable ZIP (Zero Admin Rights)
         shell: pwsh
         run: |
@@ -159,6 +169,7 @@ jobs:
       - name: Package Windows x64 VS Code Extension (.vsix)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cd vscode-extension
           npm ci && npm test
           New-Item -ItemType Directory -Force -Path bin | Out-Null
@@ -200,9 +211,10 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Windows ARM64 NSIS Installer & CLI/MCP
+      - name: Build Windows ARM64 desktop and CLI/MCP
         run: |
-          npx tauri build --target aarch64-pc-windows-msvc --bundles nsis
+          $PSNativeCommandUseErrorActionPreference = $true
+          npx tauri build --target aarch64-pc-windows-msvc --no-bundle
           cargo build --release --locked -p streamline-cli --target aarch64-pc-windows-msvc
 
       - name: Sign Windows ARM64 Binaries (Azure Artifact Signing)
@@ -222,6 +234,9 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Bundle Windows ARM64 NSIS with the original desktop signature
+        run: npx tauri bundle --target aarch64-pc-windows-msvc --bundles nsis --no-binary-patching
+
       - name: Sign Windows ARM64 Installer (Azure Artifact Signing)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
@@ -239,6 +254,10 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Verify Windows ARM64 signatures and timestamps
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: ./scripts/verify-windows-signatures.ps1 -ReleaseDir target/aarch64-pc-windows-msvc/release
+
       - name: Package Windows ARM64 Portable ZIP (Zero Admin Rights)
         shell: pwsh
         run: |
@@ -253,6 +272,7 @@ jobs:
       - name: Package Windows ARM64 VS Code Extension (.vsix)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cd vscode-extension
           npm ci && npm test
           New-Item -ItemType Directory -Force -Path bin | Out-Null
@@ -449,7 +469,7 @@ jobs:
           pattern: release-*
           path: incoming
       - name: Verify all packages, native targets, checksums and extension parity
-        run: python3 scripts/verify_release.py --packages incoming
+        run: python3 scripts/verify_release.py --packages incoming --check-windows-installers
       - name: Publish the complete GitHub release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
