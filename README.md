@@ -69,7 +69,7 @@ The flag applies to the current command. It leaves saved profiles and Keychain p
 ## Three Ways to Use Streamline Studio
 
 1. **Desktop App (macOS, Windows, Linux + Windows Portable ZIP):**
-   - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` (or Universal `.dmg` for Apple Silicon + Intel).
+   - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` or download the universal `.dmg` for Apple Silicon and Intel. Version 1.2.0 has an ad hoc signature and lacks Apple notarization. Gatekeeper may block the downloaded app.
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
    - **Standard installers** include Windows x64 MSI, Windows x64 and ARM64 EXE, Linux x64 and ARM64 DEB and Linux x64 AppImage (Sigstore / SLSA build provenance attestations + `SHA256SUMS`, verifiable via `gh attestation verify <file> --owner Streamline-Analytics`).
 2. **VS Code / Antigravity / Cursor Extension (`.vsix`):**

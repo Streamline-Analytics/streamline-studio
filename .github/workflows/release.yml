@@ -52,9 +52,15 @@ jobs:
           APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
         run: |
           if [ -z "$APPLE_CERTIFICATE" ]; then
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            # Cover both architectures and the app's resources in local and preview builds.
+            # Ad hoc signing provides integrity checks only, without Apple notarization.
+            export APPLE_SIGNING_IDENTITY="-"
           fi
           npx tauri build --target universal-apple-darwin --bundles app,dmg
+          app="target/universal-apple-darwin/release/bundle/macos/Streamline Studio.app"
+          codesign --verify --deep --strict --all-architectures "$app"
+          lipo -archs "$app/Contents/MacOS/streamline-studio" | python3 -c 'import sys; assert set(sys.stdin.read().split()) == {"arm64", "x86_64"}'
 
       - name: Build macOS CLI/MCP binaries & VS Code Extensions (arm64 + x64)
         run: |
