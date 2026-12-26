@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { RefreshSession, refreshKey, refreshProgress } = require("../dist/refreshHistory");
+const { RefreshSession, refreshFailure, refreshKey, refreshProgress } = require("../dist/refreshHistory");
 
 function entry(id, status = "Completed") {
   return {
@@ -38,6 +38,38 @@ test("an active run disables another submission and a stale older Unknown does n
   assert.equal(refreshProgress(undefined, [running], 1).locked, true);
   assert.equal(refreshProgress(undefined, [running], 1_000_000, 0).delay, 0);
   assert.equal(refreshProgress(undefined, [entry("new"), running], 1).locked, false);
+});
+
+test("a gateway failure shows the driver message and keeps the matching request ID in details", () => {
+  const failed = {
+    ...entry("op", "Failed"),
+    error_message: "ERROR [HY000] Unexpected number of columns",
+    service_exception_json: JSON.stringify({
+      code: "DM_GWPipeline_Gateway_MashupDataAccessError", reason: "DataSource.Error",
+      attemptId: "2", attemptType: "Data", hResult: "-12", ConnectionString: "omit_me",
+    }),
+  };
+  const info = refreshFailure(failed);
+  assert.equal(info.summary, "Unexpected number of columns (HY000)");
+  assert.match(info.details, /Request ID +op/);
+  assert.match(info.details, /Attempt +2/);
+  assert.match(info.details, /DataSource.Error/);
+  assert.match(info.hint, /gateway logs/);
+  assert.doesNotMatch(JSON.stringify(info), /omit_me/);
+  const request = { id: "op", sentAt: 0, sending: false };
+  const progress = refreshProgress(request, [entry("manual"), failed], 100);
+  assert.equal(progress.notice, "Your refresh failed. " + info.summary);
+  assert.ok(progress.finished && !progress.delay);
+});
+
+test("older sidecars cannot put raw exception objects in the panel or status", () => {
+  for (const raw of ['{"error":{"code":"omit_me"}}', "dsn=omit_me", "{omitted: omit_me"]) {
+    const failed = { ...entry("old", "Failed"), error_message: raw, service_exception_json: raw };
+    const info = refreshFailure(failed);
+    assert.doesNotMatch(JSON.stringify(info), /omit_me/);
+    assert.match(info.details, /Request ID +old/);
+  }
+  assert.equal(refreshFailure(entry("ok")), null);
 });
 
 test("confirmation is single-flight across panels and closing stops reads without losing the receipt", async () => {

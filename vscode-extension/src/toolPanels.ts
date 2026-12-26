@@ -1,5 +1,5 @@
 import { dependencyRanks, lineageLanes } from "./lineageLanes";
-import { initialHistory, isRefreshing, refreshKey, RefreshSession, type RefreshReceipt } from "./refreshHistory";
+import { initialHistory, isRefreshing, refreshFailure, refreshKey, RefreshSession, type RefreshReceipt } from "./refreshHistory";
 import * as crypto from "crypto";
 import * as os from "os";
 import * as path from "path";
@@ -1596,7 +1596,8 @@ export function openRefreshHistoryPanel(
       kind: r.refresh_type,
       start: r.start_time,
       duration: r.duration_secs,
-      details: r.error_message || r.request_id || "—",
+      id: r.request_id || r.id || "—",
+      failure: refreshFailure(r),
       selected: !!state.requestId && state.requestId.toLowerCase() === r.request_id.toLowerCase(),
     }));
     void panel.webview.postMessage({ type: "history", state: { ...state, entries, confirming } });
@@ -1644,7 +1645,12 @@ export function openRefreshHistoryPanel(
       .pill-ok, .pill-err, .pill-warn { background: var(--vscode-editor-background); border: 1px solid currentColor; white-space: nowrap; }
       .btn:disabled { opacity: 0.6; cursor: default; }
       #historyNotice:not(:empty), #historyError:not(:empty) { margin: 10px 0; padding: 8px; border-left: 2px solid var(--vscode-focusBorder); white-space: pre-wrap; }
-      #historyError:not(:empty) { border-color: currentColor; }
+      #historyError:not(:empty), #historyNotice.failed:not(:empty) { border-color: var(--vscode-errorForeground); }
+      #entries td:last-child, #historyNotice, #historyError { white-space: normal; overflow-wrap: anywhere; }
+      #entries details { margin-top: 4px; }
+      #entries summary { cursor: pointer; color: var(--vscode-textLink-foreground); }
+      #entries pre { margin: 6px 0 0; white-space: pre-wrap; color: var(--vscode-descriptionForeground); }
+      #entries p { margin: 6px 0; }
       tr.selected { background: var(--vscode-list-inactiveSelectionBackground); }
       td:first-child, td:nth-child(3), td:nth-child(4) { white-space: nowrap; }
     `)}
@@ -1721,6 +1727,7 @@ export function openRefreshHistoryPanel(
           byId("trigger").disabled = !state.canTrigger || state.confirming;
           byId("trigger").textContent = state.sending ? "Requesting…" : "Trigger Refresh";
           byId("historyError").textContent = state.error;
+          byId("historyNotice").classList.toggle("failed", state.entries.some(item => item.selected && item.status === "Failed"));
           byId("historyNotice").textContent = [
             state.notice, state.checking && "History updates automatically.",
             state.requestId && "Request ID " + state.requestId,
@@ -1742,7 +1749,23 @@ export function openRefreshHistoryPanel(
             ts.dataset.utc = item.start;
             row.insertCell().append(ts);
             row.insertCell().textContent = item.duration == null ? "—" : item.duration + "s";
-            row.insertCell().textContent = item.details;
+            const cell = row.insertCell();
+            cell.textContent = item.failure ? item.failure.summary : item.id;
+            if (item.failure?.details || item.failure?.hint) {
+              const details = document.createElement("details");
+              const toggle = document.createElement("summary");
+              toggle.textContent = "Details";
+              details.append(toggle);
+              if (item.failure.hint) {
+                const hint = document.createElement("p");
+                hint.textContent = item.failure.hint;
+                details.append(hint);
+              }
+              const diagnostics = document.createElement("pre");
+              diagnostics.textContent = item.failure.details;
+              details.append(diagnostics);
+              cell.append(details);
+            }
           }
           renderTs();
         }

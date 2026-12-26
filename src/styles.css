@@ -497,6 +497,37 @@ html, body, #root {
   overflow-wrap: anywhere;
 }
 .refresh-status code { font: 11px/1.5 var(--font-mono); color: var(--text-secondary); }
+.refresh-status.refresh-failed {
+  background: color-mix(in srgb, var(--accent-red) 6%, transparent);
+  border-color: color-mix(in srgb, var(--accent-red) 45%, var(--border));
+}
+.refresh-failure {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.refresh-failure button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-sql);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.refresh-hint { margin-bottom: 6px; color: var(--text-primary); line-height: 1.5; }
+.refresh-detail {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 11.5px/1.55 var(--font-mono);
+  color: var(--text-secondary);
+}
 .dax-select-text {
   user-select: text;
   -webkit-user-select: text;

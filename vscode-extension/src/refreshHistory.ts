@@ -60,6 +60,39 @@ export function isRefreshing(entry: RefreshHistoryEntry): boolean {
   return !entry.end_time && /^(unknown|in ?progress|running|queued|notstarted)$/i.test(entry.status);
 }
 
+// Read only known display fields, even when an older CLI supplies raw service JSON.
+export function refreshFailure(entry: RefreshHistoryEntry) {
+  if (entry.status.toLowerCase() !== "failed" && !entry.error_message) return null;
+  const message = entry.error_message?.trim() || "";
+  const safe = message && !/[{}=;\\@]|:\/\/|bearer\s|RedactedViaCredScan/i.test(message)
+    ? message.slice(0, 240) : "";
+  const driver = /^ERROR\s+\[([A-Z0-9]{5})\]\s+(.+)$/i.exec(safe);
+  const summary = driver ? driver[2] + " (" + driver[1] + ")"
+    : safe || "Check the failure details in Power BI.";
+  const lines: string[] = [];
+  if (entry.request_id) lines.push("Request ID  " + entry.request_id);
+  if (driver) lines.push("Driver  " + safe);
+  let gateway = false;
+  try {
+    const data = JSON.parse(entry.service_exception_json || "{}");
+    const labels = {
+      errorCode: "Power BI", code: "Code", reason: "Reason", hResult: "HRESULT",
+      attemptId: "Attempt", attemptType: "Phase",
+    };
+    for (const [key, label] of Object.entries(labels)) {
+      const value = data?.[key];
+      if (typeof value !== "string" || !/^[\w.-]{1,128}$/.test(value)) continue;
+      if (key === "code" && value === data.errorCode) continue;
+      lines.push(label + "  " + value);
+      if (value.startsWith("DM_GWPipeline_")) gateway = true;
+    }
+  } catch { /* A legacy error may be plain text. Do not display the raw payload. */ }
+  const hint = gateway
+    ? "Check the gateway logs at this start time. If another run succeeded, compare the two before changing the model."
+    : "";
+  return { summary, hint, details: lines.join("\n") };
+}
+
 export function refreshProgress(request: Request | undefined, entries: RefreshHistoryEntry[], now: number, openedAt = now) {
   // History is newest first. Older rows may be left in an unknown state
   // even after a later scheduled refresh has finished.
@@ -77,7 +110,7 @@ export function refreshProgress(request: Request | undefined, entries: RefreshHi
   const match = id ? entries.find(r => r.request_id.toLowerCase() === id) : undefined;
   if (match && !isRefreshing(match)) {
     const notice = match.status === "Completed" ? "Your refresh completed."
-      : match.status === "Failed" ? "Your refresh failed. Check the error in the highlighted row."
+      : match.status === "Failed" ? "Your refresh failed. " + refreshFailure(match)?.summary
       : "Power BI reported the status “" + match.status + "” for your refresh.";
     return { ...idle, finished: true, notice };
   }

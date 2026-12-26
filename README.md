@@ -42,6 +42,8 @@ Right-click a semantic model under Fabric or Power BI and open **Refresh History
 
 Keep the panel open to follow the request. Studio checks history for the matching ID and highlights that row. If Power BI accepts the request but no matching run appears, check the Power BI service before submitting another request. Closing the panel stops the checks and leaves any server-side refresh running.
 
+For a failed run, expand **Details** to see the request ID and available diagnostic codes. Power BI labels standard API requests **ViaApi** and interactive portal requests **OnDemand**. If one succeeds and another fails, compare their start times and request IDs with the service or gateway logs. Studio never resubmits a refresh automatically.
+
 ### Unattended checks with Azure CLI
 
 With an existing matching Azure CLI session, use a saved connection by name or ID.

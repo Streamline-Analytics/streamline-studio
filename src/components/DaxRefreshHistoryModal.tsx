@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, CheckCircle2, Clock, Globe, History, Play, RefreshCw, X } from "lucide-react";
 import { ConnectionProfile, RefreshHistoryEntry } from "../types";
 import {
-  initialHistory, isRefreshing, refreshKey, RefreshSession, type RefreshReceipt,
+  initialHistory, isRefreshing, refreshFailure, refreshKey, RefreshSession, type RefreshReceipt,
 } from "../../vscode-extension/src/refreshHistory";
 import {
   formatTimestamp,
@@ -35,6 +35,9 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
   const [history, setHistory] = useState(initialHistory);
   const session = useRef<RefreshSession | null>(null);
   const { entries, loading, sending, error, notice, requestId, checking, canTrigger } = history;
+  const selected = (item: RefreshHistoryEntry) =>
+    !!requestId && item.request_id.toLowerCase() === requestId.toLowerCase();
+  const failed = entries.some(item => selected(item) && item.status === "Failed");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmTrigger, setConfirmTrigger] = useState(false);
   const [timeMode, setTimeMode] = useState<TimeDisplayMode>(() => getStoredTimeDisplayMode());
@@ -153,7 +156,7 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
 
         <div className="modal-body" aria-busy={loading || sending} style={{ minHeight: 0, overflow: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
           {notice && (
-            <div role="status" className="refresh-status">
+            <div role="status" className={failed ? "refresh-status refresh-failed" : "refresh-status"}>
               <span>{notice} {checking && "History updates automatically."}</span>
               {requestId && <code>Request ID {requestId}</code>}
             </div>
@@ -220,16 +223,16 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                 <tbody>
                   {entries.map((item, idx) => {
                     const color = statusColor(item.status);
-                    const hasDetail = Boolean(item.service_exception_json);
+                    const failure = refreshFailure(item);
+                    const hasDetail = Boolean(failure?.details || failure?.hint);
                     const rowId = item.request_id || item.id || item.start_time || String(idx);
                     const expanded = expandedId === rowId;
-                    const selected = requestId && item.request_id.toLowerCase() === requestId.toLowerCase();
                     return (
                       <React.Fragment key={`${item.request_id}-${idx}`}>
                         <tr
                           style={{
                             borderBottom: "1px solid var(--grid-border)",
-                            background: selected ? "color-mix(in srgb, var(--accent-sql) 9%, transparent)" : undefined,
+                            background: selected(item) ? `color-mix(in srgb, ${color} 9%, transparent)` : undefined,
                             cursor: hasDetail ? "pointer" : "default",
                           }}
                           onClick={() => hasDetail && setExpandedId(expanded ? null : rowId)}
@@ -278,11 +281,15 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                             {fmtDuration(item.duration_secs)}
                           </td>
                           <td style={{ padding: "8px 10px" }}>
-                            {item.error_message ? (
-                              <span style={{ color: "var(--accent-red)" }}>
-                                {item.error_message}
-                                {hasDetail ? (expanded ? " (hide)" : " (click for JSON)") : ""}
-                              </span>
+                            {failure ? (
+                              <div className="refresh-failure">
+                                <span>{failure.summary}</span>
+                                {hasDetail && (
+                                  <button type="button" aria-expanded={expanded} aria-controls={expanded ? `refresh-detail-${idx}` : undefined}>
+                                    {expanded ? "Hide details" : "Details"}
+                                  </button>
+                                )}
+                              </div>
                             ) : (
                               <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
                                 {item.request_id || item.id || "—"}
@@ -290,22 +297,11 @@ export const DaxRefreshHistoryModal: React.FC<Props> = ({
                             )}
                           </td>
                         </tr>
-                        {expanded && item.service_exception_json && (
-                          <tr>
+                        {expanded && failure && hasDetail && (
+                          <tr id={`refresh-detail-${idx}`}>
                             <td colSpan={5} style={{ padding: 10, background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}>
-                              <pre
-                                style={{
-                                  margin: 0,
-                                  fontFamily: "var(--font-mono)",
-                                  fontSize: 11,
-                                  whiteSpace: "pre-wrap",
-                                  color: "var(--accent-red)",
-                                  maxHeight: 200,
-                                  overflow: "auto",
-                                }}
-                              >
-                                {item.service_exception_json}
-                              </pre>
+                              {failure.hint && <div className="refresh-hint">{failure.hint}</div>}
+                              <pre className="refresh-detail">{failure.details}</pre>
                             </td>
                           </tr>
                         )}

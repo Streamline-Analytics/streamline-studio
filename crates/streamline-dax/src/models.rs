@@ -814,6 +814,7 @@ pub struct RefreshHistoryEntry {
     pub duration_secs: Option<u64>,
     #[serde(default)]
     pub error_message: String,
+    /// Selected diagnostic fields only. The original may contain connection strings.
     #[serde(default)]
     pub service_exception_json: String,
 }

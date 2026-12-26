@@ -19,6 +19,7 @@ pub mod load_test;
 pub mod local_pbi;
 pub mod models;
 pub mod params;
+mod refresh_error;
 pub mod rest_fallback;
 pub mod safety;
 pub mod tmdl;

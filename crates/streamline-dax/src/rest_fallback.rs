@@ -573,7 +573,7 @@ async fn send_refresh(request: reqwest::RequestBuilder) -> Result<crate::models:
         400..=499 => {
             let bytes = read_bounded_http_body(resp, MAX_REST_RESPONSE_BYTES).await?;
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                return Err(extract_pbi_error(&val, code));
+                return Err(crate::refresh_error::http_error(&val, code));
             }
             "Check for a running refresh and verify that the model supports on-demand refresh."
         }
@@ -615,7 +615,7 @@ pub async fn get_refresh_history(
         .map_err(|e| format!("Invalid Power BI refresh history JSON (HTTP {}): {}", status, e))?;
 
     if !status.is_success() {
-        return Err(extract_pbi_error(&val, status.as_u16()));
+        return Err(crate::refresh_error::http_error(&val, status.as_u16()));
     }
 
     if !val["value"].is_array() {
@@ -648,12 +648,7 @@ pub fn parse_refresh_history_json(val: &Value) -> Vec<crate::models::RefreshHist
             (Ok(s), Ok(e)) => Some((e - s).num_seconds().max(0) as u64),
             _ => None,
         };
-        let service_exception_json = item
-            .get("serviceExceptionJson")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let error_message = extract_refresh_exception_message(&service_exception_json);
+        let (error_message, service_exception_json) = crate::refresh_error::diagnostics(item);
         let id = item
             .get("id")
             .map(|v| match v {
@@ -688,30 +683,6 @@ pub fn parse_refresh_history_json(val: &Value) -> Vec<crate::models::RefreshHist
         });
     }
     out
-}
-
-fn extract_refresh_exception_message(raw_json: &str) -> String {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(desc) = val.get("errorDescription").and_then(|v| v.as_str()) {
-            if !desc.trim().is_empty() {
-                return desc.trim().to_string();
-            }
-        }
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|v| v.as_str())
-        {
-            if !msg.trim().is_empty() {
-                return msg.trim().to_string();
-            }
-        }
-    }
-    trimmed.chars().take(240).collect()
 }
 
 fn json_cell_to_opt_string(v: &Value) -> Option<String> {
