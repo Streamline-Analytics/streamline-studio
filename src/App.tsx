@@ -276,7 +276,9 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  useEffect(() => {
+  // Set the theme before the first paint. A background WebView can pause a
+  // light-to-dark button transition with light text on a light background.
+  React.useLayoutEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
   }, [resolvedTheme]);
 
