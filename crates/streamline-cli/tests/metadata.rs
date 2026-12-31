@@ -44,14 +44,141 @@ fn run(args: &[&str], requests: Vec<(&str, Value)>, microsoft: bool) -> Vec<Valu
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut replies: Vec<Value> = std::str::from_utf8(&output.stdout)
+    let replies: Vec<Value> = std::str::from_utf8(&output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    replies.sort_by_key(|r| r["id"].as_u64().unwrap());
     assert_eq!(requests.len(), replies.len());
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], id);
+    }
     replies
+}
+
+#[test]
+fn rpc_drains_single_and_pipelined_requests_at_eof() {
+    for count in [1, 3] {
+        let replies = run(&["rpc"], vec![("ping", json!({})); count], false);
+        for reply in replies {
+            assert_eq!(reply["result"]["ok"], true);
+        }
+    }
+
+    let profile = json!({"id":"fixture","name":"Test","engine":"sqlite","auth_mode":"local_file"});
+    let replies = run(
+        &["rpc"],
+        vec![
+            ("list_databases", json!({"profile":profile})),
+            (
+                "execute_query",
+                json!({"profile":profile,"sql":"SELECT 42","readOnly":true}),
+            ),
+            ("ping", json!({})),
+        ],
+        false,
+    );
+    assert_eq!(replies[0]["result"], json!(["main"]));
+    assert_eq!(
+        replies[1]["result"]["result_sets"][0]["rows"],
+        json!([["42"]])
+    );
+    assert_eq!(replies[2]["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn rpc_flushes_ordered_successes_and_errors_while_stdin_is_open() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_streamline"))
+        .arg("rpc")
+        .env(
+            "STREAMLINE_DATA_DIR",
+            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let batch = br#"{"jsonrpc":"2.0","id":9,"method":"ping"}
+{"jsonrpc":"2.0","id":3,"method":"ping"}
+{"jsonrpc":"2.0","id":1,"method":"ping"}
+
+{bad json}
+{"jsonrpc":"2.0","id":"oops","method":"unknown"}
+{"jsonrpc":"2.0","id":"last","method":"ping"}
+"#;
+        input.write_all(batch).await.unwrap();
+        input.flush().await.unwrap();
+        for id in [
+            json!(9),
+            json!(3),
+            json!(1),
+            Value::Null,
+            json!("oops"),
+            json!("last"),
+        ] {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["jsonrpc"], "2.0");
+            assert_eq!(reply["id"], id);
+            if id.is_null() {
+                assert_eq!(reply["error"]["code"], -32700);
+            } else if id == "oops" {
+                assert_eq!(reply["error"]["code"], -32000);
+            } else {
+                assert_eq!(reply["result"]["ok"], true);
+            }
+        }
+        drop(input);
+        assert!(lines.next_line().await.unwrap().is_none());
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("RPC stalled with pipelined requests");
+}
+
+#[test]
+fn rpc_help_and_errors_explain_the_query_profile() {
+    let output = Command::new(env!("CARGO_BIN_EXE_streamline"))
+        .args(["rpc", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for method in [
+        "ping",
+        "get_connections",
+        "execute_query",
+        "list_databases",
+        "list_objects",
+    ] {
+        assert!(help.contains(method), "{method} missing from rpc --help");
+    }
+
+    let replies = run(
+        &["rpc"],
+        vec![
+            ("execute_query", json!({"sql":"SELECT 1"})),
+            (
+                "execute_query",
+                json!({"profile":{"id":"fixture"},"sql":"SELECT 1"}),
+            ),
+        ],
+        false,
+    );
+    for field in ["id", "name", "engine", "auth_mode"] {
+        assert!(help.contains(field));
+        for reply in &replies {
+            assert!(reply["error"]["message"].as_str().unwrap().contains(field));
+        }
+    }
 }
 
 #[test]

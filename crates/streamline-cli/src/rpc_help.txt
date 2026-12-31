@@ -1,0 +1,46 @@
+Send one request per line. The server flushes replies in input order and
+finishes pending requests after EOF. Start with a ping.
+  {"jsonrpc":"2.0","id":1,"method":"ping","params":{}}
+
+Common methods and params (? marks optional fields)
+  ping                 {} -> {ok, version}
+  get_connections      {} -> array of profiles with secrets removed
+  test_connection      {profile}
+  list_databases       {profile}
+  list_objects         {profile, database}
+  list_columns         {profile, database, schema?, table}
+  script_object        {profile, database, schema?, name, kind?, itemId?}
+  execute_query        {profile, sql, database?, readOnly?, maxRows?,
+                        estimatedPlan?, actualPlan?}
+
+Pass one object from get_connections as params.profile. A ConnectionProfile
+requires id, name, engine and auth_mode as strings, even for a saved connection.
+Use an empty id for an ad hoc profile like this in-memory SQLite example.
+  {"id":"","name":"Memory","engine":"sqlite","auth_mode":"local_file"}
+
+For execute_query, set readOnly to true to enable the SQL or DAX safety check.
+It defaults to false. The default maxRows is 50000. Choose at most one plan.
+With --headless-azure, only metadata and lineage calls are available.
+
+Other methods
+  save_connection, delete_connection, reauthenticate_connection
+  list_fabric_workspace_choices, list_fabric_workspace_items,
+  list_explorer_workspace_items, list_activity, kill_session, export_results
+  profile_table, er_lineage, compare_tables
+  get_explorer_order, save_explorer_order, move_connection_with_order,
+  rename_connection_group, get_snippets, save_snippet, delete_snippet
+  get_ai_config, save_ai_config, ai_generate_sql
+  check_app_update, download_and_open_update
+
+Power BI and DAX methods
+  dax_list_workspaces, dax_discover_local, dax_schema, dax_load_tmdl
+  dax_format, dax_extract_params, dax_bind_params, dax_benchmark
+  dax_all_queries, dax_all_queries_stop, dax_load_test, dax_load_test_stop
+  dax_vertipaq, dax_import_vpax, dax_diff_vpax, dax_bpa, dax_ci_gate
+  dax_export_data, dax_refresh, dax_refresh_history, dax_export_html_report
+  dax_measure_lineage, dax_get_measure_details, dax_preview_measure_edit,
+  dax_apply_measure_edit, dax_save_snapshot, dax_list_snapshots, dax_diff_snapshots
+  dax_e2e_lineage, dax_e2e_lineage_stop, dax_export_e2e_html_pack
+
+Method reference and examples
+  https://github.com/Streamline-Analytics/streamline-studio/blob/main/docs/AGENT-REFERENCE.md#rpc-sidecar

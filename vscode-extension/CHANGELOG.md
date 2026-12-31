@@ -2,6 +2,11 @@
 
 All notable changes to the **Streamline Studio** VS Code / Cursor / Antigravity extension.
 
+## 1.2.1
+
+- The bundled RPC server now returns one reply per request in input order, including when several calls arrive together or stdin closes with work pending.
+- Profile errors list the required fields. Run the bundled CLI with `rpc --help` for the method list and an example profile.
+
 ## 1.2.0
 
 ### Fabric and Power BI

@@ -223,7 +223,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run as a JSON-RPC 2.0 stdio sidecar backend for the VS Code / Cursor extension
+    /// Serve newline-delimited JSON-RPC 2.0 over stdin and stdout
+    #[command(after_help = include_str!("rpc_help.txt"))]
     Rpc,
 }
 
@@ -901,11 +902,17 @@ fn resolve_authoritative_profile(p: ConnectionProfile) -> Result<ConnectionProfi
     store::try_load_connection_by_id(&p.id)
 }
 
+fn parse_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
+    const HINT: &str = "params.profile requires a ConnectionProfile with id, name, engine and auth_mode. \
+                        Use an object from get_connections or see streamline rpc --help.";
+    let profile = params
+        .get("profile")
+        .ok_or_else(|| format!("missing profile. {HINT}"))?;
+    serde_json::from_value(profile.clone()).map_err(|e| format!("{e}. {HINT}"))
+}
+
 fn hydrate_rpc_profile(params: &Value) -> Result<ConnectionProfile, String> {
-    let p: ConnectionProfile =
-        serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-            .map_err(|e| e.to_string())?;
-    resolve_authoritative_profile(p)
+    resolve_authoritative_profile(parse_rpc_profile(params)?)
 }
 
 async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String> {
@@ -924,9 +931,7 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
             serde_json::to_value(scrubbed).map_err(|e| e.to_string())
         }
         "save_connection" => {
-            let raw_p: ConnectionProfile =
-                serde_json::from_value(params.get("profile").cloned().ok_or("missing profile")?)
-                    .map_err(|e| e.to_string())?;
+            let raw_p = parse_rpc_profile(params)?;
             let clear_secrets = params
                 .get("clearSecrets")
                 .and_then(|v| v.as_bool())
@@ -1210,57 +1215,63 @@ async fn handle_rpc_method(method: &str, params: &Value) -> Result<Value, String
 
 async fn run_rpc_server() -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let mut requests = tokio::task::JoinSet::new();
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        while requests.try_join_next().is_some() {}
-        let trimmed = line.trim().to_string();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(&trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_line = format!(
-                    "{}\n",
-                    json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })
-                );
-                let mut out = stdout.lock().await;
-                let _ = out.write_all(err_line.as_bytes()).await;
-                let _ = out.flush().await;
+    // Start handlers concurrently so a trace can receive its stop request.
+    // Queue their handles in input order and bound the backlog behind slow calls.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let read_requests = async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Some(line) = lines.next_line().await? {
+            let line = line.trim();
+            if line.is_empty() {
                 continue;
             }
-        };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let params = req.get("params").cloned().unwrap_or(json!({}));
-        let out_writer = stdout.clone();
+            let request = serde_json::from_str::<Value>(line).map(|req| {
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let task = tokio::spawn(async move {
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = req.get("params").unwrap_or(&Value::Null);
+                    handle_rpc_method(method, params).await
+                });
+                (id, task)
+            });
+            if tx.send(request).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
 
-        // Spawn each JSON-RPC request concurrently so long-running traces (dax_all_queries)
-        // never block queries, IntelliSense, or cancellation (`dax_all_queries_stop`).
-        requests.spawn(async move {
-            let resp = match handle_rpc_method(&method, &params).await {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
+    // EOF drops the only sender. Keep writing until every accepted line,
+    // including parse errors, has had its turn on stdout.
+    let write_replies = async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(request) = rx.recv().await {
+            let reply = match request {
+                Ok((id, task)) => {
+                    let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+                    match task.await {
+                        Ok(Ok(result)) => reply["result"] = result,
+                        Ok(Err(msg)) => reply["error"] = json!({ "code": -32000, "message": msg }),
+                        Err(_) => {
+                            reply["error"] = json!({ "code": -32603, "message": "Internal error" })
+                        }
+                    }
+                    reply
+                }
+                Err(e) => json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": { "code": -32700, "message": e.to_string() }
+                }),
             };
-            let payload = format!("{}\n", resp);
-            let mut out = out_writer.lock().await;
-            let _ = out.write_all(payload.as_bytes()).await;
-            let _ = out.flush().await;
-        });
-    }
-    // A pipe closes stdin immediately after the last request. Finish pending
-    // metadata responses before dropping the runtime in unattended mode.
-    // Regular editor sessions can have open-ended capture tasks on disconnect.
-    if streamline_core::headless_azure::enabled() {
-        while requests.join_next().await.is_some() {}
-    }
+            let payload = format!("{}\n", reply);
+            stdout.write_all(payload.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+        Ok(())
+    };
+
+    tokio::try_join!(read_requests, write_replies).map_err(|e| format!("RPC I/O failed: {e}"))?;
     Ok(())
 }
 

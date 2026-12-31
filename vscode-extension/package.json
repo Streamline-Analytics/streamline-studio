@@ -2,7 +2,7 @@
   "name": "streamline-studio",
   "displayName": "Streamline Studio — SQL, DAX & Data Lineage",
   "description": "Query 13 engines, explore Microsoft Fabric and Power BI, trace reports to SQL and Athena, and inspect DAX, VertiPaq and execution plans. Includes a native CLI and MCP server.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "streamline-analytics",
   "license": "MS-PL",
   "homepage": "https://www.streamlineanalytics.ai/streamline-studio",

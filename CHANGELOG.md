@@ -1,5 +1,15 @@
 # Streamline Studio changelog
 
+## 1.2.1
+
+### CLI and editor RPC
+
+- Fixed missing and out-of-order replies when clients send several requests to `streamline rpc` without waiting between calls. The server now flushes one reply per request in input order and finishes pending replies when stdin closes.
+- Handlers still run concurrently so a client can send a stop request during a trace. A slow request can delay later replies.
+- Run `streamline rpc --help` to list all 63 methods. Profile errors now identify the four required fields. The [RPC reference](https://github.com/Streamline-Analytics/streamline-studio/blob/v1.2.1/docs/AGENT-REFERENCE.md#rpc-sidecar) includes a working SQLite example and shows how to reuse a saved connection with `execute_query`.
+
+The VS Code, Cursor and Antigravity extension bundles the same fix. Homebrew CLI users can update with `brew update && brew upgrade streamline`.
+
 ## 1.2.0
 
 ### From a report visual to its sources

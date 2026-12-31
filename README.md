@@ -4,9 +4,9 @@ Streamline Studio is a desktop SQL and DAX editor, a VS Code extension and a CLI
 
 Built by [Streamline Analytics](https://www.streamlineanalytics.ai/streamline-studio) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=streamline-analytics.streamline-studio) · [Open VSX (Cursor / Antigravity / Windsurf)](https://open-vsx.org/extension/streamline-analytics/streamline-studio) · [Releases](https://github.com/Streamline-Analytics/streamline-studio/releases/latest) · [Roadmap](ROADMAP.md)
 
-**New in 1.2.0** · [Changelog](CHANGELOG.md) · [Download](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
+**New in 1.2.1** · [Changelog](CHANGELOG.md) · [Download](https://github.com/Streamline-Analytics/streamline-studio/releases/latest)
 
-Open a Fabric semantic model from either connection type, trace Copy Jobs and combine Fabric with Athena using the Glue database picker. On desktop, keep ER diagrams, lineage and VertiPaq alongside your queries. Search **Tools** with **Ctrl+Shift+P** or **⌘⇧P**.
+The CLI and bundled editor sidecar now return pipelined RPC replies in input order and finish pending replies when stdin closes. Run `streamline rpc --help` for the method list and connection profile format.
 
 ## Screenshots
 
@@ -77,7 +77,7 @@ The flag applies to the current command. It leaves saved profiles and Keychain p
 ## Three Ways to Use Streamline Studio
 
 1. **Desktop App (macOS, Windows, Linux + Windows Portable ZIP):**
-   - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` or download the universal `.dmg` for Apple Silicon and Intel. Version 1.2.0 has an ad hoc signature and lacks Apple notarization. Gatekeeper may block the downloaded app.
+   - **macOS (Homebrew Cask):** `brew install --cask streamline-analytics/tap/streamline-studio` or download the universal `.dmg` for Apple Silicon and Intel. Gatekeeper may block builds with an ad hoc signature and no Apple notarization.
    - **Windows Portable `.zip` (x64 & ARM64):** Extract anywhere and double-click `Streamline Studio.exe` — **zero admin rights, zero installer, zero UAC prompt** (stores non-secret config in `./data`, secrets in Windows Credential Manager).
    - **Standard installers** include Windows x64 MSI, Windows x64 and ARM64 EXE, Linux x64 and ARM64 DEB and Linux x64 AppImage (Sigstore / SLSA build provenance attestations + `SHA256SUMS`, verifiable via `gh attestation verify <file> --owner Streamline-Analytics`).
    - Linux desktop packages, CLI binaries and extension helpers are built on Ubuntu 24.04 for both x64 and ARM64.
@@ -101,6 +101,7 @@ The flag applies to the current command. It leaves saved profiles and Keychain p
    streamline mcp                    # Read-only MCP server (SQL + DAX + VertiPaq tools)
    streamline mcp --allow-view-deploy # Allow safe CREATE [OR ALTER] VIEW deploys
    ```
+   - For scripts and editor integrations, `streamline rpc` accepts newline-delimited JSON-RPC over stdio. Run `streamline rpc --help` or see the [method reference and query examples](docs/AGENT-REFERENCE.md#rpc-sidecar).
 
 ## Key Features
 
